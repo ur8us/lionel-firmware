@@ -1,0 +1,322 @@
+//! Two-page Lionel settings record, compatible with Astra's commit marker.
+use crate::lionel::{Mode, Receiver, Settings};
+use crate::persistence::{PAGE, commit_page, crc32};
+
+pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
+    let mut page = [0xff; PAGE];
+    page[..4].copy_from_slice(b"LNV6");
+    page[4..8].copy_from_slice(&sequence.to_le_bytes());
+    page[8..12].copy_from_slice(&settings.frequency.to_le_bytes());
+    page[12] = settings.mode.index() as u8;
+    page[13] = settings.volume;
+    page[14] = settings.brightness;
+    page[15] = u8::from(settings.muted);
+    page[16] = settings.squelch;
+    page[17] = settings.wfm_deemphasis_us;
+    page[18..20].copy_from_slice(&settings.cw_pitch.to_le_bytes());
+    page[20..24].copy_from_slice(&settings.steps[0].to_le_bytes());
+    for (index, value) in settings.filter_hz.iter().enumerate() {
+        page[24 + index * 2..26 + index * 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for (index, value) in settings.steps[1..].iter().enumerate() {
+        page[36 + index * 4..40 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    page[48] = settings.rotation;
+    page[49] = settings.theme;
+    page[50..56].copy_from_slice(&[
+        settings.rf_input,
+        u8::from(settings.rf_auto),
+        u8::from(settings.if_auto),
+        settings.rf_gain,
+        settings.if_gain,
+        settings.lf_gain,
+    ]);
+    let crc = crc32(&page[..252]);
+    page[252..].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)> {
+    if (&page[..4] != b"LNV1"
+        && &page[..4] != b"LNV2"
+        && &page[..4] != b"LNV3"
+        && &page[..4] != b"LNV4"
+        && &page[..4] != b"LNV5"
+        && &page[..4] != b"LNV6")
+        || commit != &commit_page(page)
+        || crc32(&page[..252]).to_le_bytes() != page[252..]
+        || page[15] > 1
+    {
+        return None;
+    }
+    let mode = match page[12] {
+        0 => Mode::Lsb,
+        1 => Mode::Usb,
+        2 => Mode::Cw,
+        3 => Mode::Am,
+        4 => Mode::Nfm,
+        5 => Mode::Wfm,
+        _ => return None,
+    };
+    let mut filters = [0; 6];
+    for (index, filter) in filters.iter_mut().enumerate() {
+        *filter = u16::from_le_bytes(page[24 + index * 2..26 + index * 2].try_into().ok()?);
+    }
+    let old_step = u32::from_le_bytes(page[20..24].try_into().ok()?);
+    let mut steps = Settings::default().steps;
+    if &page[..4] == b"LNV2"
+        || &page[..4] == b"LNV3"
+        || &page[..4] == b"LNV4"
+        || &page[..4] == b"LNV5"
+        || &page[..4] == b"LNV6"
+    {
+        steps[0] = old_step;
+        for (index, step) in steps[1..].iter_mut().enumerate() {
+            *step = u32::from_le_bytes(page[36 + index * 4..40 + index * 4].try_into().ok()?);
+        }
+    } else {
+        // Preserve the old global step for the mode that was saved; WFM's
+        // old stored value was the SSB/narrowband step, since WFM was fixed.
+        steps[mode.step_index().unwrap_or(0)] = old_step;
+    }
+    if (&page[..4] == b"LNV3" || &page[..4] == b"LNV4" || &page[..4] == b"LNV5") && page[48] > 1 {
+        return None;
+    }
+    let is_v6 = &page[..4] == b"LNV6";
+    let is_v5 = &page[..4] == b"LNV5" || is_v6;
+    if is_v5 && (page[51] > 1 || page[52] > 1) {
+        return None;
+    }
+    let settings = Settings {
+        frequency: u32::from_le_bytes(page[8..12].try_into().ok()?),
+        mode,
+        volume: page[13],
+        brightness: page[14],
+        muted: page[15] != 0,
+        squelch: page[16],
+        wfm_deemphasis_us: page[17],
+        cw_pitch: u16::from_le_bytes(page[18..20].try_into().ok()?),
+        rotation: if is_v6 {
+            page[48]
+        } else if (&page[..4] == b"LNV3" || &page[..4] == b"LNV4" || is_v5) && page[48] == 1 {
+            2
+        } else {
+            0
+        },
+        theme: if &page[..4] == b"LNV4" || is_v5 {
+            page[49]
+        } else {
+            0
+        },
+        rf_input: if is_v5 { page[50] } else { 2 },
+        rf_auto: !is_v5 || page[51] != 0,
+        if_auto: !is_v5 || page[52] != 0,
+        rf_gain: if is_v5 { page[53] } else { 38 },
+        if_gain: if is_v5 { page[54] } else { 31 },
+        lf_gain: if is_v5 { page[55] } else { 15 },
+        steps,
+        filter_hz: filters,
+    };
+    if !Receiver::default().prepare(settings) {
+        return None;
+    }
+    Some((settings, u32::from_le_bytes(page[4..8].try_into().ok()?)))
+}
+
+/// Import the common fields of an existing valid Astra record.
+pub fn import_astra(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)> {
+    let (old, sequence) = crate::persistence::decode(page, commit)?;
+    let frequency = u32::try_from(old.dial).ok()?;
+    let settings = Settings {
+        frequency,
+        mode: match old.mode {
+            crate::cat::Mode::Lsb => Mode::Lsb,
+            crate::cat::Mode::Usb => Mode::Usb,
+        },
+        ..Settings::default()
+    };
+    if !Receiver::default().prepare(settings) {
+        return None;
+    }
+    Some((settings, sequence))
+}
+
+/// Fold one flash slot into the newest validated Lionel or legacy record.
+/// The slot remains associated with its origin so saving always targets the
+/// other sector, including the first save after legacy migration.
+pub fn consider_slot(
+    newest: Option<(Settings, u32, u32, bool)>,
+    page: &[u8; PAGE],
+    commit: &[u8; PAGE],
+    slot: u32,
+) -> Option<(Settings, u32, u32, bool)> {
+    let decoded = decode(page, commit).or_else(|| import_astra(page, commit));
+    if let Some((settings, sequence)) = decoded
+        && newest
+            .is_none_or(|(_, old_sequence, _, _)| crate::persistence::newer(sequence, old_sequence))
+    {
+        Some((settings, sequence, slot, &page[..4] == b"LNV6"))
+    } else {
+        newest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_rejects_interrupted_and_corrupt_writes() {
+        let mut settings = Settings::default();
+        settings.frequency = 7_074_000;
+        settings.mode = Mode::Cw;
+        let mut page = record(settings, 42);
+        let commit = commit_page(&page);
+        assert_eq!(decode(&page, &commit), Some((settings, 42)));
+        assert_eq!(decode(&page, &[0xff; PAGE]), None);
+        page[8] ^= 1;
+        assert_eq!(decode(&page, &commit), None);
+    }
+
+    #[test]
+    fn step_groups_survive_save_and_legacy_records_migrate() {
+        let settings = Settings {
+            mode: Mode::Cw,
+            steps: [10_000, 100, 10, 100_000],
+            ..Settings::default()
+        };
+        let page = record(settings, 5);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 5)));
+        let mut old = page;
+        old[..4].copy_from_slice(b"LNV1");
+        old[20..24].copy_from_slice(&10_000_u32.to_le_bytes());
+        old[36..48].fill(0xff);
+        let crc = crc32(&old[..252]);
+        old[252..].copy_from_slice(&crc.to_le_bytes());
+        let commit = commit_page(&old);
+        let (migrated, seq) = decode(&old, &commit).unwrap();
+        assert_eq!(seq, 5);
+        assert_eq!(migrated.steps, [100, 10_000, 1_000, 1_000]);
+        assert!(!consider_slot(None, &old, &commit, 0).unwrap().3);
+    }
+
+    #[test]
+    fn rotation_persists_and_older_records_default_to_normal() {
+        let s = Settings {
+            rotation: 2,
+            ..Settings::default()
+        };
+        let page = record(s, 7);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((s, 7)));
+        let mut old = page;
+        old[..4].copy_from_slice(b"LNV2");
+        old[48] = 0xff;
+        let crc = crc32(&old[..252]);
+        old[252..].copy_from_slice(&crc.to_le_bytes());
+        let commit = commit_page(&old);
+        assert!(decode(&old, &commit).unwrap().0.rotation == 0);
+        assert!(!consider_slot(None, &old, &commit, 0).unwrap().3);
+    }
+
+    #[test]
+    fn all_themes_round_trip_and_invalid_codes_are_rejected() {
+        for theme in 0..5 {
+            let settings = Settings {
+                theme,
+                ..Settings::default()
+            };
+            let page = record(settings, 12);
+            assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 12)));
+        }
+        let settings = Settings {
+            theme: 5,
+            ..Settings::default()
+        };
+        let page = record(settings, 12);
+        assert_eq!(decode(&page, &commit_page(&page)), None);
+        let mut legacy = record(Settings::default(), 7);
+        legacy[..4].copy_from_slice(b"LNV3");
+        legacy[49] = 0xff;
+        let crc = crc32(&legacy[..252]);
+        legacy[252..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode(&legacy, &commit_page(&legacy)).unwrap().0.theme, 0);
+    }
+
+    #[test]
+    fn rotation_and_gain_settings_migrate_and_round_trip() {
+        let s = Settings {
+            rotation: 3,
+            rf_input: 3,
+            rf_auto: false,
+            if_auto: false,
+            rf_gain: 12,
+            if_gain: 8,
+            lf_gain: 4,
+            ..Settings::default()
+        };
+        let page = record(s, 19);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((s, 19)));
+        let mut old = page;
+        old[..4].copy_from_slice(b"LNV5");
+        old[48] = 1;
+        let crc = crc32(&old[..252]);
+        old[252..].copy_from_slice(&crc.to_le_bytes());
+        let migrated = decode(&old, &commit_page(&old)).unwrap().0;
+        assert_eq!(migrated.rotation, 2);
+        assert_eq!(migrated.rf_input, 3);
+        assert_eq!(migrated.rf_gain, 12);
+    }
+
+    #[test]
+    fn interrupted_migration_always_preserves_a_committed_slot() {
+        let old = crate::astra::Settings {
+            dial: 7_074_000,
+            ..crate::astra::Settings::default()
+        };
+        let old_page = crate::persistence::record(old, u32::MAX);
+        let old_commit = commit_page(&old_page);
+        let (mut next, _) = import_astra(&old_page, &old_commit).unwrap();
+        next.frequency = 14_200_000;
+        let new_page = record(next, 0);
+        let new_commit = commit_page(&new_page);
+        let erased = [0xff; PAGE];
+        let choose = |page: &[u8; PAGE], commit: &[u8; PAGE]| {
+            let first = consider_slot(None, &old_page, &old_commit, 0);
+            consider_slot(first, page, commit, 1).unwrap()
+        };
+        // Every byte boundary of an interrupted data-page program retains
+        // the previous committed record, including an erased destination.
+        for end in 0..=PAGE {
+            let mut partial = erased;
+            partial[..end].copy_from_slice(&new_page[..end]);
+            let (_, sequence, slot, lionel) = choose(&partial, &erased);
+            assert_eq!((sequence, slot, lionel), (u32::MAX, 0, false));
+        }
+        // A commit is valid as soon as its complete eight meaningful bytes
+        // have been written; remaining erased bytes are intentionally 0xff.
+        for end in 0..=PAGE {
+            let mut partial = erased;
+            partial[..end].copy_from_slice(&new_commit[..end]);
+            let (selected, sequence, slot, lionel) = choose(&new_page, &partial);
+            if partial == new_commit {
+                assert_eq!((selected, sequence, slot, lionel), (next, 0, 1, true));
+            } else {
+                assert_eq!((sequence, slot, lionel), (u32::MAX, 0, false));
+            }
+        }
+    }
+
+    #[test]
+    fn imports_valid_astra_settings_without_unrelated_fields() {
+        let old = crate::astra::Settings {
+            dial: 7_074_000,
+            mode: crate::cat::Mode::Lsb,
+            ..crate::astra::Settings::default()
+        };
+        let page = crate::persistence::record(old, 9);
+        let (settings, seq) = import_astra(&page, &commit_page(&page)).unwrap();
+        assert_eq!(seq, 9);
+        assert_eq!(settings.frequency, 7_074_000);
+        assert_eq!(settings.mode, Mode::Lsb);
+    }
+}

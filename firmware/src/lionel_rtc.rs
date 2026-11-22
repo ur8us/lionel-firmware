@@ -1,0 +1,196 @@
+//! PCF85063A RTC time-of-day operations. All displayed times are UTC.
+use embedded_hal_async::i2c::I2c;
+
+pub const ADDRESS: u8 = 0x51;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Time {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub valid: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    HourDown,
+    HourUp,
+    MinuteDown,
+    MinuteUp,
+    ZeroSeconds,
+}
+fn bcd(value: u8) -> u8 {
+    (value / 10) << 4 | value % 10
+}
+fn decimal(value: u8, max: u8) -> Option<u8> {
+    if value & 15 > 9 || value >> 4 > 9 {
+        return None;
+    }
+    let n = (value >> 4) * 10 + (value & 15);
+    (n <= max).then_some(n)
+}
+pub fn decode(raw: [u8; 3]) -> Option<Time> {
+    Some(Time {
+        second: decimal(raw[0] & 0x7f, 59)?,
+        minute: decimal(raw[1] & 0x7f, 59)?,
+        hour: decimal(raw[2] & 0x3f, 23)?,
+        valid: raw[0] & 0x80 == 0,
+    })
+}
+pub async fn read<I: I2c>(bus: &mut I) -> Result<Option<Time>, I::Error> {
+    let mut raw = [0; 3];
+    bus.write_read(ADDRESS, &[4], &mut raw).await?;
+    Ok(decode(raw))
+}
+pub async fn initialize<I: I2c>(bus: &mut I) -> Result<(), I::Error> {
+    let mut control = [0];
+    bus.write_read(ADDRESS, &[0], &mut control).await?;
+    // Preserve unrelated control bits; run the oscillator in 24-hour mode.
+    bus.write(ADDRESS, &[0, (control[0] & !0x32) | 0x01]).await
+}
+/// Set UTC date and time together. Input has already passed the radio decoder's
+/// parity, calendar, zone and consecutive-frame checks.
+pub async fn set_utc<I: I2c>(
+    bus: &mut I,
+    utc: crate::lionel_dcf77::DateTime,
+) -> Result<bool, I::Error> {
+    if utc.minute_number().is_none() || utc.second > 59 || !(1..=7).contains(&utc.weekday) {
+        return Ok(false);
+    }
+    bus.write(
+        ADDRESS,
+        &[
+            4,
+            bcd(utc.second),
+            bcd(utc.minute),
+            bcd(utc.hour),
+            bcd(utc.day),
+            utc.weekday % 7,
+            bcd(utc.month),
+            bcd((utc.year - 2000) as u8),
+        ],
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Adjust one register only, so ticking seconds are not overwritten when
+/// changing the hour or minute. Resetting seconds clears the OS flag.
+pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Error> {
+    let mut raw = [0; 3];
+    bus.write_read(ADDRESS, &[4], &mut raw).await?;
+    // A newly powered RTC can contain invalid BCD. Each control remains
+    // usable so the user can establish a valid time without resetting date.
+    let hour = decimal(raw[2] & 0x3f, 23).unwrap_or(0);
+    let minute = decimal(raw[1] & 0x7f, 59).unwrap_or(0);
+    let (register, value) = match action {
+        Action::HourDown => (6, (hour + 23) % 24),
+        Action::HourUp => (6, (hour + 1) % 24),
+        Action::MinuteDown => (5, (minute + 59) % 60),
+        Action::MinuteUp => (5, (minute + 1) % 60),
+        Action::ZeroSeconds => (4, 0),
+    };
+    bus.write(ADDRESS, &[register, bcd(value)]).await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::Infallible;
+    use embedded_hal::i2c::{ErrorType, Operation};
+    use futures::executor::block_on;
+    struct Bus {
+        regs: [u8; 16],
+        pointer: u8,
+    }
+    impl ErrorType for Bus {
+        type Error = Infallible;
+    }
+    impl I2c for Bus {
+        async fn transaction(
+            &mut self,
+            address: u8,
+            ops: &mut [Operation<'_>],
+        ) -> Result<(), Self::Error> {
+            assert_eq!(address, ADDRESS);
+            for op in ops {
+                match op {
+                    Operation::Write(b) => {
+                        self.pointer = b[0];
+                        for (i, v) in b[1..].iter().enumerate() {
+                            self.regs[self.pointer as usize + i] = *v;
+                        }
+                    }
+                    Operation::Read(b) => {
+                        for (i, v) in b.iter_mut().enumerate() {
+                            *v = self.regs[self.pointer as usize + i];
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn sets_validated_utc_date_and_time() {
+        let mut bus = Bus {
+            regs: [0; 16],
+            pointer: 0,
+        };
+        let utc = crate::lionel_dcf77::DateTime {
+            year: 2025,
+            month: 12,
+            day: 31,
+            weekday: 3,
+            hour: 23,
+            minute: 59,
+            second: 58,
+        };
+        assert!(block_on(set_utc(&mut bus, utc)).unwrap());
+        assert_eq!(&bus.regs[4..11], &[0x58, 0x59, 0x23, 0x31, 3, 0x12, 0x25]);
+        assert!(
+            !block_on(set_utc(
+                &mut bus,
+                crate::lionel_dcf77::DateTime { second: 60, ..utc }
+            ))
+            .unwrap()
+        );
+    }
+    #[test]
+    fn validates_bcd_and_oscillator_flag() {
+        assert_eq!(
+            decode([0x59, 0x59, 0x23]),
+            Some(Time {
+                hour: 23,
+                minute: 59,
+                second: 59,
+                valid: true
+            })
+        );
+        assert!(!decode([0x80, 0, 0]).unwrap().valid);
+        assert_eq!(decode([0, 0x6a, 0]), None);
+        assert_eq!(decode([0, 0, 0x24]), None);
+    }
+    #[test]
+    fn adjusts_one_field_at_a_time_and_wraps() {
+        let mut bus = Bus {
+            regs: [0; 16],
+            pointer: 0,
+        };
+        bus.regs[0] = 0x26;
+        bus.regs[4] = 0xd9;
+        bus.regs[5] = 0x59;
+        bus.regs[6] = 0x23;
+        block_on(initialize(&mut bus)).unwrap();
+        assert_eq!(bus.regs[0] & 0x32, 0);
+        assert!(block_on(adjust(&mut bus, Action::HourUp)).unwrap());
+        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0xd9, 0x59, 0));
+        assert!(block_on(adjust(&mut bus, Action::MinuteUp)).unwrap());
+        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0xd9, 0, 0));
+        assert!(block_on(adjust(&mut bus, Action::ZeroSeconds)).unwrap());
+        assert_eq!(bus.regs[4], 0);
+        assert!(block_on(read(&mut bus)).unwrap().unwrap().valid);
+        assert!(block_on(adjust(&mut bus, Action::HourDown)).unwrap());
+        assert!(block_on(adjust(&mut bus, Action::MinuteDown)).unwrap());
+        assert_eq!((bus.regs[5], bus.regs[6]), (0x59, 0x23));
+    }
+}

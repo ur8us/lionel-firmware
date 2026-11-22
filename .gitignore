@@ -1,0 +1,11 @@
+/target/
+/artifacts/
+
+# Local agent and credential configuration
+/.agents/
+/.aws/
+/.codex/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

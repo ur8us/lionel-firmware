@@ -1,0 +1,188 @@
+//! FT8 and FT4 extraction using the MIT-licensed ft8_lib and BSD KISS FFT.
+use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
+use heapless::String;
+
+unsafe extern "C" {
+    fn lionel_ft8_init(memory: *mut c_void, bytes: usize, ft4: i32) -> *mut c_void;
+    fn lionel_ft8_reset(decoder: *mut c_void);
+    fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
+    fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
+    fn lionel_ft8_next(decoder: *mut c_void, text: *mut u8, hz: *mut i32) -> i32;
+}
+
+#[derive(Debug)]
+pub struct Message {
+    pub audio_hz: u16,
+    pub text: String<43>,
+}
+
+pub struct Decoder<'a> {
+    state: NonNull<c_void>,
+    _memory: PhantomData<&'a mut [MaybeUninit<u64>]>,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(memory: &'a mut [MaybeUninit<u64>], ft4: bool) -> Option<Self> {
+        // The bridge validates size and alignment before writing to this workspace.
+        let state = unsafe {
+            lionel_ft8_init(
+                memory.as_mut_ptr().cast(),
+                core::mem::size_of_val(memory),
+                i32::from(ft4),
+            )
+        };
+        Some(Self {
+            state: NonNull::new(state)?,
+            _memory: PhantomData,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        // The exclusive borrow keeps the initialized C state at a stable address.
+        unsafe { lionel_ft8_reset(self.state.as_ptr()) }
+    }
+
+    /// Returns true after one analysis window has been filled.
+    pub fn push(&mut self, sample: i16) -> bool {
+        unsafe { lionel_ft8_push(self.state.as_ptr(), sample) != 0 }
+    }
+
+    pub fn prepare(&mut self) -> u32 {
+        unsafe { lionel_ft8_prepare(self.state.as_ptr()).max(0) as u32 }
+    }
+
+    pub fn next_message(&mut self) -> Option<Message> {
+        let mut text = [0u8; 44];
+        let mut hz = 0i32;
+        if unsafe { lionel_ft8_next(self.state.as_ptr(), text.as_mut_ptr(), &mut hz) } == 0 {
+            return None;
+        }
+        let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        let message = core::str::from_utf8(&text[..len]).ok()?;
+        Some(Message {
+            audio_hz: hz.clamp(0, u16::MAX as i32) as u16,
+            text: String::try_from(message).ok()?,
+        })
+    }
+}
+
+/// Two messages per page, including their audio frequencies.
+pub fn format_page(messages: &[Message], page: u8) -> String<96> {
+    use core::fmt::Write;
+    let mut result = String::new();
+    let start = usize::from(page) * 2;
+    if messages.is_empty() {
+        let _ = result.push_str("NO MESSAGES");
+    }
+    for message in messages.iter().skip(start).take(2) {
+        let _ = write!(result, "{} {}\n", message.audio_hz, message.text);
+    }
+    result
+}
+pub fn page_count(messages: &[Message]) -> u8 {
+    ((messages.len() + 1) / 2).max(1) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec;
+    #[test]
+    fn message_pages_preserve_later_decodes() {
+        let messages = [
+            Message {
+                audio_hz: 1234,
+                text: String::try_from("CQ TEST AA00").unwrap(),
+            },
+            Message {
+                audio_hz: 1500,
+                text: String::try_from("K1ABC K2XYZ 73").unwrap(),
+            },
+            Message {
+                audio_hz: 2300,
+                text: String::try_from("CQ OTHER BB22").unwrap(),
+            },
+        ];
+        assert_eq!(page_count(&messages), 2);
+        assert!(format_page(&messages, 0).contains("K1ABC"));
+        assert!(format_page(&messages, 1).contains("CQ OTHER"));
+    }
+    #[test]
+    fn decodes_a_known_over_the_air_recording() {
+        // Fixture and expected message are from ft8_lib's test/wav corpus.
+        let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
+        let mut workspace = vec![MaybeUninit::uninit(); 160 * 1024 / 8];
+        assert!(Decoder::new(&mut workspace[..1], false).is_none());
+
+        for _ in 0..2 {
+            let mut decoder = Decoder::new(&mut workspace, false).unwrap();
+            for sample in wav[44..].chunks_exact(2) {
+                decoder.push(i16::from_le_bytes([sample[0], sample[1]]));
+            }
+            assert!(decoder.prepare() > 0);
+            let mut found = false;
+            while let Some(message) = decoder.next_message() {
+                if message.text == "CQ R7IW LN35" {
+                    found = true;
+                }
+            }
+            assert!(found, "expected known CQ in recording");
+            // The next session should work after another decoder used the same RAM.
+            workspace.fill(MaybeUninit::new(u64::MAX));
+        }
+    }
+    #[test]
+    fn decodes_ft4_reference_with_slot_preroll() {
+        // This Astra reference fixture independently decodes in WSJT-X as
+        // CQ K1ABC FN42 at 1500 Hz.
+        let wav = include_bytes!("../tests/data/ft4-k1abc.wav");
+        let mut workspace = vec![MaybeUninit::uninit(); 160 * 1024 / 8];
+        for preroll in [0, 11_000, 13_000] {
+            let mut decoder = Decoder::new(&mut workspace, true).unwrap();
+            for _ in 0..preroll {
+                decoder.push(0);
+            }
+            let mut complete = false;
+            for sample in wav[44..].chunks_exact(2) {
+                complete = decoder.push(i16::from_le_bytes([sample[0], sample[1]]));
+            }
+            assert!(complete);
+            assert!(decoder.prepare() > 0);
+            assert!(
+                core::iter::from_fn(|| decoder.next_message())
+                    .any(|m| { m.text == "CQ K1ABC FN42" && m.audio_hz.abs_diff(1500) <= 12 }),
+                "FT4 reference decode with {preroll} samples of preroll"
+            );
+        }
+    }
+    #[test]
+    fn decodes_ft4_roundup_exchange() {
+        // WSJT-X genft4 tone sequence for KB0VHA KA1YQC R 539 MA.
+        let tones = b"0132000033100311223001232122222301023133133212030010203302302123232310023013321010022120010111100133201";
+        assert_eq!(tones.len(), 103);
+        let mut workspace = vec![MaybeUninit::uninit(); 160 * 1024 / 8];
+        let mut decoder = Decoder::new(&mut workspace, true).unwrap();
+        let mut phase = 0.0f64;
+        for _ in 0..15_000 {
+            decoder.push(0);
+        }
+        // FT4 tone sequences omit the opening ramp symbol. Constant envelope
+        // and discrete frequency steps are sufficient for testing the payload.
+        for &tone in core::iter::once(&tones[0]).chain(tones) {
+            let step = core::f64::consts::TAU * (1300.0 / 12000.0 + f64::from(tone - b'0') / 576.0);
+            for _ in 0..576 {
+                phase += step;
+                decoder.push((libm::sin(phase) * 10000.0) as i16);
+            }
+        }
+        for _ in 0..12000 {
+            decoder.push(0);
+        }
+        assert!(decoder.prepare() > 0);
+        assert!(
+            core::iter::from_fn(|| decoder.next_message())
+                .any(|m| m.text == "KB0VHA KA1YQC R 539 MA")
+        );
+    }
+}
