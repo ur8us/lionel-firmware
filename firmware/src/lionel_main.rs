@@ -2022,9 +2022,9 @@ async fn engine_task(mut capture: capture::Capture) {
     let mut stream_settings: Option<Settings> = None;
     // Amortize capture/queue/executor overhead at 480 ksps. USB runs at a
     // higher priority, so a batch cannot delay its one-millisecond frames.
-    #[cfg(feature = "basic-receiver")]
+    #[cfg(not(feature = "drm-hf"))]
     const BATCH: usize = 256;
-    #[cfg(not(feature = "basic-receiver"))]
+    #[cfg(feature = "drm-hf")]
     const BATCH: usize = 64;
     let mut block = [(0i16, 0i16); BATCH];
     let mut signal_meter = SignalMeter::default();
@@ -2160,9 +2160,6 @@ async fn engine_task(mut capture: capture::Capture) {
                             usb_full_scale,
                             block_power,
                         ) = {
-                            let (mut speaker_count, mut usb_count) = (0, 0);
-                            let (mut speaker_full_scale, mut usb_full_scale) = (0, 0);
-                            let mut block_power = 0_u32;
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
                             if audio_generation != generation {
                                 audio_generation = generation;
@@ -2172,64 +2169,78 @@ async fn engine_task(mut capture: capture::Capture) {
                             let kind = DecoderKind::from_code(generation & DECODER_MASK);
                             let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
                             let selected = kind.is_some() && (!fm_analysis || settings.mode == Mode::Wfm);
-                            let multiplex_scale = if fm_analysis { 0.5 } else { 1.0 };
-                            let voice = cfg!(feature = "freedv")
-                                && matches!(settings.mode, Mode::Usb | Mode::Lsb)
-                                && DecoderKind::from_code(generation & DECODER_MASK)
-                                    .is_some_and(DecoderKind::is_freedv);
-                            for (i, q) in block {
-                                let i_scaled = i32::from(i) >> 8;
-                                let q_scaled = i32::from(q) >> 8;
-                                block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
-                                if let Some(sample) = audio.decoder {
-                                    decoder_samples[decoder_len] = sample;
-                                    decoder_len += 1;
-                                    if decoder_len == BLOCK_SAMPLES {
-                                        let message = AudioBlock {
-                                            generation,
-                                            sample_index: audio_index,
-                                            sample_rate: if settings.mode == Mode::Wfm {
-                                                160_000
+
+                            if !selected {
+                                let audio = decoder.process_audio_block(&block, &mut speaker, &mut usb);
+                                (
+                                    audio.speaker,
+                                    audio.usb,
+                                    audio.speaker_full_scale,
+                                    audio.usb_full_scale,
+                                    audio.power,
+                                )
+                            } else {
+                                let (mut speaker_count, mut usb_count) = (0, 0);
+                                let (mut speaker_full_scale, mut usb_full_scale) = (0, 0);
+                                let mut block_power = 0_u32;
+                                let multiplex_scale = if fm_analysis { 0.5 } else { 1.0 };
+                                let voice = cfg!(feature = "freedv")
+                                    && matches!(settings.mode, Mode::Usb | Mode::Lsb)
+                                    && kind.is_some_and(DecoderKind::is_freedv);
+                                for (i, q) in block {
+                                    let i_scaled = i32::from(i) >> 8;
+                                    let q_scaled = i32::from(q) >> 8;
+                                    block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
+                                    let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
+                                    if let Some(sample) = audio.decoder {
+                                        decoder_samples[decoder_len] = sample;
+                                        decoder_len += 1;
+                                        if decoder_len == BLOCK_SAMPLES {
+                                            let message = AudioBlock {
+                                                generation,
+                                                sample_index: audio_index,
+                                                sample_rate: if settings.mode == Mode::Wfm {
+                                                    160_000
+                                                } else {
+                                                    12_000
+                                                },
+                                                frequency_hz: settings.frequency,
+                                                mode: settings.mode,
+                                                capture_read_us: started.as_micros(),
+                                                len: BLOCK_SAMPLES as u8,
+                                                samples: decoder_samples,
+                                            };
+                                            audio_index =
+                                                audio_index.wrapping_add(BLOCK_SAMPLES as u32);
+                                            decoder_len = 0;
+                                            if DECODER_AUDIO.try_send(message).is_err() {
+                                                DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
                                             } else {
-                                                12_000
-                                            },
-                                            frequency_hz: settings.frequency,
-                                            mode: settings.mode,
-                                            capture_read_us: started.as_micros(),
-                                            len: BLOCK_SAMPLES as u8,
-                                            samples: decoder_samples,
-                                        };
-                                        audio_index =
-                                            audio_index.wrapping_add(BLOCK_SAMPLES as u32);
-                                        decoder_len = 0;
-                                        if DECODER_AUDIO.try_send(message).is_err() {
-                                            DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            cortex_m::asm::sev();
+                                                cortex_m::asm::sev();
+                                            }
                                         }
                                     }
+                                    if !voice && let Some(sample) = audio.speaker {
+                                        speaker_full_scale +=
+                                            u32::from(sample == i16::MIN || sample == i16::MAX);
+                                        speaker[speaker_count] = sample;
+                                        speaker_count += 1;
+                                    }
+                                    if !voice && let Some(sample) = audio.usb {
+                                        usb_full_scale +=
+                                            u32::from(sample == i16::MIN || sample == i16::MAX);
+                                        usb[usb_count] = sample;
+                                        usb_count += 1;
+                                    }
                                 }
-                                if !voice && let Some(sample) = audio.speaker {
-                                    speaker_full_scale +=
-                                        u32::from(sample == i16::MIN || sample == i16::MAX);
-                                    speaker[speaker_count] = sample;
-                                    speaker_count += 1;
-                                }
-                                if !voice && let Some(sample) = audio.usb {
-                                    usb_full_scale +=
-                                        u32::from(sample == i16::MIN || sample == i16::MAX);
-                                    usb[usb_count] = sample;
-                                    usb_count += 1;
-                                }
+                                (
+                                    speaker_count,
+                                    usb_count,
+                                    speaker_full_scale,
+                                    usb_full_scale,
+                                    block_power,
+                                )
                             }
-                            (
-                                speaker_count,
-                                usb_count,
-                                speaker_full_scale,
-                                usb_full_scale,
-                                block_power,
-                            )
                         };
                         if seek_enabled && let Some((noise, dc)) = decoder.fm_seek_measurement() {
                             FM_SEEK_NOISE.store(noise, Ordering::Relaxed);
