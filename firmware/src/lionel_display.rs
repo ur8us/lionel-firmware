@@ -337,7 +337,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.screen = Screen::Splash;
         let settings = Settings::default();
-        let mut frame = Frame::new();
+        let mut frame = super::Frame::new();
         frame.set_orientation(panel.display_orientation());
         lionel_ui::draw(&mut frame, &panel, &settings).unwrap();
         let row_bytes = 2 * NATIVE_WIDTH;
