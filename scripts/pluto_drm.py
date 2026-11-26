@@ -30,7 +30,8 @@ def arguments():
         options.add_argument("--lo-hz", type=int, help="Pluto LO in Hz, default is the RF center")
         options.add_argument("--rate", type=int, help="Pluto sample rate in Hz")
         options.add_argument("--bandwidth", type=int, help="Pluto TX filter bandwidth in Hz")
-        options.add_argument("--gain", type=float, default=-18, help="Pluto TX gain in dB")
+        options.add_argument("--gain", type=float, default=-60,
+                             help="Pluto TX gain in dB, default -60 for a direct cable")
         options.add_argument("--seconds", type=int, default=10, help="duration of transmission")
     args = parser.parse_args()
     args.lo_hz = args.rf_hz if args.lo_hz is None else args.lo_hz

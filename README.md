@@ -166,7 +166,7 @@ The host replay tests use the same decoder and codec bridge with a native FDK li
 
 ### Pluto cable replay
 
-Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output connected through the 40 dB attenuator to Lionel. It uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
+Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled to Lionel. The default TX gain is −60 dB for a direct connection. Use `--gain` to set a different transmitter level. The script uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
 
 ```sh
 # Check a carrier on the VHF input with a Pluto configured for extended tuning.
@@ -181,7 +181,7 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 
 `--start` selects the position in the WAV. `--segment` controls how much is uploaded and repeated, and `--seconds` controls transmit time. A wider frequency offset requires a larger sample rate and leaves room for a shorter recording in Pluto's cyclic buffer. The short translated example checks RF playback. A continuous DRM lock also requires an uninterrupted waveform through acquisition and deinterleaving. The sender powers TX down and restores its settings on exit.
 
-The cable test on Lionel's HF input showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages. The 46.9 MHz LO is below the 70 MHz lower limit of the documented extended configuration. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
+The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages. The 46.9 MHz LO is below the 70 MHz lower limit of the documented extended configuration. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
 
 ### VHF DRM
 
