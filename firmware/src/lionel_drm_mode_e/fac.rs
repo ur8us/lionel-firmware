@@ -1,12 +1,11 @@
 //! DRM Mode E frame acquisition and fast-access channel (ETSI ES 201 980).
 use super::N;
-use alloc::vec::Vec;
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
-    fec::{BitMetric, crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
+    fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
     mux::sdc::{self, EntityBody, MultiplexDescription},
 };
-use super::msc::{self, ModeEMsc};
+use super::msc::{self, ModeEMsc, MscMetrics};
 
 const CELLS: usize = 244;
 const SDC_CELLS: usize = 936;
@@ -125,7 +124,6 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
-    allocate_msc_metrics: fn(usize) -> Vec<BitMetric>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
 }
@@ -153,7 +151,6 @@ impl Default for FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
-            allocate_msc_metrics: Vec::with_capacity,
             multiplex: None,
             msc: None,
         }
@@ -196,10 +193,6 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
 }
 
 impl FrameDecoder {
-    pub fn with_msc_metrics(allocate: fn(usize) -> Vec<BitMetric>) -> Self {
-        Self { allocate_msc_metrics: allocate, ..Self::default() }
-    }
-
     pub fn reset(&mut self) {
         self.symbol = None;
         self.filled = 0;
@@ -238,6 +231,14 @@ impl FrameDecoder {
     }
 
     pub fn push_symbol(&mut self, bins: &[Cplx; N]) -> Option<ModeEFac> {
+        self.push_symbol_with_metrics(bins, None)
+    }
+
+    pub fn push_symbol_with_metrics(
+        &mut self,
+        bins: &[Cplx; N],
+        mut metrics: Option<&mut MscMetrics>,
+    ) -> Option<ModeEFac> {
         let mut symbol = self.symbol.unwrap_or(0);
         if self.symbol.is_none() || symbol <= 1 || symbol == FRAME_SYMBOLS - 1 {
             if let Some(offset) = self.sync(bins) {
@@ -291,7 +292,10 @@ impl FrameDecoder {
                     && !(frame == 0 && symbol < 5)
                     && !(frame == 3 && symbol == 39 && afs)
                     && !is_fac(carrier)
-                    && let Some(result) = msc.push(equalize(bins, carrier, self.offset, first_gain, channel))
+                    && let Some(result) = msc.push(
+                        equalize(bins, carrier, self.offset, first_gain, channel),
+                        metrics.as_deref_mut(),
+                    )
                 {
                     self.msc = Some(result);
                 }
@@ -335,9 +339,7 @@ impl FrameDecoder {
                             })
                         {
                             drop(self.multiplex.take());
-                            self.multiplex = msc::Decoder::new(
-                                fac.msc_bits_per_cell, mux, self.allocate_msc_metrics,
-                            );
+                            self.multiplex = msc::Decoder::new(fac.msc_bits_per_cell, mux);
                         }
                     }
                 }

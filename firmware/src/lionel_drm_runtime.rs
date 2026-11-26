@@ -1,8 +1,8 @@
 extern crate alloc;
 
+#[cfg(feature = "drm-hf-audio")]
 use alloc::vec::Vec;
 use astra918_firmware::lionel_drm::{Status, receiver::Decoder};
-use decdrm_embedded_core::fec::BitMetric;
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::RefCell,
@@ -19,12 +19,12 @@ struct Storage {
     bulk_base: usize,
 }
 
-// Shared on-chip memory for timed decoders, I/Q transport and hot Mode E
-// metrics. Combined FreeDV builds retain the smaller arena.
+// Small decoder allocations and the I/Q transport ring. Large Mode E
+// metrics borrow the same linker workspace as the timed decoders.
 const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") {
     80 * 1024
 } else {
-    218 * 1024
+    90 * 1024
 };
 #[unsafe(link_section = ".uninit.drm_heap")]
 static mut FAST_HEAP: MaybeUninit<[u64; FAST_HEAP_BYTES / 8]> = MaybeUninit::uninit();
@@ -68,20 +68,6 @@ unsafe impl GlobalAlloc for PsramHeap {
                 unsafe { owner.deallocate(ptr, layout) };
             });
         }
-    }
-}
-
-fn reserve_mode_e_metrics(capacity: usize) -> Vec<BitMetric> {
-    let layout = Layout::array::<BitMetric>(capacity).expect("Mode E metric layout");
-    let pointer = critical_section::with(|cs| {
-        HEAP.0.borrow_ref_mut(cs).fast.allocate_first_fit(layout).ok()
-    });
-    if let Some(pointer) = pointer {
-        // SAFETY: The reservation belongs to the global allocator's fast
-        // heap. Vec starts empty and will release the original layout to it.
-        unsafe { Vec::from_raw_parts(pointer.cast::<BitMetric>().as_ptr(), 0, capacity) }
-    } else {
-        Vec::with_capacity(capacity)
     }
 }
 
@@ -430,19 +416,34 @@ pub async fn audio_task() {
 
 /// Recover DRM+ control and multiplex blocks on core 1.
 #[inline(never)]
-pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
+pub fn receive_mode_e(
+    command: u32,
+    current: &AtomicU32,
+    dropped: &AtomicU32,
+    workspace: &mut [MaybeUninit<u64>],
+) {
     use astra918_firmware::{
         lionel_drm::{Lock, receiver::Services},
-        lionel_drm_mode_e::{FrameDecoder, Frontend},
+        lionel_drm_mode_e::{FrameDecoder, Frontend, MscMetrics},
     };
     use embassy_time::Instant;
 
     const SYMBOL_SAMPLES: u64 = 600;
     const REPORT_BLOCKS: usize = 240_000 / 64;
+    const METRIC_WORDS: usize = size_of::<MscMetrics>() / size_of::<u64>();
+    const _: () = assert!(size_of::<MscMetrics>().is_multiple_of(size_of::<u64>()));
+    const _: () = assert!(align_of::<MscMetrics>() <= align_of::<u64>());
+
+    let mut metrics = workspace.get_mut(..METRIC_WORDS).map(|words| {
+        words.fill(MaybeUninit::new(0));
+        // SAFETY: This exclusive, aligned slice has the size of MscMetrics.
+        // The words are initialized to zero, valid for both f32 fields.
+        unsafe { &mut *words.as_mut_ptr().cast::<MscMetrics>() }
+    });
 
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
-    let mut decoder = FrameDecoder::with_msc_metrics(reserve_mode_e_metrics);
+    let mut decoder = FrameDecoder::default();
     let mut services = Services::for_firmware();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
@@ -480,7 +481,9 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
         let stage = services.stage();
         for (i, q) in iq.samples {
             if frontend.push(i, q) {
-                if let Some(frame) = decoder.push_symbol(frontend.carriers()) {
+                if let Some(frame) =
+                    decoder.push_symbol_with_metrics(frontend.carriers(), metrics.as_deref_mut())
+                {
                     fac = fac.saturating_add(1);
                     services.update_mode_e_fac(frame);
                     last_fac = Some(iq.index);

@@ -504,7 +504,9 @@ fn decoder_core() -> ! {
             timed = None;
             match kind {
                 DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
-                DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(command, &DECODER_COMMAND, &DECODER_DROPPED),
+                DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
+                    command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
+                ),
                 _ => unreachable!(),
             }
             continue;

@@ -8,7 +8,7 @@ mod fft;
 mod msc;
 use fft::SymbolFft;
 pub use fac::{FrameDecoder, ModeEFac, ModeESdc};
-pub use msc::ModeEMsc;
+pub use msc::{ModeEMsc, MscMetrics};
 
 const N: usize = 270;
 const GUARD: usize = 30;
@@ -286,6 +286,7 @@ mod tests {
     #[test]
     fn mode_e_msc_payload_sizes_and_fec() {
         use decdrm_embedded_core::fec::{
+            BitMetric,
             mlc::{MlcDecoder, MlcEncoder, MlcParams, MscProtection},
             qam::{EqCell, Mapping},
         };
@@ -308,8 +309,12 @@ mod tests {
                     .collect();
                 cells[113].chan = 0.0; // Erasure forces the soft decoder.
                 let mut output = alloc::vec::Vec::new();
-                MlcDecoder::new(params, 1).decode(&cells, &mut output);
+                let mut decoder = MlcDecoder::new(params, 1);
+                decoder.decode(&cells, &mut output);
                 assert_eq!(output, source, "{mapping:?}, protection {part_b}");
+                let mut workspace = alloc::vec![BitMetric::ERASURE; mapping.coded_bits_per_level(cells.len())];
+                decoder.decode_with_metrics(&cells, &mut output, &mut workspace);
+                assert_eq!(output, source, "borrowed metrics, {mapping:?}, protection {part_b}");
             }
         }
     }
@@ -360,6 +365,10 @@ mod tests {
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
         let mut fac = FrameDecoder::default();
+        let mut metrics: alloc::boxed::Box<MscMetrics> = alloc::vec![
+            decdrm_embedded_core::fec::BitMetric::ERASURE;
+            size_of::<MscMetrics>() / size_of::<decdrm_embedded_core::fec::BitMetric>()
+        ].into_boxed_slice().try_into().unwrap();
         let mut services = crate::lionel_drm::receiver::Services::for_firmware();
         let mut crc_good = 0;
         let mut sdc_good = 0;
@@ -379,7 +388,7 @@ mod tests {
                 i16::from_le_bytes([frame[2], frame[3]]),
             ) {
                 locked += 1;
-                if let Some(frame) = fac.push_symbol(frontend.carriers()) {
+                if let Some(frame) = fac.push_symbol_with_metrics(frontend.carriers(), Some(&mut metrics)) {
                     services.update_mode_e_fac(frame);
                     if crc_good == 0 {
                         std::println!("First CRC-valid Mode E FAC {frame:?}");

@@ -209,16 +209,27 @@ impl Mapping {
         order: Option<&BitInterleaver>,
         out: &mut Vec<BitMetric>,
     ) {
+        out.resize(self.coded_bits_per_level(cells.len()), BitMetric::ERASURE);
+        self.write_metrics_into(cells, level, decided, iteration, kind, order, out);
+    }
+
+    pub(crate) fn write_metrics_into(
+        self,
+        cells: &[EqCell],
+        level: usize,
+        decided: &[Vec<u8>],
+        iteration: bool,
+        kind: MetricKind,
+        order: Option<&BitInterleaver>,
+        out: &mut [BitMetric],
+    ) {
         let nl = self.levels();
         let axis = self.level_axis(level);
         let target_bit = self.level_bit(level);
         let count = self.coded_bits_per_level(cells.len());
+        assert_eq!(out.len(), count);
         if let Some(order) = order {
             assert_eq!(order.len(), count);
-            out.resize(count, BitMetric::ERASURE);
-        } else {
-            out.clear();
-            out.reserve(count);
         }
 
         let mut known_levels = [(0, &[][..]); 6];
@@ -327,7 +338,7 @@ impl Mapping {
             if let Some(order) = order {
                 out[order.deinterleaved_position(k)] = metric;
             } else {
-                out.push(metric);
+                out[k] = metric;
             }
         };
 
@@ -370,7 +381,7 @@ fn point_pair(value: f32, weight: f32, points: [f32; 2]) -> BitMetric {
 fn write_linear_axes(
     cells: &[EqCell],
     order: Option<&BitInterleaver>,
-    out: &mut Vec<BitMetric>,
+    out: &mut [BitMetric],
     metric: impl Fn(f32, f32, usize) -> BitMetric,
 ) {
     let metrics = cells.iter().enumerate().flat_map(|(index, cell)| {
@@ -382,7 +393,9 @@ fn write_linear_axes(
             out[order.deinterleaved_position(position)] = value;
         }
     } else {
-        out.extend(metrics);
+        for (slot, value) in out.iter_mut().zip(metrics) {
+            *slot = value;
+        }
     }
 }
 

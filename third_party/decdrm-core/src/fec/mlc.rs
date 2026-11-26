@@ -498,15 +498,24 @@ impl MlcDecoder {
         &self.params
     }
 
-    /// Supply reusable storage for the soft metrics, for example from SRAM.
-    pub fn with_metrics(mut self, storage: Vec<BitMetric>) -> Self {
-        self.metrics = storage;
-        self
-    }
-
     /// Decode `params.cells` equalised cells into `params.total_bits()` bits
     /// (energy dispersal removed).
     pub fn decode(&mut self, cells: &[EqCell], out: &mut Vec<u8>) -> MlcDecodeInfo {
+        let mut metrics = core::mem::take(&mut self.metrics);
+        metrics.resize(self.params.mapping.coded_bits_per_level(cells.len()), BitMetric::ERASURE);
+        let info = self.decode_with_metrics(cells, out, &mut metrics);
+        self.metrics = metrics;
+        info
+    }
+
+    /// Decode using an exclusive, reusable soft metric buffer supplied by
+    /// the caller. Its length is the mapping's coded bit count per level.
+    pub fn decode_with_metrics(
+        &mut self,
+        cells: &[EqCell],
+        out: &mut Vec<u8>,
+        metrics: &mut [BitMetric],
+    ) -> MlcDecodeInfo {
         let p = &self.params;
         assert_eq!(cells.len(), p.cells, "MLC cell count mismatch");
         let nl = p.levels.len();
@@ -526,22 +535,22 @@ impl MlcDecoder {
             let mut all_exact = pass == 0;
             for j in 0..nl {
                 let il = p.levels[j].interleaver.map(|i| &self.interleavers[i]);
-                p.mapping.write_metrics(
+                p.mapping.write_metrics_into(
                     cells,
                     j,
                     &self.decided,
                     pass > 0,
                     self.metric,
                     il,
-                    &mut self.metrics,
+                    metrics,
                 );
                 // A later pass can resolve an ambiguity at this level after
                 // the other levels have supplied their re-encoded bits.
-                let exact = ViterbiDecoder::exact(&self.metrics, &self.masks[j], &mut self.info[j]);
+                let exact = ViterbiDecoder::exact(metrics, &self.masks[j], &mut self.info[j]);
                 all_exact &= exact.is_some();
                 info.path_metrics[j] = exact.unwrap_or_else(|| {
                     self.viterbi
-                        .decode(&self.metrics, &self.masks[j], &mut self.info[j])
+                        .decode(metrics, &self.masks[j], &mut self.info[j])
                 });
 
                 let extra_pass_needed = pass < self.iterations && !(all_exact && j + 1 == nl);
