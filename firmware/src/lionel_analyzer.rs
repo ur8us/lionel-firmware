@@ -142,6 +142,23 @@ impl Default for FmAnalyzer {
 }
 
 impl FmAnalyzer {
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.total = FmAccum::default();
+        for tone in &mut self.tones {
+            tone.z1 = 0.0;
+            tone.z2 = 0.0;
+        }
+        for band in self.rds_band.iter_mut().chain(core::iter::once(&mut self.stereo_band)) {
+            band.x1 = 0.0;
+            band.x2 = 0.0;
+            band.y1 = 0.0;
+            band.y2 = 0.0;
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
     pub fn push(&mut self, sample: i16) -> Option<FmReport> {
         let value = f32::from(sample) / 16_383.5;
         let total = &mut self.total;

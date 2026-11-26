@@ -194,6 +194,8 @@ static LCD_FRAME_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FAULTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "basic-receiver"))]
 static FM_ANALYSIS_UPDATES: AtomicU32 = AtomicU32::new(0);
+static FM_WORK_BLOCKS: AtomicU32 = AtomicU32::new(0);
+static FM_WORK_GAPS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "drm-hf")]
 static DRM_SPECTRUM_UPDATES: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_DMA_STALLS: AtomicU32 = AtomicU32::new(0);
@@ -561,14 +563,20 @@ fn decoder_core() -> ! {
     DECODER_CORE_READY.store(true, Ordering::Release);
     loop {
         let command = DECODER_COMMAND.load(Ordering::Acquire);
-        if let Some(kind) = DecoderKind::from_code(command & DECODER_MASK)
-            && let Some(mut workspace) = Workspace::try_acquire()
-        {
-            decode_selection(workspace.decoder(), command, kind);
-        } else {
-            // SIO interrupts still support the flash driver's pause/resume handshake.
-            cortex_m::asm::wfe();
+        if let Some(kind) = DecoderKind::from_code(command & DECODER_MASK) {
+            let needs_workspace = kind.slot_period_us().is_some()
+                || kind.is_freedv() || kind == DecoderKind::DrmVhf;
+            if !needs_workspace {
+                decode_selection(&mut [], command, kind);
+                continue;
+            }
+            if let Some(mut workspace) = Workspace::try_acquire() {
+                decode_selection(workspace.decoder(), command, kind);
+                continue;
+            }
         }
+        // SIO interrupts still support the flash driver's pause/resume handshake.
+        cortex_m::asm::wfe();
     }
 }
 
@@ -955,9 +963,11 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             } else if let DecoderSession::Fm(fm_analyzer, multiplex) = &mut session {
                 if block.mode == Mode::Wfm && block.sample_rate == 240_000 {
                     if !continuous {
-                        *fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
-                        *multiplex = Default::default();
+                        fm_analyzer.reset();
+                        multiplex.reset();
+                        FM_WORK_GAPS.fetch_add(1, Ordering::Relaxed);
                     }
+                    FM_WORK_BLOCKS.fetch_add(1, Ordering::Relaxed);
                     for &sample in &block.samples[..usize::from(block.len)] {
                         if let Some(mpx) = multiplex.push_pair(sample, true)
                             && let Some(report) = fm_analyzer.push(mpx)
@@ -975,7 +985,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 if block.mode == Mode::Wfm && block.sample_rate == 240_000 {
                     if !continuous {
                         *rds = lionel_rds::Decoder::default();
-                        *multiplex = Default::default();
+                        multiplex.reset();
                     }
                     let mut updated = false;
                     for &sample in &block.samples[..usize::from(block.len)] {

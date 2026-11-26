@@ -446,7 +446,8 @@ pub struct Wfm {
     previous: Option<(f32, f32)>,
     wide: Fir<WIDE_TAPS>,
     usb: Fir<USB_TAPS>,
-    multiplex: FmMultiplex,
+    multiplex: Fir<65>,
+    multiplex_phase: u8,
     wide_phase: u8,
     usb_phase: u8,
     deemphasis: f32,
@@ -476,34 +477,60 @@ enum WfmTap {
 /// Convert the 240 ksps discriminator into a 160 ksps FM multiplex. The
 /// even/odd holds preserve the phase of the existing 480 ksps tap.
 pub struct FmMultiplex {
-    history: Fir<65>,
-    phase: u8,
-    held: f32,
+    coefficients: [[f32; 33]; 2],
+    samples: [[f32; 33]; 2],
+    next: usize,
+    cadence: u8,
 }
 
 impl Default for FmMultiplex {
     fn default() -> Self {
-        Self { history: Fir::new(68_000.0, INPUT_RATE), phase: 0, held: 0.0 }
+        let kernel = lowpass::<65>(68_000.0, INPUT_RATE);
+        // A discriminator sample is held for two ticks in the 480 kHz
+        // reference filter. Fold adjacent coefficients that see the same
+        // value, using the phase that applies before/after the new sample.
+        let before = core::array::from_fn(|i| {
+            if i == 0 { kernel[0] } else { kernel[2 * i - 1] + kernel[2 * i] }
+        });
+        let after = core::array::from_fn(|i| {
+            if i == 32 { kernel[64] } else { kernel[2 * i] + kernel[2 * i + 1] }
+        });
+        Self { coefficients: [before, after], samples: [[0.0; 33]; 2], next: 0, cadence: 0 }
     }
 }
 
 impl FmMultiplex {
-    #[inline(always)]
-    fn push(&mut self, value: f32) -> Option<f32> {
-        self.history.push(value);
-        self.phase += 1;
-        if self.phase != 3 {
-            return None;
-        }
-        self.phase = 0;
-        Some(self.history.output())
+    pub fn reset(&mut self) {
+        self.samples = [[0.0; 33]; 2];
+        self.next = 0;
+        self.cadence = 0;
     }
 
+    #[inline(always)]
+    fn output(&self, phase: usize) -> f32 {
+        let history = &self.samples.as_flattened()[self.next..self.next + 33];
+        let kernel = &self.coefficients[phase];
+        let mut sum = [0.; 4];
+        for start in (0..32).step_by(4) {
+            sum[0] += history[start] * kernel[start];
+            sum[1] += history[start + 1] * kernel[start + 1];
+            sum[2] += history[start + 2] * kernel[start + 2];
+            sum[3] += history[start + 3] * kernel[start + 3];
+        }
+        (sum[0] + sum[1]) + (sum[2] + sum[3]) + history[32] * kernel[32]
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
     pub fn push_pair(&mut self, phase: i16, half_scale: bool) -> Option<i16> {
-        let previous = self.push(self.held);
-        self.held = f32::from(phase) / 32768.0;
-        let current = self.push(self.held);
-        previous.or(current).map(|sample| pcm(if half_scale { sample } else { sample * 2.0 }))
+        let before = (self.cadence == 1).then(|| self.output(0));
+        let value = f32::from(phase) / 32768.0;
+        self.samples[0][self.next] = value;
+        self.samples[1][self.next] = value;
+        self.next = if self.next == 32 { 0 } else { self.next + 1 };
+        let after = (self.cadence == 2).then(|| self.output(1));
+        self.cadence = if self.cadence == 2 { 0 } else { self.cadence + 1 };
+        before.or(after).map(|sample| pcm(if half_scale { sample } else { sample * 2.0 }))
     }
 }
 
@@ -533,7 +560,8 @@ impl Wfm {
             previous: None,
             wide: Fir::new(f32::from(cutoff), DISCRIMINATOR_RATE),
             usb: Fir::new(4500.0, AUDIO_RATE),
-            multiplex: FmMultiplex::default(),
+            multiplex: Fir::new(68_000.0, INPUT_RATE),
+            multiplex_phase: 0,
             wide_phase: 0,
             usb_phase: 0,
             deemphasis: 0.0,
@@ -582,7 +610,7 @@ impl Wfm {
         if self.iq_half {
             self.iq_first = (i, q);
             let multiplex = if matches!(tap, WfmTap::Multiplex) {
-                self.multiplex.push(self.held_phase)
+                self.multiplex_sample(self.held_phase)
             } else {
                 None
             };
@@ -631,7 +659,7 @@ impl Wfm {
         }
         let mpx = match tap {
             WfmTap::Off => None,
-            WfmTap::Multiplex => self.multiplex.push(phase),
+            WfmTap::Multiplex => self.multiplex_sample(phase),
             WfmTap::Phase => Some(phase),
         };
         self.wide.push(if self.squelch_open { phase } else { 0.0 });
@@ -664,6 +692,16 @@ impl Wfm {
         (Some(self.deemphasis), usb, mpx)
     }
 
+    #[inline(always)]
+    fn multiplex_sample(&mut self, phase: f32) -> Option<f32> {
+        self.multiplex.push(phase);
+        self.multiplex_phase += 1;
+        if self.multiplex_phase != 3 {
+            return None;
+        }
+        self.multiplex_phase = 0;
+        Some(self.multiplex.output())
+    }
 }
 
 /// AM envelope demodulation from 24 ksps I/Q to 12 ksps audio.
