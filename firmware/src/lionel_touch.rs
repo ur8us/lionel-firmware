@@ -293,7 +293,7 @@ impl PresentedView {
         self.navigation_lift.is_some_and(|(previous, last, lifted_at)| {
             // Repeated Back taps intentionally use the same coordinates
             // in submenus. Home changes what those coordinates mean.
-            (previous == Screen::Home || screen == Screen::Home)
+            (screen == Screen::Home || previous == Screen::Home && screen == Screen::Mode)
                 && pressed_at.saturating_sub(lifted_at) < 100_000
                 && last.x.abs_diff(point.x) <= 12 && last.y.abs_diff(point.y) <= 12
         })
@@ -730,6 +730,7 @@ mod tests {
         assert!(shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_063_000));
         assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 502, y: 65 }, 1_063_000));
         assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_101_000));
+        assert!(!shown.is_navigation_rebound(Screen::More, Point { x: 556, y: 59 }, 1_063_000));
         shown.left_view_at(Screen::Settings, Point { x: 555, y: 57 }, 1_000_000);
         assert!(!shown.is_navigation_rebound(Screen::More, Point { x: 556, y: 59 }, 1_063_000));
     }

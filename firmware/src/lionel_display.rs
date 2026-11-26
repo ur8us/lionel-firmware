@@ -376,6 +376,35 @@ mod tests {
     }
 
     #[test]
+    fn cached_tuning_arrows_match_their_triangle_geometry() {
+        use embedded_graphics::primitives::{PrimitiveStyle, Triangle};
+        for (width, height) in [(112, 88), (75, 64)] {
+            for plus in [false, true] {
+                let mut frame = super::Frame::new();
+                let mut reference = super::Frame::new();
+                let bounds = Rectangle::new(Point::new(50, 50), Size::new(width, height));
+                lionel_ui::draw_tuning_symbol(&mut frame, bounds, plus).unwrap();
+                let width = (width / 2) as i32;
+                let height = (height / 2) as i32;
+                let left = bounds.center().x - width / 2;
+                let top = bounds.center().y - height / 2;
+                let stop_x = if plus { left + width - 4 } else { left };
+                let style = PrimitiveStyle::with_fill(Rgb565::WHITE);
+                Rectangle::new(Point::new(stop_x, top), Size::new(4, height as u32))
+                    .into_styled(style).draw(&mut reference).unwrap();
+                let arrow = (width - 8) / 2;
+                for i in 0..2 {
+                    let x = left + if plus { i * arrow } else { i * arrow + 8 };
+                    let (base, tip) = if plus { (x, x + arrow) } else { (x + arrow, x) };
+                    Triangle::new(Point::new(base, top), Point::new(tip, top + height / 2),
+                        Point::new(base, top + height)).into_styled(style).draw(&mut reference).unwrap();
+                }
+                assert_eq!(frame.pixels(), reference.pixels(), "width {width}, plus {plus}");
+            }
+        }
+    }
+
+    #[test]
     fn framebuffer_matches_strip_pixels_in_every_orientation() {
         let settings = Settings::default();
         for orientation in 0..4 {

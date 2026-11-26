@@ -318,10 +318,12 @@ impl Display {
         }
         if panel.screen == Screen::Home {
             let mut target = ThemeTarget::new(frame, settings.theme);
-            if orientation % 2 == 0 {
+            if orientation % 2 == 0
+                && (status_only || panel.seeking || recording || status != ReceiverStatus::Ready)
+            {
                 let status = if panel.seeking { ReceiverStatus::Searching } else { status };
                 let _ = lionel_ui::draw_receive_status(&mut target, panel, settings, level, recording, status);
-            } else if status_only {
+            } else if orientation % 2 == 1 && status_only {
                 let _ = lionel_portrait::draw_receive_status(&mut target, panel, settings, recording);
             }
         }

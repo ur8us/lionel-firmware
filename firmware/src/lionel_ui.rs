@@ -1048,8 +1048,30 @@ pub(crate) fn draw_tuning_symbol<D: DrawTarget<Color = Rgb565>>(
     let stop=4; let arrow=(size.width as i32-stop-4)/2;
     let stop_x=if plus { left+size.width as i32-stop } else { left };
     Rectangle::new(Point::new(stop_x,top),Size::new(stop as u32,size.height)).into_styled(style).draw(target)?;
+    // Rasterize the two fixed icon sizes at build time using the same
+    // embedded-graphics triangles. Keep the generic shape for other sizes.
+    const SPANS: &[u8; 312] = include_bytes!(concat!(env!("OUT_DIR"), "/lionel_arrow_spans.bin"));
+    let span_rows = match (arrow, h) {
+        (24, 44) => Some(0..180),
+        (14, 32) => Some(180..312),
+        _ => None,
+    };
     for index in 0..2 {
         let x=if plus { left+index*arrow } else { left+stop+4+index*arrow };
+        if let Some(rows) = span_rows.clone() {
+            let half = rows.len() / 2;
+            let offset = rows.start + if plus { half } else { 0 };
+            for (y, span) in SPANS[offset..offset + half].chunks_exact(2).enumerate() {
+                target.fill_solid(
+                    &Rectangle::new(
+                        Point::new(x + i32::from(span[0]), top + y as i32),
+                        Size::new(u32::from(span[1]), 1),
+                    ),
+                    Rgb565::WHITE,
+                )?;
+            }
+            continue;
+        }
         let (base,tip)=if plus {(x,x+arrow)} else {(x+arrow,x)};
         Triangle::new(Point::new(base,top),Point::new(tip,top+h/2),Point::new(base,top+h))
             .into_styled(style).draw(target)?;
@@ -1173,7 +1195,6 @@ pub fn draw_home<D: DrawTarget<Color = Rgb565>>(
     let mut antenna=String::<12>::new();let _=write!(antenna,"Ant {}",settings.antenna_label());
     Text::new(&antenna,Point::new(416,17),text).draw(target)?;
     draw_home_arrows(target, false, None)?;
-    Text::new("SIGNAL",Point::new(10,100),text).draw(target)?;
     for (index,label) in ["MODE","STEP","RF/IF","AUDIO","MORE..."].into_iter().enumerate() {
         let left=index as i32*128;
         // Two-line controls occupy two 30-pixel cells; More has one centered cell.
@@ -1309,6 +1330,14 @@ pub fn draw_status_state<D: DrawTarget<Color = Rgb565>>(
             .into_styled(active)
             .draw(target)?;
     }
+    draw_receiver_badges(target, recording, status)
+}
+
+fn draw_receiver_badges<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    recording: bool,
+    status: ReceiverStatus,
+) -> Result<(), D::Error> {
     if status != ReceiverStatus::Ready {
         let (label, color) = match status {
             ReceiverStatus::Starting => ("START", Rgb565::YELLOW),
@@ -1354,12 +1383,12 @@ pub(crate) fn draw_signal_meter<D: DrawTarget<Color=Rgb565>>(
 }
 
 pub fn draw_receive_status<D:DrawTarget<Color=Rgb565>>(
-    target:&mut D,panel:&Panel,settings:&Settings,level:u8,recording:bool,status:ReceiverStatus,
+    target:&mut D,panel:&Panel,settings:&Settings,_level:u8,recording:bool,status:ReceiverStatus,
 )->Result<(),D::Error> {
-    draw_status_state(target,level,recording,status)?;
-    Rectangle::new(Point::new(0,81),Size::new(310,25))
+    Rectangle::new(Point::new(0,81),Size::new(416,25))
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(1,6,6))).draw(target)?;
-    draw_signal_meter(target,panel,settings,Point::new(10,100),Rectangle::new(Point::new(80,89),Size::new(224,12)))
+    draw_signal_meter(target,panel,settings,Point::new(10,100),Rectangle::new(Point::new(80,89),Size::new(224,12)))?;
+    draw_receiver_badges(target, recording, status)
 }
 
 /// The editor option corresponding to the last acknowledged receiver setting.
@@ -1545,8 +1574,6 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::Home {
         let shown=Settings { muted: settings.muted || panel.quick_muted, ..*settings };
         draw_home(target, &shown)?;
-        Rectangle::new(Point::new(0,81),Size::new(310,25))
-            .into_styled(PrimitiveStyle::with_fill(Rgb565::new(1,6,6))).draw(target)?;
         draw_signal_meter(target,panel,settings,Point::new(10,100),Rectangle::new(Point::new(80,89),Size::new(224,12)))?;
         let outline = PrimitiveStyle::with_stroke(Rgb565::WHITE, 1);
         Rectangle::new(Point::new(602, 4), Size::new(30, 14))

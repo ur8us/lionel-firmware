@@ -25,8 +25,36 @@ fn write_ui_font_rows() {
     fs::write(output, rows).expect("write the Lionel UI font rows");
 }
 
+fn write_tuning_arrow_spans() {
+    use embedded_graphics::{
+        pixelcolor::BinaryColor, prelude::*, primitives::{PrimitiveStyle, Triangle},
+    };
+    let mut spans = Vec::new();
+    for (width, height) in [(24, 44), (14, 32)] {
+        for (base, tip) in [(width, 0), (0, width)] {
+            let triangle = Triangle::new(
+                Point::new(base, 0),
+                Point::new(tip, height / 2),
+                Point::new(base, height),
+            ).into_styled(PrimitiveStyle::with_fill(BinaryColor::On));
+            let mut rows = vec![(u8::MAX, 0u8); height as usize + 1];
+            for Pixel(p, _) in triangle.pixels() {
+                let (start, end) = &mut rows[p.y as usize];
+                *start = (*start).min(p.x as u8);
+                *end = (*end).max(p.x as u8 + 1);
+            }
+            for (start, end) in rows {
+                spans.extend(if end > start { [start, end - start] } else { [0, 0] });
+            }
+        }
+    }
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lionel_arrow_spans.bin");
+    fs::write(output, spans).expect("write the tuning arrow spans");
+}
+
 fn main() {
     write_ui_font_rows();
+    write_tuning_arrow_spans();
     let dictionary = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("js8_dictionary.bin");
     println!("cargo:rerun-if-env-changed=LIONEL_JS8_SOURCE");
     if let Some(source) = env::var_os("LIONEL_JS8_SOURCE") {
