@@ -2599,9 +2599,7 @@ async fn main(spawner: Spawner) {
     let power_button = Input::new(p.PIN_38, Pull::Up);
     spawner.spawn(power_task(power_hold, power_button).unwrap());
     spawner.spawn(diagnostics_task().unwrap());
-    let amplifier = psram_bytes
-        .is_none()
-        .then(|| Output::new(p.PIN_0, Level::Low));
+    let amplifier = Some(Output::new(p.PIN_0, Level::Low));
     let mut reset = Output::new(p.PIN_43, Level::Low);
     Timer::after_millis(20).await;
     reset.set_high();
