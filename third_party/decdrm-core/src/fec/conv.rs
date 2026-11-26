@@ -14,7 +14,7 @@ use num_traits::Float;
 
 /// Parity of the tap-masked 7-bit register for mother-code output `j`.
 #[inline]
-pub fn mother_output(reg: u8, j: usize) -> u8 {
+pub const fn mother_output(reg: u8, j: usize) -> u8 {
     ((reg & GENERATORS[j]).count_ones() & 1) as u8
 }
 

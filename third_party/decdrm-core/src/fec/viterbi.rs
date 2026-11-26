@@ -26,19 +26,20 @@ pub struct ViterbiDecoder {
 }
 
 /// For new state `s` and predecessor choice `c` (0 ⇒ `s>>1`, 1 ⇒ `(s>>1)|32`), the
-/// four mother-code output bits packed as `b0 | b1<<1 | b2<<2 | b3<<3`.
-fn output_table() -> [[u8; 2]; NUM_STATES] {
+/// three distinct mother-code output bits packed as `b0 | b1<<1 | b2<<2`.
+const fn output_table() -> [[u8; 2]; NUM_STATES] {
     let mut t = [[0u8; 2]; NUM_STATES];
-    for (s, entry) in t.iter_mut().enumerate() {
-        for c in 0..2 {
+    let mut s = 0;
+    while s < NUM_STATES {
+        let mut c = 0;
+        while c < 2 {
             let pred = (s >> 1) | (c << 5);
             let reg = (((pred << 1) | (s & 1)) & 0x7F) as u8;
-            let mut w = 0u8;
-            for j in 0..4 {
-                w |= mother_output(reg, j) << j;
-            }
-            entry[c] = w;
+            t[s][c] = mother_output(reg, 0) | mother_output(reg, 1) << 1
+                | mother_output(reg, 2) << 2;
+            c += 1;
         }
+        s += 1;
     }
     t
 }
@@ -111,7 +112,7 @@ impl ViterbiDecoder {
     ) -> f32 {
         let steps = masks.len();
         let num_bits = steps.saturating_sub(CONSTRAINT_LENGTH - 1);
-        let outputs = output_table();
+        const OUTPUTS: [[u8; 2]; NUM_STATES] = output_table();
 
         self.decisions.clear();
         self.decisions.resize(steps, 0);
@@ -121,25 +122,24 @@ impl ViterbiDecoder {
         old[0] = 0.0;
         let mut new = [0.0f32; NUM_STATES];
         let mut pos = 0usize;
-        // Branch metric of each of the 16 possible output words for this step.
-        let mut word_metric = [0.0f32; 16];
+        // Branch metric of each of the eight possible output words for this step.
+        let mut word_metric = [0.0f32; 8];
 
         for (step, &mask) in masks.iter().enumerate() {
             // Gather the soft values of the outputs actually transmitted.
-            let mut m = [BitMetric::ERASURE; 4];
+            let mut m = [BitMetric::ERASURE; 3];
             for (j, mj) in m.iter_mut().enumerate() {
                 if mask & (1 << j) != 0 {
                     *mj = metrics.get(pos).copied().unwrap_or(BitMetric::ERASURE);
                     pos += 1;
                 }
             }
-            // The fifth and sixth mother-code outputs repeat b1 and b2.
-            // Sum their costs into the existing four-output branch table.
-            for (output, repeated) in [(4, 1), (5, 2)] {
-                if mask & (1 << output) != 0 {
+            // The last three generator polynomials repeat the first three.
+            for (repeated, mj) in m.iter_mut().enumerate() {
+                if mask & (1 << (repeated + 3)) != 0 {
                     let value = metrics.get(pos).copied().unwrap_or(BitMetric::ERASURE);
-                    m[repeated].to0 += value.to0;
-                    m[repeated].to1 += value.to1;
+                    mj.to0 += value.to0;
+                    mj.to1 += value.to1;
                     pos += 1;
                 }
             }
@@ -152,16 +152,17 @@ impl ViterbiDecoder {
             }
 
             let mut dec = 0u64;
-            for s in 0..NUM_STATES {
+            // Keep the small lookup and path costs together for each state.
+            for (s, (new, outputs)) in new.iter_mut().zip(OUTPUTS).enumerate() {
                 let p0 = s >> 1;
                 let p1 = p0 | 32;
-                let m0 = old[p0] + word_metric[outputs[s][0] as usize];
-                let m1 = old[p1] + word_metric[outputs[s][1] as usize];
+                let m0 = old[p0] + word_metric[outputs[0] as usize];
+                let m1 = old[p1] + word_metric[outputs[1] as usize];
                 if m1 < m0 {
-                    new[s] = m1;
+                    *new = m1;
                     dec |= 1u64 << s;
                 } else {
-                    new[s] = m0;
+                    *new = m0;
                 }
             }
             self.decisions[step] = dec;
