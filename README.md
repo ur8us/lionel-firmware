@@ -188,6 +188,15 @@ The default ELF matches `artifacts/lionel-full`. Pass `--elf path/to/lionel.elf`
 
 Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled to Lionel. The default TX gain is −60 dB for a direct connection. Use `--gain` to set a different transmitter level. The script uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
 
+The executable DRM launchers all use **99.125 MHz** on Lionel's VHF input and repeat five seconds of I/Q for 30 seconds. Open **More… → DRM Test** and choose the profile printed by the launcher.
+
+- [Mode B Magnifico](scripts/play-drm-b-magnifico.sh)
+- [Mode B xHE-AAC and slides](scripts/play-drm-b-xhe-aac.sh)
+- [Mode B Journaline bench fixture](scripts/play-drm-b-journaline.sh)
+- [Mode E Magnifico](scripts/play-drm-e-magnifico.sh)
+
+The Magnifico and xHE-AAC launchers read recordings from `/media/dn/HDD500/Music` by default. Set `DRM_IQ_DIR` to use another folder. The Journaline launcher reads the generated fixture under `artifacts/drm-bench/`. Run any launcher with `--seconds 60` for a longer transmission or `--output-iq PATH` to save the prepared samples without transmitting. Set `PLUTO_URI` for a different Pluto address. To change frequency, set `DRM_RF_HZ` and `DRM_LO_HZ` together.
+
 ```sh
 # Check a carrier on the VHF input with a Pluto configured for extended tuning.
 python3 scripts/pluto_drm.py carrier 99125000 --lo-hz 99025000 --am-tone 1125 --seconds 8
