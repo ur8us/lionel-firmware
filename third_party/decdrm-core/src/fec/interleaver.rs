@@ -60,6 +60,16 @@ impl BitInterleaver {
         self.len() == 0
     }
 
+    /// Coded position after removing transmit bit interleaving.
+    pub(crate) fn deinterleaved_position(&self, position: usize) -> usize {
+        let part_a = self.table_a.len();
+        if position < part_a {
+            self.table_a[position]
+        } else {
+            part_a + self.table_b[position - part_a]
+        }
+    }
+
     /// Transmit direction: `out[i] = in[Π(i)]` within each block.
     pub fn interleave<T: Copy>(&self, data: &mut [T]) {
         let (a, b) = data.split_at_mut(self.table_a.len());

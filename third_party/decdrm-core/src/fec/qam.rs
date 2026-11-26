@@ -8,7 +8,7 @@
 //! quadrature bits as six separate levels (0Re, 0Im, 1Re, 1Im, 2Re, 2Im), one coded
 //! bit per cell each.
 
-use super::BitMetric;
+use super::{BitMetric, interleaver::BitInterleaver};
 use crate::Cplx;
 use crate::tables;
 use alloc::{
@@ -195,11 +195,30 @@ impl Mapping {
         kind: MetricKind,
         out: &mut Vec<BitMetric>,
     ) {
+        self.write_metrics(cells, level, decided, iteration, kind, None, out);
+    }
+
+    pub(crate) fn write_metrics(
+        self,
+        cells: &[EqCell],
+        level: usize,
+        decided: &[Vec<u8>],
+        iteration: bool,
+        kind: MetricKind,
+        order: Option<&BitInterleaver>,
+        out: &mut Vec<BitMetric>,
+    ) {
         let nl = self.levels();
         let axis = self.level_axis(level);
         let target_bit = self.level_bit(level);
-        out.clear();
-        out.reserve(self.coded_bits_per_level(cells.len()));
+        let count = self.coded_bits_per_level(cells.len());
+        if let Some(order) = order {
+            assert_eq!(order.len(), count);
+            out.resize(count, BitMetric::ERASURE);
+        } else {
+            out.clear();
+            out.reserve(count);
+        }
 
         let mut known_levels = [(0, &[][..]); 6];
         let mut known_count = 0;
@@ -262,10 +281,15 @@ impl Mapping {
                     best[bit] = m;
                 }
             }
-            out.push(BitMetric {
+            let metric = BitMetric {
                 to0: best[0],
                 to1: best[1],
-            });
+            };
+            if let Some(order) = order {
+                out[order.deinterleaved_position(k)] = metric;
+            } else {
+                out.push(metric);
+            }
         };
 
         match axis {
@@ -293,6 +317,36 @@ impl Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_metric_order_matches_separate_deinterleaving() {
+        let cells: Vec<_> = (0..64)
+            .map(|i| EqCell {
+                sig: Cplx::new(i as f32 * 0.037 - 1.1, i as f32 * 0.023 - 0.7),
+                chan: (i % 7) as f32 * 0.1,
+            })
+            .collect();
+        let mut normal = Vec::new();
+        let mut direct = Vec::new();
+        for mapping in all() {
+            let count = mapping.coded_bits_per_level(cells.len());
+            let order = BitInterleaver::new(32, count - 32, 13);
+            let decisions: Vec<Vec<u8>> = (0..mapping.levels())
+                .map(|level| (0..count - level * 3).map(|i| ((i + level) % 2) as u8).collect())
+                .collect();
+            for level in 0..mapping.levels() {
+                for iteration in [false, true] {
+                    let kind = MetricKind::HuberAmplitude(0.25);
+                    mapping.metrics(&cells, level, &decisions, iteration, kind, &mut normal);
+                    order.deinterleave(&mut normal);
+                    mapping.write_metrics(
+                        &cells, level, &decisions, iteration, kind, Some(&order), &mut direct,
+                    );
+                    assert_eq!(direct, normal, "{mapping:?} level {level}");
+                }
+            }
+        }
+    }
 
     fn all() -> [Mapping; 5] {
         [

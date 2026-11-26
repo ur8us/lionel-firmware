@@ -52,8 +52,8 @@ impl ViterbiDecoder {
     }
 
     /// The maximum-likelihood result is trivial when every received hard
-    /// decision matches a terminated codeword. Erasures and inconsistent
-    /// decisions go through the soft decoder.
+    /// decision matches a terminated codeword. An erased output adds the
+    /// same cost either way, provided another output determines the step.
     pub fn exact(metrics: &[BitMetric], masks: &[PunctureMask], out: &mut Vec<u8>) -> Option<f32> {
         let data_bits = masks.len().checked_sub(CONSTRAINT_LENGTH - 1)?;
         out.clear();
@@ -77,6 +77,9 @@ impl ViterbiDecoder {
                 } else if cost.to1 < cost.to0 {
                     total += cost.to1;
                     1
+                } else if cost.to0 == cost.to1 && cost.to0.is_finite() {
+                    total += cost.to0;
+                    continue;
                 } else {
                     return None;
                 };
@@ -238,6 +241,27 @@ mod tests {
             dec.decode(&hard_metrics(&coded), &masks, &mut out);
             assert_eq!(out, bits, "rate index {rate}");
         }
+    }
+
+    #[test]
+    fn exact_decoding_recovers_from_redundant_erased_outputs() {
+        let bits = [1, 0, 0, 1, 0, 1, 1, 0];
+        let masks = [0b000_111; 14];
+        let mut coded = Vec::new();
+        encode(&bits, &masks, &mut coded);
+        let mut costs = hard_metrics(&coded);
+        for group in costs.chunks_exact_mut(3) {
+            group[0] = BitMetric { to0: 0.2, to1: 0.2 };
+        }
+        let mut soft = Vec::new();
+        let mut exact = Vec::new();
+        let reference = ViterbiDecoder::new().decode(&costs, &masks, &mut soft);
+        let direct = ViterbiDecoder::exact(&costs, &masks, &mut exact).unwrap();
+        assert_eq!(exact, bits);
+        assert_eq!(exact, soft);
+        assert!((reference - direct).abs() < 1e-6);
+        costs[3..6].fill(BitMetric::ERASURE);
+        assert!(ViterbiDecoder::exact(&costs, &masks, &mut exact).is_none());
     }
 
     #[test]

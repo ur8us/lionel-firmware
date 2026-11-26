@@ -519,23 +519,19 @@ impl MlcDecoder {
         for pass in 0..=self.iterations {
             let mut all_exact = pass == 0;
             for j in 0..nl {
-                p.mapping.metrics(
+                let il = p.levels[j].interleaver.map(|i| &self.interleavers[i]);
+                p.mapping.write_metrics(
                     cells,
                     j,
                     &self.decided,
                     pass > 0,
                     self.metric,
+                    il,
                     &mut self.metrics,
                 );
-                let il = p.levels[j].interleaver;
-                if let Some(t) = il {
-                    self.interleavers[t].deinterleave(&mut self.metrics);
-                }
-                let exact = if pass == 0 {
-                    ViterbiDecoder::exact(&self.metrics, &self.masks[j], &mut self.info[j])
-                } else {
-                    None
-                };
+                // A later pass can resolve an ambiguity at this level after
+                // the other levels have supplied their re-encoded bits.
+                let exact = ViterbiDecoder::exact(&self.metrics, &self.masks[j], &mut self.info[j]);
                 all_exact &= exact.is_some();
                 info.path_metrics[j] = exact.unwrap_or_else(|| {
                     self.viterbi
@@ -545,8 +541,8 @@ impl MlcDecoder {
                 if pass < self.iterations || j < last_branch {
                     let mut c = core::mem::take(&mut self.decided[j]);
                     conv::encode(&self.info[j], &self.masks[j], &mut c);
-                    if let Some(t) = il {
-                        self.interleavers[t].interleave(&mut c);
+                    if let Some(order) = il {
+                        order.interleave(&mut c);
                     }
                     self.decided[j] = c;
                 }
