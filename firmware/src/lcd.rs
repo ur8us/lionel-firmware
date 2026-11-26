@@ -223,6 +223,7 @@ impl Display {
         {
             true
         } else {
+            defmt::warn!("LCD initialization timed out");
             crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
             self.recover();
             false
@@ -491,6 +492,7 @@ impl Display {
             .await
             .is_err()
         {
+            defmt::warn!("LCD pixel command timed out");
             crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
             self.recover();
             return false;
@@ -519,10 +521,9 @@ impl Display {
                     );
                 }
             }
-            if !matches!(
-                with_timeout(Duration::from_millis(50), self.send_strip(&pixels[..bytes])).await,
-                Ok(Ok(()))
-            ) {
+            let transfer = with_timeout(Duration::from_millis(50), self.send_strip(&pixels[..bytes])).await;
+            if !matches!(transfer, Ok(Ok(()))) {
+                defmt::warn!("LCD DMA failed at row={} timeout={}", row, transfer.is_err());
                 crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
                 self.recover();
                 return false;
@@ -537,6 +538,7 @@ impl Display {
             .await
             .is_err()
         {
+            defmt::warn!("LCD pixel drain timed out");
             crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
             self.recover();
             return false;

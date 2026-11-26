@@ -17,7 +17,8 @@ pub struct FmReport {
 const FM_RATE: f32 = 160_000.0;
 const FM_SLICE: u32 = 1_600;
 const FM_REPORT_SLICES: u32 = 25;
-const DEVIATION_HZ: f32 = 75_000.0;
+pub(crate) const FM_REFERENCE_DEVIATION_HZ: u32 = 75_000;
+const DEVIATION_HZ: f32 = FM_REFERENCE_DEVIATION_HZ as f32;
 const TAU: f32 = core::f32::consts::TAU;
 type Pair = (f32, f32);
 

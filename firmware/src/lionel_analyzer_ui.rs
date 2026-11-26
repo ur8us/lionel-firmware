@@ -1,11 +1,11 @@
 use crate::lionel::{Mode, Settings};
-use crate::lionel_analyzer::SpectrumProfile;
+use crate::lionel_analyzer::{FM_REFERENCE_DEVIATION_HZ, SpectrumProfile};
 use crate::lionel_ui::{Panel, draw_menu_label};
 use core::fmt::Write;
 use embedded_graphics::{
     mono_font::{
         MonoTextStyle,
-        ascii::{FONT_7X13, FONT_10X20},
+        ascii::{FONT_6X10, FONT_7X13, FONT_10X20},
     },
     pixelcolor::Rgb565,
     prelude::*,
@@ -39,20 +39,21 @@ pub(crate) fn draw_fm<D: DrawTarget<Color = Rgb565>>(
     portrait: bool,
 ) -> Result<(), D::Error> {
     let text = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+    let percent = MonoTextStyle::new(&FONT_6X10, ACCENT);
     let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
     let (x, y) = if portrait { (9, 82) } else { (141, 26) };
     Text::new("FM ANALYSIS", Point::new(x, y), title).draw(target)?;
     let report = panel.fm_report.filter(|_| settings.mode == Mode::Wfm);
     if let Some(report) = report {
-        for (index, (label, hz)) in [
-            ("Peak +", report.positive_hz as i32),
-            ("Peak -", report.negative_hz as i32),
-            ("RMS", report.rms_hz as i32),
-            ("Offset", report.center_hz),
-            ("19k pilot", report.pilot_hz as i32),
-            ("L-R RMS", report.stereo_rms_hz as i32),
-            ("38k leak", report.residual_38_hz as i32),
-            ("RDS RMS", report.rds_rms_hz as i32),
+        for (index, (label, hz, show_percent)) in [
+            ("Peak +", report.positive_hz as i32, false),
+            ("Peak -", report.negative_hz as i32, false),
+            ("RMS", report.rms_hz as i32, false),
+            ("Offset", report.center_hz, false),
+            ("19k pilot", report.pilot_hz as i32, true),
+            ("L-R RMS", report.stereo_rms_hz as i32, false),
+            ("38k leak", report.residual_38_hz as i32, true),
+            ("RDS RMS", report.rds_rms_hz as i32, true),
         ]
         .into_iter()
         .enumerate()
@@ -75,6 +76,14 @@ pub(crate) fn draw_fm<D: DrawTarget<Color = Rgb565>>(
                 )
             };
             Text::new(&line, position, text).draw(target)?;
+            if show_percent {
+                let reference = u64::from(FM_REFERENCE_DEVIATION_HZ);
+                let hundredths = (u64::from(absolute) * 10_000 + reference / 2) / reference;
+                line.clear();
+                let _ = write!(line, "{}.{:02}%", hundredths / 100, hundredths % 100);
+                let position = position + Point::new(7 * (label.len() as i32 + 1), 11);
+                Text::new(&line, position, percent).draw(target)?;
+            }
         }
         let mut line = String::<28>::new();
         match (panel.fm_test, report.tone_separation) {

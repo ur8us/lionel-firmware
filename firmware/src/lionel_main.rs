@@ -1505,6 +1505,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     }
     TOUCH_READY.store(display_ready, Ordering::Release);
     let mut display_retry_at = Instant::now() + Duration::from_secs(2);
+    #[cfg(not(feature = "basic-receiver"))]
+    let mut fm_refresh_at = Instant::now();
     'panel: loop {
         if !display_ready && Instant::now() >= display_retry_at {
             presented.clear();
@@ -1552,7 +1554,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         {
             panel.fm_report = Some(reading);
             FM_ANALYSIS_UPDATES.fetch_add(1, Ordering::Relaxed);
-            dirty = true;
+            dirty |= Instant::now() >= fm_refresh_at;
         }
         #[cfg(feature = "drm-hf")]
         if panel.screen == Screen::DrmSpectrum
@@ -1810,6 +1812,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 if display_ready {
                     display.set_brightness(settings.brightness.max(35));
                     let frame_finished = Instant::now();
+                    #[cfg(not(feature = "basic-receiver"))]
+                    if panel.screen == Screen::FmAnalysis {
+                        fm_refresh_at = frame_finished + Duration::from_millis(500);
+                    }
                     presented.show(panel.screen, panel.display_orientation(), frame_finished.as_micros());
                     PANEL_SCREEN.store(panel.screen as u32, Ordering::Relaxed);
                     if view_changed {

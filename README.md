@@ -168,7 +168,7 @@ The host replay tests use the same decoder and codec bridge with a native FDK li
 
 ### Signal analysis
 
-**More → FM Analysis** measures the received WFM multiplex before de-emphasis. It shows positive and negative peak deviation, RMS deviation, carrier offset, 19 kHz pilot amplitude, stereo difference-band RMS, residual 38 kHz carrier and 57 kHz RDS-band RMS. Measurements are estimates from the receiver's own signal path. For separation, choose **1k Left Only** or **1k Right Only** and apply a 1 kHz tone to that channel at the source. [ITU-R BS.450-4 pilot and subcarrier reference](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.450-4-201910-I%21%21PDF-E.pdf)
+**More → FM Analysis** measures the received WFM multiplex before de-emphasis. It shows positive and negative peak deviation, RMS deviation, carrier offset, 19 kHz pilot amplitude, stereo difference-band RMS, residual 38 kHz carrier and 57 kHz RDS-band RMS. The pilot, residual 38 kHz and RDS levels appear in kHz and as a percentage of 75 kHz deviation. Measurements are estimates from the receiver's own signal path. For separation, choose **1k Left Only** or **1k Right Only** and apply a 1 kHz tone to that channel at the source. [ITU-R BS.450-4 pilot and subcarrier reference](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.450-4-201910-I%21%21PDF-E.pdf)
 
 **More → RDS** opens the decoded RDS pages. The same pages are accessible from FM Analysis. Both screens use the current WFM tuning.
 
