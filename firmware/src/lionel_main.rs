@@ -1307,6 +1307,10 @@ async fn touch_task(mut bus: touch_bus::Bus) {
         let now = Instant::now().as_micros();
         let contact = match report {
             Ok(Ok(report)) => {
+                defmt::info!(
+                    "touch I2C: read_us={=u64} irq_us={=u64} raw={=[u8]:x}",
+                    now, edge_at.unwrap_or(0), &report[..],
+                );
                 for (word, bytes) in TOUCH_REPORT.iter().zip(report.chunks(4)) {
                     let mut padded = [0; 4];
                     padded[..bytes.len()].copy_from_slice(bytes);
@@ -1326,6 +1330,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             }
             _ => {
                 TOUCH_ERRORS.fetch_add(1, Ordering::Relaxed);
+                defmt::info!("touch I2C error: read_us={=u64} irq_us={=u64}", now, edge_at.unwrap_or(0));
                 None
             }
         };
@@ -1365,6 +1370,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             // Discard the incomplete gesture, retaining a cancellation before
             // the latest report so an overflow cannot activate a stale key.
             TOUCH_DROPPED.fetch_add(1, Ordering::Relaxed);
+            defmt::info!("touch queue overflow: event_us={=u64}", stamp);
             TOUCH_EVENTS.clear();
             let _ = TOUCH_EVENTS.try_send((stamp, Contact::Invalid));
             let _ = TOUCH_EVENTS.try_send((stamp, contact));
@@ -1702,13 +1708,21 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     displayed = Some(settings);
                 }
             } else if display_ready && (displayed != Some(settings) || dirty) {
+                let frame_started = Instant::now();
+                let view_changed = !presented.is_current(panel.screen, panel.display_orientation());
                 display_ready = display
                     .redraw(&panel, &settings, status.0 as u8, status.1, status.2, None)
                     .await;
                 if display_ready {
                     display.set_brightness(settings.brightness.max(35));
-                    presented.show(panel.screen, panel.display_orientation(), Instant::now().as_micros());
+                    let frame_finished = Instant::now();
+                    presented.show(panel.screen, panel.display_orientation(), frame_finished.as_micros());
                     PANEL_SCREEN.store(panel.screen as u32, Ordering::Relaxed);
+                    if view_changed {
+                        defmt::info!("panel shown: screen={} view={} shown_us={=u64} frame_us={=u64}",
+                            panel.screen as u8, panel.display_orientation(), frame_finished.as_micros(),
+                            (frame_finished - frame_started).as_micros());
+                    }
                 }
                 if panel.screen == Screen::Home {
                     shown_status = Some(status_key);
@@ -1804,9 +1818,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     break;
                 };
                 touch_quiet_at = Instant::now() + Duration::from_millis(350);
-                // A complete WFM frame can take over a second to rasterize.
-                // Keep complete gestures across that draw; overflow still cancels.
-                if Instant::now().as_micros().saturating_sub(stamp) > 5_000_000 {
+                // Preserve complete gestures queued during a redraw.
+                let handled = Instant::now().as_micros();
+                let queue_us = handled.saturating_sub(stamp);
+                if queue_us > 5_000_000 {
+                    defmt::info!("touch ignored: stale event_us={=u64} queue_us={=u64}", stamp, queue_us);
                     tracker.cancel(&mut panel);
                     dirty |= was_down;
                     was_down = false;
@@ -1823,6 +1839,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     hold.observe(stamp, None);
                     audio_hold.observe(stamp, false);
                     if !presented.accepts(panel.screen, panel.display_orientation(), stamp) {
+                        defmt::info!("touch ignored: view not presented event_us={=u64} screen={} view={}",
+                            stamp, panel.screen as u8, panel.display_orientation());
                         tracker.cancel(&mut panel);
                         dirty = true;
                         continue;
@@ -1866,7 +1884,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     } else {
                         PANEL_STAGE.store(4, Ordering::Relaxed);
                         UI_REQUESTS.send(UiRequest::Edit(edit)).await;
-                        let _ = UI_REPLY.wait().await;
+                        let accepted = UI_REPLY.wait().await;
+                        defmt::info!("touch edit: event_us={=u64} mode={} frequency={} accepted={}",
+                            stamp, next.mode.index() as u8, next.frequency, accepted);
                     }
                 }
                 if let Some(preset) = panel.take_preset() {
@@ -1885,10 +1905,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 if screen_changed { dirty=true; press_rows=None; }
                 let new_press = panel.pressed_bounds();
                 if started || released {
-                    defmt::info!("panel touch: {} view={} screen={}->{} captured={} saving={}",
-                        defmt::Debug2Format(&contact), panel.orientation,
+                    defmt::info!("panel touch: {} view={} screen={}->{} captured={} saving={} event_us={=u64} queue_us={=u64} handler_us={=u64}",
+                        defmt::Debug2Format(&contact), panel.display_orientation(),
                         old_screen as u8, panel.screen as u8, new_press.is_some(),
-                        STORAGE_BUSY.load(Ordering::Acquire));
+                        STORAGE_BUSY.load(Ordering::Acquire), stamp, queue_us,
+                        Instant::now().as_micros().saturating_sub(handled));
                 }
                 let tuning_outline_changed = is_home && panel.screen == Screen::Home
                     && old_tuning != panel.tuning_direction()
@@ -3259,10 +3280,12 @@ async fn control_task(
                 // or codec. The periodic retry owns recovery of an unchanged
                 // RF path; only an RF edit needs to retry it immediately.
                 let rf_edit = astra918_firmware::lionel::requires_rf_restart(current, next, true);
-                let applied = apply(&mut chip, current, next, initialized || !rf_edit)
-                    .await
-                    .is_ok()
-                    && astra918_firmware::lionel::capture_ready_for_edit(
+                let reconfigure = apply(&mut chip, current, next, initialized || !rf_edit).await;
+                if let Err(error) = reconfigure {
+                    defmt::info!("receiver edit failed: mode={} frequency={} error={}",
+                        next.mode.index() as u8, next.frequency, defmt::Debug2Format(&error));
+                }
+                let applied = reconfigure.is_ok() && astra918_firmware::lionel::capture_ready_for_edit(
                         rf_edit,
                         CAPTURE_RUNNING.load(Ordering::Acquire),
                     );

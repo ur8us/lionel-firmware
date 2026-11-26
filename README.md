@@ -178,6 +178,12 @@ The optional firmware reserves one display frame in PSRAM and stages the LCD tra
 
 Use `LIONEL_DRM=off LIONEL_BASIC_RECEIVER=0 python3 scripts/build_firmware.py` to build the full receiver with FM Analysis, RDS and the other decoders while isolating DRM. It writes `artifacts/lionel-full/lionel.uf2`. The decoder core constructs one mode state at a time. Timed modes, DRM and FreeDV borrow the same SRAM workspace when their decoders run.
 
+### Physical touch walkthrough
+
+Connect the debug probe and run `python3 scripts/touch_walkthrough.py` from the project folder. The script attaches to the running receiver. Follow its prompts with your finger and type any observations in the terminal. It saves `firmware.log`, `steps.jsonl` and `session.json` together under `artifacts/touch/`. The trace includes the touch-controller bytes, dropped or rejected events, settings acknowledgements and screen presentation times.
+
+The default ELF matches `artifacts/lionel-full`. Pass `--elf path/to/lionel.elf` for another installed build. Keep the ELF from that build so the probe can decode its trace.
+
 ### Pluto cable replay
 
 Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled to Lionel. The default TX gain is −60 dB for a direct connection. Use `--gain` to set a different transmitter level. The script uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
