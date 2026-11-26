@@ -1,9 +1,7 @@
 //! AXS15231B quad-SPI display driver for the Waveshare 3.49-inch board.
-#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
-extern crate alloc;
 use astra918_firmware::lionel_display::{STRIP_BYTES as BYTES, STRIP_ROWS as ROWS, Strip};
-#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
-use {alloc::boxed::Box, astra918_firmware::lionel_display::Frame};
+#[cfg(not(feature = "basic-receiver"))]
+use astra918_firmware::lionel_display::Frame;
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_rp::{
     Peri, dma,
@@ -47,8 +45,8 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::DMA_IRQ_0> for DmaInter
 pub struct Display {
     #[cfg(feature = "basic-receiver")]
     frame: &'static mut astra918_firmware::lionel_display::Frame,
-    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
-    external_frame: Option<Box<Frame>>,
+    #[cfg(not(feature = "basic-receiver"))]
+    external_frame: Option<&'static mut Frame>,
     _common: pio::Common<'static, PIO1>,
     _program: pio::LoadedProgram<'static, PIO1>,
     _pins: [pio::Pin<'static, PIO1>; 5],
@@ -112,7 +110,7 @@ impl Display {
         Self {
             #[cfg(feature = "basic-receiver")]
             frame: FRAME.take(),
-            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            #[cfg(not(feature = "basic-receiver"))]
             external_frame: None,
             _common: common,
             _program: program,
@@ -243,12 +241,14 @@ impl Display {
         Ok(())
     }
 
-    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
-    pub fn enable_external_frame(&mut self) {
-        let mut storage = Box::<Frame>::new_uninit();
-        Frame::initialize(&mut storage);
-        // SAFETY: Frame::initialize wrote every field in place.
-        self.external_frame = Some(unsafe { storage.assume_init() });
+    /// The caller owns this reserved portion of mapped PSRAM for the display.
+    #[cfg(not(feature = "basic-receiver"))]
+    pub unsafe fn enable_external_frame(&mut self, address: usize) {
+        // SAFETY: Startup reserves an aligned, exclusive Frame allocation.
+        let storage = unsafe { &mut *(address as *mut core::mem::MaybeUninit<Frame>) };
+        Frame::initialize(storage);
+        // SAFETY: Frame::initialize writes every field in place.
+        self.external_frame = Some(unsafe { storage.assume_init_mut() });
     }
 
     #[cfg(not(feature = "basic-receiver"))]
@@ -298,15 +298,14 @@ impl Display {
         if rows.is_empty() {
             return true;
         }
-        #[cfg(feature = "drm-hf")]
-        if let Some(frame) = &mut self.external_frame {
+        if let Some(frame) = self.external_frame.as_deref_mut() {
             use astra918_firmware::lionel_ui;
             frame.set_orientation(orientation);
             frame.set_native_rows(rows.clone());
-            let _ = lionel_ui::draw(frame.as_mut(), panel, settings);
+            let _ = lionel_ui::draw(frame, panel, settings);
             if panel.screen == lionel_ui::Screen::Home && orientation % 2 == 0 {
                 let _ = lionel_ui::draw_receive_status(
-                    &mut lionel_ui::ThemeTarget::new(frame.as_mut(), settings.theme),
+                    &mut lionel_ui::ThemeTarget::new(frame, settings.theme),
                     panel, settings, level, recording, status,
                 );
             }
@@ -322,13 +321,10 @@ impl Display {
         for row in (0..rows.end).step_by(ROWS) {
             let started = Instant::now();
             let bytes = (rows.end - row).min(ROWS) * (BYTES / ROWS);
-            #[cfg(feature = "drm-hf")]
             let external_pixels = self.external_frame.as_ref().map(|frame| {
                 let offset = row * (BYTES / ROWS);
                 &frame.pixels()[offset..offset + bytes]
             });
-            #[cfg(not(feature = "drm-hf"))]
-            let external_pixels: Option<&[u8]> = None;
             if let Some(source) = external_pixels {
                 pixels[..bytes].copy_from_slice(source);
             } else {

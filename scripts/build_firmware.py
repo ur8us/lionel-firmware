@@ -122,10 +122,13 @@ def main():
         artifacts /= "drm-" + drm
     codec2 = bool(os.environ.get("LIONEL_CODEC2_LIB_DIR"))
     js8_dictionary = bool(os.environ.get("LIONEL_JS8_SOURCE"))
-    basic = drm == "off" and not codec2 and not js8_dictionary
+    full_receiver = os.environ.get("LIONEL_BASIC_RECEIVER") == "0"
+    basic = drm == "off" and not codec2 and not js8_dictionary and not full_receiver
     if codec2 or js8_dictionary:
         suffix = ("-freedv" if codec2 else "") + ("-js8" if js8_dictionary else "")
         artifacts = artifacts / ("lionel" + suffix) if drm == "off" else artifacts.with_name(artifacts.name + suffix)
+    elif drm == "off" and full_receiver:
+        artifacts /= "lionel-full"
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "build.json").unlink(missing_ok=True)
     before = source_hash(root)

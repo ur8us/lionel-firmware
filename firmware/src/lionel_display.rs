@@ -27,7 +27,6 @@ impl Frame {
         Self { pixels: [0; FRAME_BYTES], orientation: 0, clip: None }
     }
 
-    #[cfg(feature = "drm-hf")]
     pub fn initialize(storage: &mut core::mem::MaybeUninit<Self>) {
         let frame = storage.as_mut_ptr();
         // SAFETY: Each field is initialized directly in exclusive storage.

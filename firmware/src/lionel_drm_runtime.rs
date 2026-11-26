@@ -71,8 +71,7 @@ unsafe impl GlobalAlloc for PsramHeap {
     }
 }
 
-pub fn init(bytes: u32, cooperative_flash: bool) {
-    let base = crate::lionel_device_info::psram_heap_base(bytes, cooperative_flash);
+pub fn init(base: usize, bytes: u32) {
     // SAFETY: Startup verified this window. The reserved range is exclusive
     // to the allocator and this method runs once, before starting core 1.
     critical_section::with(|cs| unsafe {

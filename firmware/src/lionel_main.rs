@@ -366,6 +366,7 @@ unsafe extern "C" {
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
     history: &'a mut [i16],
+    messages: heapless::Vec<lionel_ft8::Message, 16>,
 }
 
 impl<'a> TimedSession<'a> {
@@ -387,7 +388,37 @@ impl<'a> TimedSession<'a> {
         let history = unsafe {
             core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), HISTORY_SAMPLES)
         };
-        Some(Self { decoder, history })
+        Some(Self { decoder, history, messages: heapless::Vec::new() })
+    }
+}
+
+// Only one of these states is constructed. Timed modes additionally borrow
+// the same linker workspace that DRM and FreeDV use in their exclusive loops.
+enum DecoderSession<'a> {
+    Idle,
+    Timed(TimedSession<'a>),
+    Dcf77(lionel_dcf77::Decoder),
+    Dcf138(lionel_dcf39::Decoder),
+    Rds(lionel_rds::Decoder),
+    Fm(astra918_firmware::lionel_analyzer::FmAnalyzer),
+    Cw(astra918_firmware::lionel_cw::Decoder),
+    Sitor(astra918_firmware::lionel_sitor::Decoder),
+}
+
+impl<'a> DecoderSession<'a> {
+    fn new(workspace: &'a mut [MaybeUninit<u64>], kind: DecoderKind) -> Self {
+        match kind {
+            DecoderKind::Dcf77 => Self::Dcf77(Default::default()),
+            DecoderKind::Dcf138 => Self::Dcf138(Default::default()),
+            DecoderKind::Rds => Self::Rds(Default::default()),
+            DecoderKind::FmAnalysis => Self::Fm(Default::default()),
+            DecoderKind::Cw => Self::Cw(Default::default()),
+            DecoderKind::Sitor => Self::Sitor(Default::default()),
+            _ if kind.slot_period_us().is_some() => {
+                TimedSession::new(workspace, kind).map_or(Self::Idle, Self::Timed)
+            }
+            _ => Self::Idle,
+        }
     }
 }
 
@@ -474,32 +505,25 @@ fn decoder_core() -> ! {
     let mut configured = 0;
     let mut announcement_pending = false;
     let mut stream = StreamTracker::default();
-    let mut dcf = lionel_dcf77::Decoder::default();
     let mut previous_minute: Option<u32> = None;
     let mut dcf_packets = 0u32;
     let mut last_dcf_time: Option<lionel_dcf77::DateTime> = None;
-    let mut efr = lionel_dcf39::Decoder::default();
     let mut previous_efr: Option<(u32, u64)> = None;
     let mut efr_packets = 0u32;
     let mut last_efr_time: Option<lionel_dcf77::DateTime> = None;
-    let mut rds = lionel_rds::Decoder::default();
-    let mut fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
-    let mut cw = astra918_firmware::lionel_cw::Decoder::default();
     let mut last_page = u32::MAX;
-    let mut timed: Option<TimedSession> = None;
+    let mut session = DecoderSession::Idle;
     let mut timed_head = 0usize;
     let mut timed_len = 0usize;
-    let mut sitor = astra918_firmware::lionel_sitor::Decoder::default();
     let mut timed_slot: Option<u64> = None;
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
     let mut timed_wrong_mode = false;
-    let mut timed_messages: heapless::Vec<lionel_ft8::Message, 16> = heapless::Vec::new();
     let mut last_report = 0u32;
     loop {
         let command = DECODER_COMMAND.load(Ordering::Acquire);
         let Some(kind) = DecoderKind::from_code(command & DECODER_MASK) else {
-            timed = None;
+            session = DecoderSession::Idle;
             // Sleep until a selection arrives; SIO interrupts still support
             // the flash driver's pause/resume handshake.
             cortex_m::asm::wfe();
@@ -507,7 +531,7 @@ fn decoder_core() -> ! {
         };
         #[cfg(feature = "drm-hf")]
         if kind.uses_drm_iq() {
-            timed = None;
+            session = DecoderSession::Idle;
             match kind {
                 DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
                 DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
@@ -525,25 +549,17 @@ fn decoder_core() -> ! {
         }
         #[cfg(feature = "freedv")]
         if kind.is_freedv() {
-            timed = None;
+            session = DecoderSession::Idle;
             lionel_freedv_runtime::receive(workspace, command, kind);
             continue;
         }
         if configured != command {
-            dcf = lionel_dcf77::Decoder::default();
             previous_minute = None;
             dcf_packets = 0;
             last_dcf_time = None;
-            efr = lionel_dcf39::Decoder::default();
             previous_efr = None;
             efr_packets = 0;
             last_efr_time = None;
-            rds = lionel_rds::Decoder::default();
-            if kind == DecoderKind::FmAnalysis {
-                fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
-            }
-            sitor = astra918_firmware::lionel_sitor::Decoder::default();
-            cw = astra918_firmware::lionel_cw::Decoder::default();
             last_page = u32::MAX;
             last_report = 0;
             timed_head = 0;
@@ -551,12 +567,9 @@ fn decoder_core() -> ! {
             timed_slot = None;
             timed_collecting = false;
             timed_wrong_mode = false;
-            timed_messages.clear();
             timed_result_ready = false;
-            timed = None;
-            if kind.slot_period_us().is_some() {
-                timed = TimedSession::new(workspace, kind);
-            }
+            session = DecoderSession::Idle;
+            session = DecoderSession::new(workspace, kind);
             configured = command;
             announcement_pending = true;
         }
@@ -574,12 +587,12 @@ fn decoder_core() -> ! {
                 continue;
             }
             let continuous = stream.accept(&block);
-            if command & DECODER_MASK == DecoderKind::Dcf77 as u32
+            if let DecoderSession::Dcf77(dcf) = &mut session
                 && block.mode == Mode::Am
                 && block.sample_rate == 12_000
             {
                 if !continuous {
-                    dcf = lionel_dcf77::Decoder::default();
+                    *dcf = lionel_dcf77::Decoder::default();
                     previous_minute = None;
                 }
                 for sample in &block.samples[..usize::from(block.len)] {
@@ -623,12 +636,12 @@ fn decoder_core() -> ! {
                         text,
                     });
                 }
-            } else if command & DECODER_MASK == DecoderKind::Dcf138 as u32
+            } else if let DecoderSession::Dcf138(efr) = &mut session
                 && block.mode == Mode::Usb
                 && block.sample_rate == 12_000
             {
                 if !continuous {
-                    efr = lionel_dcf39::Decoder::default();
+                    *efr = lionel_dcf39::Decoder::default();
                     previous_efr = None;
                 }
                 let mut new_time = None;
@@ -685,10 +698,11 @@ fn decoder_core() -> ! {
                     });
                 }
             } else if let Some(period_us) = kind.slot_period_us() {
-                let Some(TimedSession {
+                let DecoderSession::Timed(TimedSession {
                     decoder,
                     history: timed_history,
-                }) = timed.as_mut()
+                    messages: timed_messages,
+                }) = &mut session
                 else {
                     if !timed_wrong_mode {
                         let mut text = String::new();
@@ -821,16 +835,16 @@ fn decoder_core() -> ! {
                     timed_len = (timed_len + 1).min(timed_history.len());
                     if timed_collecting && decoder.push(*sample) {
                         timed_collecting = false;
-                        timed_messages = decoder.messages(timed_slot.unwrap_or(0), || {
+                        *timed_messages = decoder.messages(timed_slot.unwrap_or(0), || {
                             DECODER_COMMAND.load(Ordering::Acquire) == command
                         });
                         timed_result_ready = true;
                         last_page = u32::MAX;
                     }
                 }
-            } else if command & DECODER_MASK == DecoderKind::Cw as u32 {
+            } else if let DecoderSession::Cw(cw) = &mut session {
                 if !continuous {
-                    cw = astra918_firmware::lionel_cw::Decoder::default();
+                    *cw = astra918_firmware::lionel_cw::Decoder::default();
                 }
                 if block.mode == Mode::Cw && block.sample_rate == 12_000 {
                     let mut updated = false;
@@ -864,9 +878,9 @@ fn decoder_core() -> ! {
                         last_report = 1;
                     }
                 }
-            } else if kind == DecoderKind::Sitor {
+            } else if let DecoderSession::Sitor(sitor) = &mut session {
                 if !continuous {
-                    sitor = astra918_firmware::lionel_sitor::Decoder::default();
+                    *sitor = astra918_firmware::lionel_sitor::Decoder::default();
                     last_page = u32::MAX;
                 }
                 if block.mode == Mode::Usb && block.sample_rate == 12_000 {
@@ -898,10 +912,10 @@ fn decoder_core() -> ! {
                     });
                     last_report = 1;
                 }
-            } else if kind == DecoderKind::FmAnalysis {
+            } else if let DecoderSession::Fm(fm_analyzer) = &mut session {
                 if block.mode == Mode::Wfm && block.sample_rate == 160_000 {
                     if !continuous {
-                        fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
+                        *fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
                     }
                     for &sample in &block.samples[..usize::from(block.len)] {
                         if let Some(report) = fm_analyzer.push(sample) {
@@ -909,11 +923,11 @@ fn decoder_core() -> ! {
                         }
                     }
                 }
-            } else if command & DECODER_MASK == DecoderKind::Rds as u32 {
+            } else if let DecoderSession::Rds(rds) = &mut session {
                 let page = DECODER_PAGE.load(Ordering::Acquire);
                 if block.mode == Mode::Wfm && block.sample_rate == 160_000 {
                     if !continuous {
-                        rds = lionel_rds::Decoder::default();
+                        *rds = lionel_rds::Decoder::default();
                     }
                     let mut updated = false;
                     for sample in &block.samples[..usize::from(block.len)] {
@@ -2638,9 +2652,25 @@ async fn main(spawner: Spawner) {
     let (flash_bytes, psram_bytes) = lionel_device_info::memory_sizes();
     let flash_support = lionel_flash::FlashSupport::probe();
     defmt::info!("settings flash: jedec={:x} cooperative={}", lionel_flash::JEDEC_ID.load(Ordering::Relaxed), flash_support.supported());
+    #[cfg(any(not(feature = "basic-receiver"), feature = "drm-hf"))]
+    let psram_window = psram_bytes.map(|bytes| {
+        // Reserve one frame at the end of PSRAM. Any decoder heap occupies
+        // the preceding bytes and can never hand the display memory out.
+        let frame_bytes = if cfg!(feature = "basic-receiver") {
+            0
+        } else {
+            size_of::<astra918_firmware::lionel_display::Frame>().next_multiple_of(8) as u32
+        };
+        (
+            lionel_device_info::psram_mapped_base(bytes, flash_support.supported()),
+            bytes - frame_bytes,
+        )
+    });
     #[cfg(feature = "drm-hf")]
-    if let Some(bytes) = psram_bytes.filter(|&v| v >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
-        lionel_drm_runtime::init(bytes, flash_support.supported());
+    if psram_bytes.is_some_and(|v| v >= lionel_drm_runtime::MIN_PSRAM_BYTES)
+        && let Some((base, decoder_bytes)) = psram_window
+    {
+        lionel_drm_runtime::init(base, decoder_bytes);
     }
     #[cfg(not(feature = "basic-receiver"))]
     embassy_rp::multicore::spawn_core1(p.CORE1, CORE1_STACK.take(), decoder_core);
@@ -2699,11 +2729,13 @@ async fn main(spawner: Spawner) {
         p.PWM_SLICE10,
         Irqs,
     );
-    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    #[cfg(not(feature = "basic-receiver"))]
     let display = {
         let mut display = display;
-        if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
-            display.enable_external_frame();
+        if let Some((base, decoder_bytes)) = psram_window {
+            // SAFETY: The boot probe verified this window. The allocator
+            // excludes the aligned frame reservation above decoder_bytes.
+            unsafe { display.enable_external_frame(base + decoder_bytes as usize) };
         }
         display
     };
