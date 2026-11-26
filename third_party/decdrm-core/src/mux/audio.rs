@@ -711,13 +711,29 @@ impl AudioDeframer {
     /// `stream` = lengths of the stream carrying the audio (from the multiplex
     /// description).
     pub fn new(params: &AudioParams, stream: StreamLengths) -> Result<Self, AudioError> {
+        Self::with_framing(params, stream, params.aac_frames_per_super_frame(), params.text_flag)
+    }
+
+    /// Mode E's 200 ms audio superframe, after joining its two logical
+    /// frames and removing the separately carried text pieces.
+    pub fn new_mode_e(params: &AudioParams, stream: StreamLengths) -> Result<Self, AudioError> {
+        let frames = match params.sample_rate_hz {
+            24_000 => Some(5),
+            48_000 => Some(10),
+            _ => None,
+        };
+        Self::with_framing(params, stream, frames, false)
+    }
+
+    fn with_framing(
+        params: &AudioParams,
+        stream: StreamLengths,
+        aac_frames: Option<usize>,
+        text_flag: bool,
+    ) -> Result<Self, AudioError> {
         let (deframer, nominal_frames) = match params.codec {
             AudioCodec::Aac => {
-                let n = params
-                    .aac_frames_per_super_frame()
-                    .ok_or(AudioError::Unsupported(
-                        "AAC sampling rate not allowed in robustness modes A-D",
-                    ))?;
+                let n = aac_frames.ok_or(AudioError::Unsupported("AAC sampling rate for this mode"))?;
                 (Deframer::Aac(AacSuperFrameFormat::aac(n, stream)), Some(n))
             }
             AudioCodec::Opus => (
@@ -730,7 +746,7 @@ impl AudioDeframer {
         };
         Ok(Self {
             deframer,
-            text_flag: params.text_flag,
+            text_flag,
             nominal_frames,
         })
     }

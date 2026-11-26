@@ -75,14 +75,14 @@ impl Status {
 #[cfg(feature = "drm-hf")]
 pub mod receiver {
     use super::{Lock, Service, Status};
-    use alloc::collections::BTreeMap;
+    use alloc::{collections::BTreeMap, vec::Vec};
     use decdrm_embedded_core::{
         drm_data::{
             datagroup::{DataGroup, group_type},
             nml::{NmlBody, NmlObject},
             packet::PacketDemux,
         },
-        mux::{LogicalFrame, sdc::ApplicationInfo},
+        mux::{LogicalFrame, sdc::{ApplicationInfo, StreamLengths}},
     };
     use decdrm_embedded_core::{
         mux::{AudioCodec, AudioDeframer, AudioMode, AudioParams, Ensemble, demultiplex},
@@ -93,6 +93,7 @@ pub mod receiver {
     struct Program {
         key: Option<(u8, AudioParams, usize, usize)>,
         deframer: Option<AudioDeframer>,
+        first_half: Option<LogicalFrame>,
     }
 
     pub struct Decoder {
@@ -174,13 +175,14 @@ pub mod receiver {
         fn push_msc(
             &mut self,
             frame: &decdrm_embedded_core::rx::MscFrame,
+            second_half: Option<bool>,
             audio: &mut impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
             self.frames = self.frames.saturating_add(1);
             let Some(multiplex) = self.ensemble.multiplex() else {
                 return;
             };
-            let logical = demultiplex(frame, multiplex);
+            let mut logical = demultiplex(frame, multiplex);
             self.feed_data(&logical);
             let Some(id) = self.selected() else { return };
             let Some(params) = self.ensemble.service(id).and_then(|s| s.audio.as_ref()) else {
@@ -194,19 +196,59 @@ pub mod receiver {
             if !self.program.key.as_ref().is_some_and(|(short, old, a, b)| {
                 *short == id && old == params && *a == length.part_a && *b == length.part_b
             }) {
-                self.program.key = Some((id, params.clone(), length.part_a, length.part_b));
-                self.program.deframer = AudioDeframer::new(params, length).ok();
+                self.program = Program {
+                    key: Some((id, params.clone(), length.part_a, length.part_b)),
+                    deframer: if second_half.is_some() {
+                        let text = 4 * usize::from(params.text_flag);
+                        length.part_b.checked_sub(text).and_then(|b| {
+                            AudioDeframer::new_mode_e(params, StreamLengths {
+                                part_a: 2 * length.part_a,
+                                part_b: 2 * b,
+                            }).ok()
+                        })
+                    } else {
+                        AudioDeframer::new(params, length).ok()
+                    },
+                    first_half: None,
+                };
             }
-            if let Some(deframer) = self.program.deframer.as_mut()
-                && let Some(Some(logical)) = logical.get(stream_id)
-            {
-                for unit in deframer.push_frame(logical).frames {
-                    if unit.crc_ok != Some(false) && !unit.data.is_empty() {
-                        self.access_units = self.access_units.saturating_add(1);
-                        audio(id, params, &unit.data, unit.crc_byte);
-                    }
+            let Some(frame) = logical.get_mut(stream_id).and_then(Option::take) else {
+                self.program.first_half = None;
+                return;
+            };
+            let Some(deframer) = self.program.deframer.as_mut() else { return };
+            let decoded = if let Some(second_half) = second_half {
+                if !second_half {
+                    self.program.first_half = Some(frame);
+                    return;
+                }
+                let Some(first) = self.program.first_half.take() else { return };
+                let text = 4 * usize::from(params.text_flag);
+                let mut superframe = Vec::with_capacity(first.data.len() + frame.data.len());
+                superframe.extend_from_slice(first.part_a());
+                superframe.extend_from_slice(frame.part_a());
+                for part in [first.part_b(), frame.part_b()] {
+                    let Some(end) = part.len().checked_sub(text) else { return };
+                    superframe.extend_from_slice(&part[..end]);
+                }
+                deframer.push(&superframe)
+            } else {
+                deframer.push_frame(&frame)
+            };
+            for unit in decoded.frames {
+                if unit.crc_ok != Some(false) && !unit.data.is_empty() {
+                    self.access_units = self.access_units.saturating_add(1);
+                    audio(id, params, &unit.data, unit.crc_byte);
                 }
             }
+        }
+
+        pub fn push_mode_e(
+            &mut self,
+            block: &crate::lionel_drm_mode_e::ModeEMsc,
+            mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
+        ) {
+            self.push_msc(&block.frame, Some(block.second_half), &mut audio);
         }
 
         fn feed_data(&mut self, logical: &[Option<LogicalFrame>]) {
@@ -364,7 +406,7 @@ pub mod receiver {
                     ReceiverEvent::Restarted => self.services.reset(),
                     ReceiverEvent::Resynchronising => self.services.program = Program::default(),
                     ReceiverEvent::Msc(frame) if frame.complete => {
-                        self.services.push_msc(&frame, &mut audio)
+                        self.services.push_msc(&frame, None, &mut audio)
                     }
                     _ => {}
                 }

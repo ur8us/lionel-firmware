@@ -283,6 +283,9 @@ mod tests {
         let mut sdc_good = 0;
         let mut msc_frames = 0;
         let mut access_units = 0;
+        let mut offered_units = 0;
+        #[cfg(feature = "drm-hf-audio")]
+        let (mut native_codec, mut nonzero_pcm) = (None, 0usize);
         let mut first_half = None;
         let mut text = TextMessageDecoder::new();
         let mut messages = 0;
@@ -309,6 +312,21 @@ mod tests {
                 }
                 if let Some(msc) = fac.take_msc() {
                     msc_frames += 1;
+                    services.push_mode_e(&msc, |_id, _params, _data, _crc| {
+                        offered_units += 1;
+                        #[cfg(feature = "drm-hf-audio")]
+                        {
+                            let codec = native_codec.get_or_insert_with(|| {
+                                crate::lionel_drm_audio::Audio::new(&_params.type9_bytes).unwrap()
+                            });
+                            let mut packet = alloc::vec::Vec::with_capacity(_data.len() + 1);
+                            packet.extend(_crc);
+                            packet.extend_from_slice(_data);
+                            codec.decode(&mut packet, crate::lionel_drm::Channel::Mix, |sample| {
+                                nonzero_pcm += usize::from(sample != 0);
+                            });
+                        }
+                    });
                     let mut streams = decdrm_embedded_core::mux::demultiplex(
                         &msc.frame, fac.multiplex().unwrap(),
                     );
@@ -344,6 +362,9 @@ mod tests {
         assert!(msc_frames >= 10);
         assert!(access_units >= 10);
         assert!(messages >= 1);
+        assert_eq!(offered_units, access_units);
+        #[cfg(feature = "drm-hf-audio")]
+        assert!(nonzero_pcm >= 12_000, "recovered {nonzero_pcm} nonzero PCM samples");
         let info = services.status(crate::lionel_drm::Status::default());
         let service = &info.services[0];
         assert_eq!(info.selected, Some(0));

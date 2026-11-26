@@ -143,6 +143,31 @@ pub struct AccessUnit {
 #[cfg(feature = "drm-hf-audio")]
 pub static UNITS: Channel<CriticalSectionRawMutex, AccessUnit, 32> = Channel::new();
 
+fn queue_audio(
+    command: u32,
+    current: &AtomicU32,
+    service: u8,
+    config: &[u8],
+    data: &[u8],
+    crc: Option<u8>,
+) {
+    #[cfg(feature = "drm-hf-audio")]
+    if command == current.load(Ordering::Acquire) {
+        let mut bytes = Vec::with_capacity(data.len() + usize::from(crc.is_some()));
+        bytes.extend(crc);
+        bytes.extend_from_slice(data);
+        let _ = UNITS.try_send(AccessUnit {
+            generation: command,
+            epoch: AUDIO_EPOCH.load(Ordering::Acquire),
+            service,
+            config: config.to_vec(),
+            bytes,
+        });
+    }
+    #[cfg(not(feature = "drm-hf-audio"))]
+    let _ = (command, current, service, config, data, crc);
+}
+
 pub fn receive(command: u32, current: &AtomicU32) {
     let mut decoder = Decoder::default();
     let mut input = [0.0f32; 512];
@@ -188,23 +213,8 @@ pub fn receive(command: u32, current: &AtomicU32) {
             let page = PAGE.load(Ordering::Relaxed);
             decoder.services.page = page as u16;
             decoder.services.offset = (page >> 16) as u16;
-            decoder.push(&input, |_id, _params, _bytes, _crc| {
-                #[cfg(feature = "drm-hf-audio")]
-                {
-                    if command != current.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let mut bytes = Vec::with_capacity(_bytes.len() + 1);
-                    bytes.extend(_crc);
-                    bytes.extend_from_slice(_bytes);
-                    let _ = UNITS.try_send(AccessUnit {
-                        generation: command,
-                        epoch: AUDIO_EPOCH.load(Ordering::Acquire),
-                        service: _id,
-                        config: _params.type9_bytes.clone(),
-                        bytes,
-                    });
-                }
+            decoder.push(&input, |id, params, data, crc| {
+                queue_audio(command, current, id, &params.type9_bytes, data, crc);
             });
             if iq.index.saturating_sub(last_report) >= 24_000 {
                 last_report = iq.index;
@@ -324,9 +334,7 @@ pub async fn audio_task() {
             _ => Channel::Mix,
         };
         let active = crate::drm_capture()
-            == Some(astra918_firmware::lionel_decoder::DecoderKind::DrmHf)
-            && command & crate::DECODER_MASK
-                == astra918_firmware::lionel_decoder::DecoderKind::DrmHf as u32;
+            .is_some_and(|kind| command & crate::DECODER_MASK == kind as u32);
         if !active || command != generation || epoch != audio_epoch || requested != selection {
             codec = None;
             key = None;
@@ -425,6 +433,7 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
     let mut bucket = 0;
     let mut bucket_us = 0;
     let mut peak_us = 0;
+    let mut selected = u32::MAX;
     while command == current.load(Ordering::Acquire) {
         let Some(iq) = dequeue_iq() else {
             cortex_m::asm::wfe();
@@ -438,6 +447,8 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
             decoder.reset();
             services.reset();
             last_fac = None;
+            AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+            AUDIO_GENERATION.store(0, Ordering::Release);
         }
         next = Some(iq.index + iq.samples.len() as u64);
         let started = Instant::now();
@@ -455,8 +466,18 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
                     sdc = sdc.saturating_add(1);
                     services.update_sdc(&block.data);
                 }
-                if decoder.take_msc().is_some() {
+                if let Some(block) = decoder.take_msc() {
                     msc = msc.saturating_add(1);
+                    let request = SELECT.load(Ordering::Relaxed);
+                    if request != selected {
+                        selected = request;
+                        services.select(u8::try_from(selected).ok());
+                        AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+                        AUDIO_GENERATION.store(0, Ordering::Release);
+                    }
+                    services.push_mode_e(&block, |id, params, data, crc| {
+                        queue_audio(command, current, id, &params.type9_bytes, data, crc);
+                    });
                 }
             }
         }
@@ -485,6 +506,8 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
                 lock,
                 mode: 'E',
                 bandwidth_hz: 100_000,
+                audio: lock == Lock::Locked && AUDIO_GENERATION.load(Ordering::Acquire) == command,
+                audio_backend: cfg!(feature = "drm-hf-audio"),
                 ..Status::default()
             };
             if lock == Lock::Locked {
