@@ -169,20 +169,22 @@ The host replay tests use the same decoder and codec bridge with a native FDK li
 Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output connected through the 40 dB attenuator to Lionel. It uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
 
 ```sh
-# Start by checking the carrier on the receiver's HF input.
-python3 scripts/pluto_drm.py carrier 29500000 --lo-hz 46900000 --seconds 8
+# Check a carrier on the VHF input with a Pluto configured for extended tuning.
+python3 scripts/pluto_drm.py carrier 99125000 --lo-hz 99025000 --am-tone 1125 --seconds 8
 
 # Play a stereo I/Q recording through Lionel's VHF input.
 python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeE-IQ.wav' 99125000 --seconds 15
 
-# Translate to HF using a Pluto LO within its configured range.
+# Experimental HF translation. This LO is below Pluto's documented extended range.
 python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeB-IQ.wav' 29500000 --lo-hz 46900000 --segment 0.25 --seconds 15
 ```
 
 `--start` selects the position in the WAV. `--segment` controls how much is uploaded and repeated, and `--seconds` controls transmit time. A wider frequency offset requires a larger sample rate and leaves room for a shorter recording in Pluto's cyclic buffer. The short translated example checks RF playback. A continuous DRM lock also requires an uninterrupted waveform through acquisition and deinterleaving. The sender powers TX down and restores its settings on exit.
 
+The cable test on Lionel's HF input showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages. The 46.9 MHz LO is below the 70 MHz lower limit of the documented extended configuration. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
+
 ### VHF DRM
 
 In the optional receive or audio image, tune the receiver within 40–130 MHz and open **More → Decoders → More → VHF DRM**. The button requires the same 8 MiB startup PSRAM check as HF DRM. The decoder uses the selected antenna and the CMX918 100 kHz / 240 ksps capture profile. Auto selects the VHF antenna in this range. Back restores the previous receiver configuration.
 
-Core 0 delivers 240 ksps complex I/Q via DMA and a short ring in internal SRAM. Core 1 filters it to 120 ksps, acquires the Mode E frame, equalizes the carriers, checks FAC and SDC CRCs, then deinterleaves and decodes the MSC. Large decoder buffers use PSRAM. The DRM screen shows lock, bandwidth, station labels and audio service details. The debug log reports control and multiplex block counts, peak processing time and dropped I/Q blocks. Offline replay recovered the station description, CRC-checked broadcast text and decoded AAC audio. A generated VHF multiplex exercised Journaline navigation while audio frames continued through the receiver. Live RF lock, processing headroom with an acquired signal and hardware audio playback remain to be verified. See the [Mode E replay and CPU measurements](PLAN.md#mode-e-vhf-replay).
+Core 0 delivers 240 ksps complex I/Q via DMA and a short ring in internal SRAM. Core 1 filters it to 120 ksps, acquires the Mode E frame, equalizes the carriers, checks FAC and SDC CRCs, then deinterleaves and decodes the MSC. Large decoder buffers use PSRAM. The DRM screen shows lock, bandwidth, station labels and audio service details. The debug log reports control and multiplex block counts, peak processing time and dropped I/Q blocks. Offline replay recovered the station description, CRC-checked broadcast text and decoded AAC audio. A generated VHF multiplex exercised Journaline navigation while audio frames continued through the receiver. Recorded I/Q replay on the RP2350 recovered payloads in both bands and exceeded the real-time budget. Live RF lock and hardware audio playback remain unverified. See the [Mode E replay and CPU measurements](PLAN.md#mode-e-vhf-replay).

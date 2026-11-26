@@ -353,4 +353,11 @@ On the first five seconds of all four provided `Magnifico-Pegica-ModeE-IQ` WAVs,
 
 A QEMU Cortex-M33 instruction-count replay of the same Lionel front-end code took approximately 281,000 instructions on average and 286,000 at the busiest 2.5 ms interval, against 375,000 clock cycles per interval at 150 MHz. The run covered 568 post-acquisition intervals of the original recording and included the filtered decimation, cyclic-prefix search, fractional carrier correction and FFT. It excluded real PSRAM, capture peripherals, pilot tracking, FEC and audio. On-board cycle costs and stalls can consume more of that budget. The first optimisation targets are the generic mixed-radix FFT and the placement of the decimator across the two cores. [Replay results](artifacts/drm-validation/mode-e-benchmark.log)
 
-Use the PSRAM-gated `DRM+ TEST` screen to compare the front end with the symbol deadline, observe queue loss and verify the CMX918 passband on an RF signal. Keep FFT scratch and the hot inner loops in SRAM. PSRAM holds the raw I/Q ring now and can hold future interleaving and multiplex buffers. The next capacity measurement is peak DSP, memory and queue use with pilot tracking, FAC/SDC identification and 4-QAM/16-QAM MSC enabled.
+The 150 MHz RP2350 replay fed recorded I/Q directly to the decoder using the detected 8 MiB PSRAM on GPIO19. The normal display and analogue receiver tasks ran on core 0. The replay counted compressed audio units and excluded AAC decoding, audio playback and the live DRM I/Q capture path.
+
+| Recording | I/Q duration | Baseline processing | Optimized processing | Recovered payloads in both runs |
+| --- | ---: | ---: | ---: | --- |
+| Mode E, 240 ksps | 2.00 s | 8.70 s | 7.21 s | 19 FAC, 4 SDC, 6 MSC, 15 AAC units |
+| Mode B, 48 ksps | 6.00 s | 56.81 s | 43.01 s | 7 MSC, 70 AAC units |
+
+The optimized measurement combines the shorter Mode E half-band filter, fewer PSRAM copies and the revised Mode B timing search. The timing image also used a shorter experimental PSRAM chip-select idle interval. The standard image retains the validated interval. Both measured configurations still exceed real time. Mode E's optimized run spent 2.36 s on the front end and 4.66 s on symbol demodulation and multiplex processing. Its costliest symbol took 556 ms. The Mode B run took up to 2.31 s for an input block and 375 ms for one that delivered MSC. The later Viterbi and FFT changes need a separate target measurement.
