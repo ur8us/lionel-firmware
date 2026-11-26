@@ -192,6 +192,9 @@ Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled t
 # Check a carrier on the VHF input with a Pluto configured for extended tuning.
 python3 scripts/pluto_drm.py carrier 99125000 --lo-hz 99025000 --am-tone 1125 --seconds 8
 
+# Stereo FM diagnostics with a 1 kHz left-only tone, pilot, and known RDS name.
+python3 scripts/pluto_drm.py fm 99100000 --lo-hz 99000000 --channel left --rds --seconds 15
+
 # Play a stereo I/Q recording through Lionel's VHF input.
 python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeE-IQ.wav' 99125000 --seconds 15
 
@@ -202,6 +205,10 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 `--start` selects the position in the WAV. `--segment` controls how much is uploaded and repeated, and `--seconds` controls transmit time. A wider frequency offset requires a larger sample rate and leaves room for a shorter recording in Pluto's cyclic buffer. The short translated example checks RF playback. A continuous DRM lock also requires an uninterrupted waveform through acquisition and deinterleaving. The sender powers TX down and restores its settings on exit.
 
 The connected Pluto reports a TX LO range of 46,875,001 Hz to 6 GHz and accepted the 46.9 MHz setting. Analog Devices documents an extended range starting at 70 MHz. Use the 99.125 MHz example on Lionel's VHF input for a carrier check within that range. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
+
+Use `--channel right` for the opposite FM isolation measurement. The stereo reference has a 7.5 kHz pilot deviation and uses the same nominal 75 kHz full-scale deviation on both channels. With `--rds` the service name is `LIONEL` and the PI is `1234`.
+
+Run `python3 scripts/measure_cpu_load.py` with the debug probe free to sample CPU load on both cores. It samples the processors' sleep and debug states without halting them. Leave the receiver on the desired screen for the whole measurement.
 
 The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages.
 

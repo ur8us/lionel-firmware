@@ -72,47 +72,6 @@ fn slots(data: &[u8]) -> Option<heapless::Vec<Slot, MAX_POINTS>> {
     Some(slots)
 }
 
-/// The controller reports used by the reset-only diagnostic screen.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TouchTest {
-    pub down: Option<Point>,
-    pub up: Option<Point>,
-    pub contacts: u8,
-    pub down_count: u32,
-    pub up_count: u32,
-}
-
-impl TouchTest {
-    pub fn observe(&mut self, report: &[u8]) {
-        let Some(slots) = slots(report) else { return; };
-        self.contacts = 0;
-        for slot in slots {
-            self.contacts += u8::from(slot.event != Event::Up);
-            match slot.event {
-                Event::Down => {
-                    self.down = slot.point;
-                    self.down_count = self.down_count.saturating_add(1);
-                }
-                Event::Up => {
-                    self.up = slot.point;
-                    self.up_count = self.up_count.saturating_add(1);
-                }
-                Event::Move => {}
-            }
-        }
-    }
-}
-
-/// Convert controller coordinates to the displayed orientation.
-pub fn display_point(point: Point, orientation: u8) -> Point {
-    match orientation {
-        1 => Point { x: point.y, y: 639 - point.x },
-        2 => Point { x: 639 - point.x, y: 171 - point.y },
-        3 => Point { x: 171 - point.y, y: point.x },
-        _ => point,
-    }
-}
-
 /// Decode the active points in a single report, without tracking a gesture.
 pub fn decode(data: &[u8]) -> Contact {
     let Some(slots) = slots(data) else { return Contact::Invalid; };
@@ -584,42 +543,6 @@ mod tests {
         assert_eq!(reader.read(&report(&[lift_mode]), true, 718_000), None);
         assert_eq!(reader.read(&report(&[mode]), true, 820_000),
             Some(Contact::Pressed(Point { x: 556, y: 57 })));
-    }
-
-    #[test]
-    fn touch_test_keeps_the_actual_down_and_up_coordinates() {
-        let mut test = TouchTest::default();
-        test.observe(&report(&[(0, 0, 557, 57), (1, 2, 502, 65)]));
-        assert_eq!(test.contacts, 2);
-        assert_eq!(test.down, Some(Point { x: 556, y: 57 }));
-        test.observe(&report(&[(0, 1, 555, 59)]));
-        assert_eq!(test.contacts, 0);
-        assert_eq!(test.up, Some(Point { x: 554, y: 59 }));
-        assert_eq!(test.down, Some(Point { x: 556, y: 57 }));
-        assert_eq!(display_point(test.up.unwrap(), 2), Point { x: 85, y: 112 });
-    }
-
-    #[test]
-    fn touch_test_opens_from_more_and_has_no_touch_exit() {
-        use crate::lionel::Settings;
-        use crate::lionel_ui::Panel;
-        for (view, x, y) in [(0, 550, 130), (1, 142, 80), (2, 89, 41), (3, 497, 91)] {
-            let mut panel = Panel::default();
-            panel.screen = Screen::More;
-            panel.orientation = view;
-            let mut tracker = Tracker::default();
-            let settings = Settings::default();
-            let point = Point { x, y };
-            tracker.update(&mut panel, Contact::Pressed(point), settings);
-            tracker.update(&mut panel, Contact::Lifted(point), settings);
-            assert_eq!(panel.screen, Screen::TouchTest, "view {view}");
-            for (x, y) in [(50, 140), (589, 31), (10, 80), (90, 30), (40, 140), (600, 20)] {
-                let point = Point { x, y };
-                tracker.update(&mut panel, Contact::Pressed(point), settings);
-                tracker.update(&mut panel, Contact::Lifted(point), settings);
-                assert_eq!(panel.screen, Screen::TouchTest);
-            }
-        }
     }
 
     #[test]

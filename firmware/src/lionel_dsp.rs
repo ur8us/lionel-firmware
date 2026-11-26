@@ -239,6 +239,33 @@ impl ReceiveDsp {
         Some((result, count))
     }
 
+    /// Send the discriminator at 240 ksps to core 1. S16 uses half scale
+    /// so the full ±120 kHz discriminator span fits without clipping.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+    pub fn process_wfm_phase_block(
+        &mut self,
+        input: &[(i16, i16)],
+        speaker: &mut [i16],
+        usb: &mut [i16],
+        phases: &mut [i16],
+    ) -> Option<(BlockAudio, usize)> {
+        let ActiveDsp::Wfm(wfm) = &mut self.active else { return None };
+        assert!(speaker.len() >= input.len() && usb.len() >= input.len());
+        assert!(phases.len() >= input.len().div_ceil(2));
+        let mut result = BlockAudio::default();
+        let mut count = 0;
+        for &(i, q) in input {
+            let (audio, recording, phase) = wfm.process_with_tap(i, q, WfmTap::Phase);
+            result.store(i, q, audio.map(pcm), recording.map(pcm), speaker, usb);
+            if let Some(phase) = phase {
+                phases[count] = pcm(phase * 0.5);
+                count += 1;
+            }
+        }
+        Some((result, count))
+    }
+
     pub fn process(&mut self, i: i16, q: i16) -> AudioFrame {
         self.process_for_decoder(i, q, false)
     }
@@ -419,8 +446,7 @@ pub struct Wfm {
     previous: Option<(f32, f32)>,
     wide: Fir<WIDE_TAPS>,
     usb: Fir<USB_TAPS>,
-    multiplex: Fir<65>,
-    multiplex_phase: u8,
+    multiplex: FmMultiplex,
     wide_phase: u8,
     usb_phase: u8,
     deemphasis: f32,
@@ -438,6 +464,47 @@ pub struct Wfm {
     seek_previous: f32,
     seek_noise: f32,
     seek_dc: f32,
+}
+
+#[derive(Clone, Copy)]
+enum WfmTap {
+    Off,
+    Multiplex,
+    Phase,
+}
+
+/// Convert the 240 ksps discriminator into a 160 ksps FM multiplex. The
+/// even/odd holds preserve the phase of the existing 480 ksps tap.
+pub struct FmMultiplex {
+    history: Fir<65>,
+    phase: u8,
+    held: f32,
+}
+
+impl Default for FmMultiplex {
+    fn default() -> Self {
+        Self { history: Fir::new(68_000.0, INPUT_RATE), phase: 0, held: 0.0 }
+    }
+}
+
+impl FmMultiplex {
+    #[inline(always)]
+    fn push(&mut self, value: f32) -> Option<f32> {
+        self.history.push(value);
+        self.phase += 1;
+        if self.phase != 3 {
+            return None;
+        }
+        self.phase = 0;
+        Some(self.history.output())
+    }
+
+    pub fn push_pair(&mut self, phase: i16, half_scale: bool) -> Option<i16> {
+        let previous = self.push(self.held);
+        self.held = f32::from(phase) / 32768.0;
+        let current = self.push(self.held);
+        previous.or(current).map(|sample| pcm(if half_scale { sample } else { sample * 2.0 }))
+    }
 }
 
 impl Wfm {
@@ -466,8 +533,7 @@ impl Wfm {
             previous: None,
             wide: Fir::new(f32::from(cutoff), DISCRIMINATOR_RATE),
             usb: Fir::new(4500.0, AUDIO_RATE),
-            multiplex: Fir::new(68_000.0, INPUT_RATE),
-            multiplex_phase: 0,
+            multiplex: FmMultiplex::default(),
             wide_phase: 0,
             usb_phase: 0,
             deemphasis: 0.0,
@@ -491,7 +557,7 @@ impl Wfm {
     /// Values are normalized to ±1 at ±75 kHz deviation.
     #[inline(always)]
     pub fn process(&mut self, i: i16, q: i16) -> (Option<f32>, Option<f32>) {
-        let (speaker, usb, _) = self.process_with_multiplex(i, q, false);
+        let (speaker, usb, _) = self.process_with_tap(i, q, WfmTap::Off);
         (speaker, usb)
     }
     /// 160 ksample/s FM composite, before mono filtering and de-emphasis.
@@ -502,10 +568,24 @@ impl Wfm {
         q: i16,
         enabled: bool,
     ) -> (Option<f32>, Option<f32>, Option<f32>) {
+        self.process_with_tap(i, q, if enabled { WfmTap::Multiplex } else { WfmTap::Off })
+    }
+
+    #[inline(always)]
+    fn process_with_tap(
+        &mut self,
+        i: i16,
+        q: i16,
+        tap: WfmTap,
+    ) -> (Option<f32>, Option<f32>, Option<f32>) {
         self.iq_half = !self.iq_half;
         if self.iq_half {
             self.iq_first = (i, q);
-            let multiplex = if enabled { self.multiplex_sample() } else { None };
+            let multiplex = if matches!(tap, WfmTap::Multiplex) {
+                self.multiplex.push(self.held_phase)
+            } else {
+                None
+            };
             return (None, None, multiplex);
         }
 
@@ -549,7 +629,11 @@ impl Wfm {
                 self.squelch_open = self.squelch_power >= threshold;
             }
         }
-        let mpx = if enabled { self.multiplex_sample() } else { None };
+        let mpx = match tap {
+            WfmTap::Off => None,
+            WfmTap::Multiplex => self.multiplex.push(phase),
+            WfmTap::Phase => Some(phase),
+        };
         self.wide.push(if self.squelch_open { phase } else { 0.0 });
         self.wide_phase += 1;
         if self.wide_phase < 5 {
@@ -578,19 +662,6 @@ impl Wfm {
             None
         };
         (Some(self.deemphasis), usb, mpx)
-    }
-
-    // Preserve the optional RDS decoder's original 160 ksps cadence and
-    // filter, including the held phase on the first tick of each pair.
-    #[inline(always)]
-    fn multiplex_sample(&mut self) -> Option<f32> {
-        self.multiplex.push(self.held_phase);
-        self.multiplex_phase += 1;
-        if self.multiplex_phase != 3 {
-            return None;
-        }
-        self.multiplex_phase = 0;
-        Some(self.multiplex.output())
     }
 
 }
@@ -882,6 +953,41 @@ mod tests {
                 }
             }
             assert!((sum / f64::from(count) - hz / 75_000.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn multiplex_from_core_one_preserves_audio_and_composite_phase() {
+        use crate::lionel::{Mode, Settings};
+        let settings = Settings { mode: Mode::Wfm, ..Settings::default() };
+        let mut reference = ReceiveDsp::new(&settings).unwrap();
+        let mut producer = ReceiveDsp::new(&settings).unwrap();
+        let mut worker = FmMultiplex::default();
+        let mut phase = 0.0f32;
+        let mut expected_mpx = heapless::Deque::<i16, 87>::new();
+        for block in 0..32 {
+            let count = [31, 64, 17, 256][block % 4];
+            let mut iq = [(0, 0); 256];
+            for (index, sample) in iq[..count].iter_mut().enumerate() {
+                phase += 0.45 * libm::sinf((256 * block + index) as f32 * 0.17);
+                *sample = ((16000.0 * libm::cosf(phase)) as i16, (16000.0 * libm::sinf(phase)) as i16);
+            }
+            let (mut a, mut b, mut c, mut d, mut composite, mut phases) = ([0; 256], [0; 256],
+                [0; 256], [0; 256], [0; 86], [0; 128]);
+            let (expected, mpx_count) =
+                reference.process_wfm_multiplex_block(&iq[..count], &mut a, &mut b, &mut composite, 0.5).unwrap();
+            let (actual, phase_count) =
+                producer.process_wfm_phase_block(&iq[..count], &mut c, &mut d, &mut phases).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(a, c);
+            assert_eq!(b, d);
+            for &value in &composite[..mpx_count] {
+                expected_mpx.push_back(value).unwrap();
+            }
+            for value in phases[..phase_count].iter().filter_map(|&p| worker.push_pair(p, true)) {
+                assert!(value.abs_diff(expected_mpx.pop_front().unwrap()) <= 2);
+            }
+            assert!(expected_mpx.len() <= 1);
         }
     }
 

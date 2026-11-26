@@ -247,8 +247,6 @@ static FM_SEEK_NOISE: AtomicU32 = AtomicU32::new(4000);
 static FM_SEEK_DC: AtomicI32 = AtomicI32::new(2000);
 static TOUCH_READY: AtomicBool = AtomicBool::new(false);
 static TOUCH_IRQ: Signal<CriticalSectionRawMutex, u64> = Signal::new();
-static TOUCH_TEST_STATE: Shared<Option<astra918_firmware::lionel_touch::TouchTest>> =
-    Mutex::new(RefCell::new(None));
 #[cfg(feature = "basic-receiver")]
 static LCD_TOUCH_BUS: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()> =
     embassy_sync::mutex::Mutex::new(());
@@ -464,8 +462,8 @@ enum DecoderSession<'a> {
     Timed(TimedSession<'a>),
     Dcf77(lionel_dcf77::Decoder),
     Dcf138(lionel_dcf39::Decoder),
-    Rds(lionel_rds::Decoder),
-    Fm(astra918_firmware::lionel_analyzer::FmAnalyzer),
+    Rds(lionel_rds::Decoder, astra918_firmware::lionel_dsp::FmMultiplex),
+    Fm(astra918_firmware::lionel_analyzer::FmAnalyzer, astra918_firmware::lionel_dsp::FmMultiplex),
     Cw(astra918_firmware::lionel_cw::Decoder),
     Sitor(astra918_firmware::lionel_sitor::Decoder),
 }
@@ -475,8 +473,8 @@ impl<'a> DecoderSession<'a> {
         match kind {
             DecoderKind::Dcf77 => Self::Dcf77(Default::default()),
             DecoderKind::Dcf138 => Self::Dcf138(Default::default()),
-            DecoderKind::Rds => Self::Rds(Default::default()),
-            DecoderKind::FmAnalysis => Self::Fm(Default::default()),
+            DecoderKind::Rds => Self::Rds(Default::default(), Default::default()),
+            DecoderKind::FmAnalysis => Self::Fm(Default::default(), Default::default()),
             DecoderKind::Cw => Self::Cw(Default::default()),
             DecoderKind::Sitor => Self::Sitor(Default::default()),
             _ if kind.slot_period_us().is_some() => {
@@ -954,31 +952,45 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     });
                     last_report = 1;
                 }
-            } else if let DecoderSession::Fm(fm_analyzer) = &mut session {
-                if block.mode == Mode::Wfm && block.sample_rate == 160_000 {
+            } else if let DecoderSession::Fm(fm_analyzer, multiplex) = &mut session {
+                if block.mode == Mode::Wfm && block.sample_rate == 240_000 {
                     if !continuous {
                         *fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
+                        *multiplex = Default::default();
                     }
                     for &sample in &block.samples[..usize::from(block.len)] {
-                        if let Some(report) = fm_analyzer.push(sample) {
+                        if let Some(mpx) = multiplex.push_pair(sample, true)
+                            && let Some(report) = fm_analyzer.push(mpx)
+                        {
+                            if last_report == 0 || block.sample_index.wrapping_sub(last_report) >= 240_000 {
+                                last_report = block.sample_index;
+                                defmt::info!("FM measurements: {}", defmt::Debug2Format(&report));
+                            }
                             FM_REPORT.signal((command, report));
                         }
                     }
                 }
-            } else if let DecoderSession::Rds(rds) = &mut session {
+            } else if let DecoderSession::Rds(rds, multiplex) = &mut session {
                 let page = DECODER_PAGE.load(Ordering::Acquire);
-                if block.mode == Mode::Wfm && block.sample_rate == 160_000 {
+                if block.mode == Mode::Wfm && block.sample_rate == 240_000 {
                     if !continuous {
                         *rds = lionel_rds::Decoder::default();
+                        *multiplex = Default::default();
                     }
                     let mut updated = false;
-                    for sample in &block.samples[..usize::from(block.len)] {
-                        updated |= rds.push(*sample);
+                    for &sample in &block.samples[..usize::from(block.len)] {
+                        if let Some(mpx) = multiplex.push_pair(sample, false) {
+                            updated |= rds.push(mpx);
+                        }
                     }
                     if page != last_page
                         || updated
-                        || block.sample_index.wrapping_sub(last_report) >= 160_000
+                        || block.sample_index.wrapping_sub(last_report) >= 240_000
                     {
+                        if rds.data.groups > 0 && block.sample_index.wrapping_sub(last_report) >= 240_000 {
+                            defmt::info!("RDS snapshot: groups={} pi={:x} ps={=[u8]}",
+                                rds.data.groups, rds.data.pi, &rds.data.ps[..]);
+                        }
                         last_report = block.sample_index;
                         last_page = page;
                         let text = lionel_rds::format_page(&rds.data, page as u8);
@@ -1359,13 +1371,6 @@ async fn touch_task(mut bus: touch_bus::Bus) {
                     word.store(u32::from_le_bytes(padded), Ordering::Relaxed);
                 }
                 TOUCH_POLLS.fetch_add(1, Ordering::Relaxed);
-                if edge_at.is_some() {
-                    TOUCH_TEST_STATE.lock(|state| {
-                        if let Some(test) = state.borrow_mut().as_mut() {
-                            test.observe(&report);
-                        }
-                    });
-                }
                 if lionel_touch::no_new_report(&report) {
                     TOUCH_BUSY.fetch_add(1, Ordering::Relaxed);
                     None
@@ -1509,11 +1514,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             continue;
         }
         if panel.screen == astra918_firmware::lionel_ui::Screen::Splash {
-            panel.screen = if TOUCH_TEST_STATE.lock(|state| state.borrow().is_some()) {
-                Screen::TouchTest
-            } else {
-                Screen::Home
-            };
+            panel.screen = Screen::Home;
             panel.decoder = None; selected_decoder = None;
             tracker = Tracker::default();
             dirty = true;
@@ -1521,12 +1522,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             TOUCH_READY.store(display_ready, Ordering::Release);
         }
         PANEL_STAGE.store(1, Ordering::Relaxed);
-        if panel.screen == Screen::TouchTest
-            && let Some(test) = TOUCH_TEST_STATE.lock(|state| *state.borrow())
-        {
-            dirty |= panel.touch_test != test;
-            panel.touch_test = test;
-        }
         let desired_decoder = panel.active_decoder();
         #[cfg(not(feature = "basic-receiver"))]
         if panel.screen == Screen::FmAnalysis
@@ -1879,9 +1874,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     break;
                 };
                 touch_quiet_at = Instant::now() + Duration::from_millis(350);
-                if panel.screen == Screen::TouchTest {
-                    continue;
-                }
                 // Preserve complete gestures queued during a redraw.
                 let handled = Instant::now().as_micros();
                 let queue_us = handled.saturating_sub(stamp);
@@ -1975,9 +1967,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     }
                     dirty = true;
                     press_rows = None;
-                    if panel.screen == Screen::TouchTest {
-                        TOUCH_TEST_STATE.lock(|state| *state.borrow_mut() = Some(Default::default()));
-                    }
                 }
                 let new_press = panel.pressed_bounds();
                 if started || released {
@@ -2263,7 +2252,6 @@ async fn engine_task(mut capture: capture::Capture) {
                                 let (mut speaker_count, mut usb_count) = (0, 0);
                                 let (mut speaker_full_scale, mut usb_full_scale) = (0, 0);
                                 let mut block_power = 0_u32;
-                                let multiplex_scale = if fm_analysis { 0.5 } else { 1.0 };
                                 let voice = cfg!(feature = "freedv")
                                     && matches!(settings.mode, Mode::Usb | Mode::Lsb)
                                     && kind.is_some_and(DecoderKind::is_freedv);
@@ -2275,7 +2263,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                             generation,
                                             sample_index: audio_index,
                                             sample_rate: if settings.mode == Mode::Wfm {
-                                                160_000
+                                                240_000
                                             } else {
                                                 12_000
                                             },
@@ -2295,11 +2283,11 @@ async fn engine_task(mut capture: capture::Capture) {
                                         }
                                     }
                                 };
-                                let mut multiplex = [0i16; BATCH.div_ceil(3)];
-                                if let Some((audio, count)) = decoder.process_wfm_multiplex_block(
-                                    &block, &mut speaker, &mut usb, &mut multiplex, multiplex_scale,
+                                let mut phases = [0i16; BATCH.div_ceil(2)];
+                                if let Some((audio, count)) = decoder.process_wfm_phase_block(
+                                    &block, &mut speaker, &mut usb, &mut phases,
                                 ) {
-                                    for &sample in &multiplex[..count] {
+                                    for &sample in &phases[..count] {
                                         enqueue(sample);
                                     }
                                     (
@@ -2314,7 +2302,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                         let i_scaled = i32::from(i) >> 8;
                                         let q_scaled = i32::from(q) >> 8;
                                         block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                        let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
+                                        let audio = decoder.process_for_decoder(i, q, selected);
                                         if let Some(sample) = audio.decoder {
                                             enqueue(sample);
                                         }

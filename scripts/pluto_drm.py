@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transmit a carrier or stereo DRM I/Q WAV through an ADALM-Pluto."""
+"""Transmit RF test signals or a DRM I/Q WAV through an ADALM-Pluto."""
 import argparse
 import math
 from pathlib import Path
@@ -15,7 +15,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uri", default="ip:192.168.2.1", help="libiio URI")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("carrier", "replay"):
+    for command in ("carrier", "fm", "replay"):
         options = commands.add_parser(command)
         if command == "replay":
             options.add_argument("wav", type=Path, help="stereo WAV with I then Q")
@@ -23,6 +23,10 @@ def arguments():
             options.add_argument("--segment", type=float, default=None,
                                  help="length to upload in seconds, before cycling")
             options.add_argument("--conjugate", action="store_true", help="invert the I/Q spectrum")
+        elif command == "fm":
+            options.add_argument("--channel", choices=("left", "right", "mono"), default="left",
+                                 help="1 kHz stereo isolation tone or a mono reference")
+            options.add_argument("--rds", action="store_true", help="send PI 1234 and PS LIONEL")
         else:
             options.add_argument("--am-tone", type=float, default=0,
                                  help="optional audio modulation in Hz")
@@ -36,14 +40,14 @@ def arguments():
     args = parser.parse_args()
     args.lo_hz = args.rf_hz if args.lo_hz is None else args.lo_hz
     args.offset = args.rf_hz - args.lo_hz
-    args.rate = args.rate or (61_440_000 if args.offset else 2_304_000)
+    args.rate = args.rate or (61_440_000 if args.offset and args.command != "fm" else 2_304_000)
     args.bandwidth = args.bandwidth or max(1_500_000, 2 * (abs(args.offset) + 500_000))
     if not (args.rf_hz > 0 and args.lo_hz > 0 and 2_083_333 <= args.rate <= 61_440_000):
         parser.error("frequency and sample rate are out of range")
     if not (200_000 <= args.bandwidth <= 40_000_000 and -89.75 <= args.gain <= 0.0
             and 1 <= args.seconds <= 3600):
         parser.error("bandwidth, gain, or duration is out of range")
-    occupied_half_width = 100_000 if args.command == "replay" else args.am_tone
+    occupied_half_width = args.am_tone if args.command == "carrier" else 140_000
     if not (0 <= occupied_half_width and 2 * (abs(args.offset) + occupied_half_width)
             < min(args.rate, args.bandwidth)):
         parser.error("the waveform exceeds the chosen sample rate or transmit bandwidth")
@@ -53,6 +57,63 @@ def arguments():
     ):
         parser.error("start and segment must be valid times")
     return args
+
+
+def rds_symbols():
+    """Group 0B program service name, using the on-air block checkwords."""
+    def word(data, offset):
+        dividend = data << 10
+        remainder = dividend
+        for bit in range(25, 9, -1):
+            if remainder & (1 << bit):
+                remainder ^= 0x5B9 << (bit - 10)
+        return dividend | (remainder ^ offset)
+
+    name = b"LIONEL  "
+    differential = 0
+    symbols = []
+    for segment in range(4):
+        data = (0x1234, 0x0800 | segment, 0x1234,
+                int.from_bytes(name[segment * 2:segment * 2 + 2], "big"))
+        for value, offset in zip(data, (0x0FC, 0x198, 0x350, 0x1B4)):
+            block = word(value, offset)
+            for bit in range(25, -1, -1):
+                differential ^= (block >> bit) & 1
+                symbols.extend((1 - 2 * differential, 2 * differential - 1))
+    # Repeat after an even number of parity flips so differential coding is
+    # continuous across each program-name group cycle.
+    if differential:
+        symbols.extend(-value for value in symbols[:])
+    return symbols
+
+
+def fm_waveform(args):
+    import numpy as np
+
+    frames = args.rate if args.rds else args.rate // 100
+    if frames * 4 > MAX_IQ_BYTES:
+        raise ValueError("RDS cyclic buffer exceeds 64 MiB, use a lower --rate")
+    if args.offset * frames % args.rate:
+        raise ValueError("FM RF offset must close at the cyclic buffer boundary")
+    time = np.arange(frames) / args.rate
+    tau = 2 * np.pi
+    audio = np.sin(tau * 1000 * time)
+    if args.channel == "mono":
+        multiplex = 0.65 * audio
+    else:
+        difference = 1 if args.channel == "left" else -1
+        multiplex = (0.4 * audio * (1 + difference * np.sin(tau * 38_000 * time))
+                     + 0.10 * np.sin(tau * 19_000 * time))
+    if args.rds:
+        symbols = np.asarray(rds_symbols())
+        indexes = (np.arange(frames, dtype=np.int64) * 2375) // args.rate
+        multiplex += 0.05 * symbols[indexes % len(symbols)] * np.sin(tau * 57_000 * time)
+    # Force exactly whole turns of FM phase across the cyclic buffer.
+    deviation = 75_000 * (multiplex - multiplex.mean())
+    phase = np.empty(frames)
+    phase[0] = 0
+    phase[1:] = np.cumsum(deviation[:-1]) * (tau / args.rate)
+    return 0.75 * np.exp(1j * (phase + tau * args.offset * time))
 
 
 def prepare(args, output):
@@ -71,6 +132,8 @@ def prepare(args, output):
             raise ValueError("for carriers use offset and AM tone multiples of 125 Hz")
         angles = np.arange(frames) * (2 * np.pi / frames)
         pcm = (0.64 + 0.29 * np.sin(tone_cycles * angles)) * np.exp(1j * offset_cycles * angles)
+    elif args.command == "fm":
+        pcm = fm_waveform(args)
     else:
         try:
             rate, wav = wavfile.read(args.wav, mmap=True)
