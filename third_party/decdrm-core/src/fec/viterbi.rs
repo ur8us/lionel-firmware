@@ -46,6 +46,68 @@ const _: () = {
     assert!(GENERATORS[2] & endpoints == endpoints);
 };
 
+#[cfg(all(target_arch = "arm", target_abi = "eabihf", target_os = "none"))]
+#[inline(always)]
+fn survivor_word(
+    lower: &[f32; 16],
+    upper: &[f32; 16],
+    next: &mut [f32; 32],
+    words: &[f32; 8],
+    labels: &[u8; 16],
+) -> u32 {
+    let decision: u32;
+    // SAFETY: Each iteration reads one predecessor from each input array,
+    // uses a three-bit label from output_table(), and writes two successors.
+    // The same FP comparison supplies the minimum and the traceback bit.
+    unsafe {
+        core::arch::asm!(
+            ".cpu cortex-m33",
+            ".fpu fpv5-sp-d16",
+            "movs {decision}, #0",
+            "2:",
+            "ldrb {branch}, [{labels}], #1",
+            "add {address}, {words}, {branch}, lsl #2",
+            "vldr s4, [{address}]",
+            "eor {branch}, {branch}, #7",
+            "add {address}, {words}, {branch}, lsl #2",
+            "vldr s5, [{address}]",
+            "vldmia {lower}!, {{s0}}",
+            "vldmia {upper}!, {{s1}}",
+            "vadd.f32 s2, s0, s4",
+            "vadd.f32 s3, s1, s5",
+            "vadd.f32 s6, s0, s5",
+            "vadd.f32 s7, s1, s4",
+            "lsrs {decision}, {decision}, #2",
+            "vcmp.f32 s2, s3",
+            "vmrs APSR_nzcv, FPSCR",
+            "vselgt.f32 s2, s3, s2",
+            "it gt",
+            "orrgt {decision}, {decision}, #0x40000000",
+            "vcmp.f32 s6, s7",
+            "vmrs APSR_nzcv, FPSCR",
+            "vselgt.f32 s3, s7, s6",
+            "it gt",
+            "orrgt {decision}, {decision}, #0x80000000",
+            "vstmia {next}!, {{s2-s3}}",
+            "subs {count}, {count}, #1",
+            "bne 2b",
+            lower = inout(reg) lower.as_ptr() => _,
+            upper = inout(reg) upper.as_ptr() => _,
+            next = inout(reg) next.as_mut_ptr() => _,
+            words = in(reg) words.as_ptr(),
+            labels = inout(reg) labels.as_ptr() => _,
+            count = inout(reg) 16u32 => _,
+            decision = out(reg) decision,
+            branch = out(reg) _,
+            address = out(reg) _,
+            out("s0") _, out("s1") _, out("s2") _, out("s3") _,
+            out("s4") _, out("s5") _, out("s6") _, out("s7") _,
+            options(nostack),
+        );
+    }
+    decision
+}
+
 impl ViterbiDecoder {
     pub fn new() -> Self {
         Self::default()
@@ -199,23 +261,46 @@ impl ViterbiDecoder {
                 *wm = acc;
             }
 
-            let mut dec = 0u64;
-            let (lower, upper) = old.split_at(NUM_STATES / 2);
-            for (((pair, &low), &high), output) in
-                new.chunks_exact_mut(2).zip(lower).zip(upper).zip(OUTPUTS)
-            {
-                // The two new states share both predecessors. Their metrics
-                // use the same pair of complementary output words in reverse order.
-                let branch = word_metric[usize::from(output)];
-                let complement = word_metric[usize::from(output ^ 7)];
-                let (even0, even1) = (low + branch, high + complement);
-                let (odd0, odd1) = (low + complement, high + branch);
-                let even = even1 < even0;
-                let odd = odd1 < odd0;
-                pair[0] = if even { even1 } else { even0 };
-                pair[1] = if odd { odd1 } else { odd0 };
-                dec = (dec >> 2) | (u64::from(even) << 62) | (u64::from(odd) << 63);
-            }
+            #[cfg(all(target_arch = "arm", target_abi = "eabihf", target_os = "none"))]
+            let dec = {
+                let (first, second) = new.split_at_mut(32);
+                let low = survivor_word(
+                    old[..16].try_into().unwrap(),
+                    old[32..48].try_into().unwrap(),
+                    first.try_into().unwrap(),
+                    &word_metric,
+                    OUTPUTS[..16].try_into().unwrap(),
+                );
+                let high = survivor_word(
+                    old[16..32].try_into().unwrap(),
+                    old[48..].try_into().unwrap(),
+                    second.try_into().unwrap(),
+                    &word_metric,
+                    OUTPUTS[16..].try_into().unwrap(),
+                );
+                u64::from(low) | (u64::from(high) << 32)
+            };
+            #[cfg(not(all(target_arch = "arm", target_abi = "eabihf", target_os = "none")))]
+            let dec = {
+                let mut dec = 0u64;
+                let (lower, upper) = old.split_at(NUM_STATES / 2);
+                for (((pair, &low), &high), output) in
+                    new.chunks_exact_mut(2).zip(lower).zip(upper).zip(OUTPUTS)
+                {
+                    // The two successors share both predecessors and use
+                    // complementary output costs in reverse order.
+                    let branch = word_metric[usize::from(output)];
+                    let complement = word_metric[usize::from(output ^ 7)];
+                    let (even0, even1) = (low + branch, high + complement);
+                    let (odd0, odd1) = (low + complement, high + branch);
+                    let even = even1 < even0;
+                    let odd = odd1 < odd0;
+                    pair[0] = if even { even1 } else { even0 };
+                    pair[1] = if odd { odd1 } else { odd0 };
+                    dec = (dec >> 2) | (u64::from(even) << 62) | (u64::from(odd) << 63);
+                }
+                dec
+            };
             self.decisions.push(dec);
             // Swap the references so no path costs are copied between steps.
             core::mem::swap(&mut old, &mut new);

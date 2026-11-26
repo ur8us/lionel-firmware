@@ -548,9 +548,9 @@ fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mu
 pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 
-    // Mode A carries the most cells per frame among the <=10 kHz
-    // DRM30 profiles. Standard modulation has two metrics per cell.
-    const HF_METRICS: usize = 2 * 2959;
+    // Reserve two metrics per 10 kHz Mode B cell. Larger multiplexes use
+    // the decoder's reusable heap buffer, leaving the remaining SRAM shared.
+    const HF_METRICS: usize = 2 * 2337;
     let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(HF_METRICS));
     let mut metrics = metrics_slice(metric_words, HF_METRICS);
     // Audio builds can send owned access units to core 0. Use the permanent
