@@ -59,7 +59,7 @@ fn radix2(data: &mut [Cplx], twiddles: &[Cplx]) {
     let mut width = 2;
     while width <= n {
         let half = width / 2;
-        let stride = n / width;
+        let stride = twiddles.len() / width;
         for pair in data.chunks_exact_mut(width) {
             let (even, odd) = pair.split_at_mut(half);
             for ((a, b), &w) in even
@@ -78,14 +78,19 @@ fn radix2(data: &mut [Cplx], twiddles: &[Cplx]) {
 
 fn transform(input: &[Cplx], out: &mut [Cplx], scratch: &mut [Cplx], step: usize, tw: &[Cplx]) {
     let n = out.len();
-    if n == 1 {
-        out[0] = input[0];
+    if n.is_power_of_two() {
+        for (sample, &value) in out.iter_mut().zip(input.iter().step_by(step)) {
+            *sample = value;
+        }
+        radix2(out, tw);
         return;
     }
-    let radix = if n % 2 == 0 {
-        2
-    } else if n % 3 == 0 {
+    // Put the radix-3 stages first so that an entire power-of-two lane
+    // can use the iterative kernel, including in the 6144-point acquisition FFT.
+    let radix = if n % 3 == 0 {
         3
+    } else if n % 2 == 0 {
+        2
     } else if n % 5 == 0 {
         5
     } else {
@@ -108,6 +113,20 @@ fn transform(input: &[Cplx], out: &mut [Cplx], scratch: &mut [Cplx], step: usize
             let odd = out[k + width] * tw[k * step];
             out[k] = even + odd;
             out[k + width] = even - odd;
+        }
+    } else if radix == 3 {
+        const ROOT_IM: f32 = 0.866_025_4;
+        for k in 0..width {
+            let a = out[k];
+            let b = out[k + width] * tw[k * step];
+            let c = out[k + 2 * width] * tw[2 * k * step];
+            let sum = b + c;
+            let side = a - sum * 0.5;
+            let difference = b - c;
+            let turn = Cplx::new(difference.im * ROOT_IM, -difference.re * ROOT_IM);
+            out[k] = a + sum;
+            out[k + width] = side + turn;
+            out[k + 2 * width] = side - turn;
         }
     } else {
         for k in 0..n {

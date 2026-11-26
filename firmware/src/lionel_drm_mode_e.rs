@@ -203,6 +203,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_radix_fft_keeps_drm_carrier_order() {
+        const FIRST: Cplx = Cplx::new(0.7, 0.2);
+        const SECOND: Cplx = Cplx::new(0.1, -0.3);
+        for length in [176, N, 512, 704, 1024, 1152, 6144] {
+            let mut data = alloc::vec![ZERO; length];
+            data[3] = FIRST;
+            data[length - 5] = SECOND;
+            let mut fft = Fft::new(length);
+            fft.forward(&mut data);
+            for (k, &value) in data.iter().enumerate() {
+                let phase = -core::f32::consts::TAU * k as f32 / length as f32;
+                let phasor = |angle| Cplx::new(libm::cosf(angle), libm::sinf(angle));
+                let expected = FIRST * phasor(3.0 * phase) + SECOND * phasor(-5.0 * phase);
+                assert!((value - expected).norm_sqr() < 1e-9, "{length} bins, bin {k}");
+            }
+            fft.inverse(&mut data);
+            for (index, &value) in data.iter().enumerate() {
+                let expected = if index == 3 {
+                    FIRST
+                } else if index == length - 5 {
+                    SECOND
+                } else {
+                    ZERO
+                };
+                assert!((value / length as f32 - expected).norm_sqr() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn mode_e_msc_payload_sizes_and_fec() {
         use decdrm_embedded_core::fec::{
             mlc::{MlcDecoder, MlcEncoder, MlcParams, MscProtection},
