@@ -113,6 +113,7 @@ impl ModeESdc {
 
 pub struct FrameDecoder {
     time_refs: [Cplx; TIME.len()],
+    gain_refs: alloc::vec::Vec<[(Cplx, f32); 14]>,
     cells: [EqCell; CELLS],
     filled: usize,
     symbol: Option<u8>,
@@ -131,6 +132,15 @@ impl Default for FrameDecoder {
     fn default() -> Self {
         Self {
             time_refs: TIME.map(|(_, phase)| phasor(phase)),
+            gain_refs: (0..FRAME_SYMBOLS)
+                .map(|symbol| {
+                    let first = first_gain_carrier(symbol);
+                    core::array::from_fn(|index| {
+                        let pilot = gain_pilot(symbol, first + (index as i32) * 16);
+                        (pilot.conj(), 1.0 / pilot.norm_sqr())
+                    })
+                })
+                .collect(),
             cells: [EqCell::default(); CELLS],
             filled: 0,
             symbol: None,
@@ -156,6 +166,10 @@ fn bin(bins: &[Cplx; N], index: i32) -> Cplx {
     bins[index.rem_euclid(N as i32) as usize]
 }
 
+fn first_gain_carrier(symbol: u8) -> i32 {
+    [-94, -106, -102, -98][usize::from(symbol % 4)]
+}
+
 fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
     let n = usize::from(symbol % 4);
     let m = usize::from(symbol / 4);
@@ -166,10 +180,10 @@ fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
 }
 
 fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
-    let position = ((carrier - first_gain) as f32 / 16.0).clamp(0.0, (channel.len() - 1) as f32);
-    let lo = position as usize;
+    let position = (carrier - first_gain).clamp(0, 16 * (channel.len() - 1) as i32) as usize;
+    let lo = position / 16;
     let hi = (lo + 1).min(channel.len() - 1);
-    let fraction = position - lo as f32;
+    let fraction = (position % 16) as f32 / 16.0;
     let h = channel[lo] * (1.0 - fraction) + channel[hi] * fraction;
     let power = h.norm_sqr();
     EqCell {
@@ -238,12 +252,14 @@ impl FrameDecoder {
         }
         if symbol > 26 && self.multiplex.is_none() { return None; }
 
-        let first_gain = [-94, -106, -102, -98][usize::from(symbol % 4)];
+        let first_gain = first_gain_carrier(symbol);
         let mut channel = [Cplx::new(0.0, 0.0); 14];
         let mut pilot_count = 0usize;
-        for carrier in (first_gain..=106).step_by(16) {
-            let p = gain_pilot(symbol, carrier);
-            channel[pilot_count] = bin(bins, carrier + self.offset) * p.conj() * (1.0 / p.norm_sqr());
+        for (carrier, &(pilot, scale)) in (first_gain..=106)
+            .step_by(16)
+            .zip(&self.gain_refs[usize::from(symbol)])
+        {
+            channel[pilot_count] = bin(bins, carrier + self.offset) * pilot * scale;
             pilot_count += 1;
         }
         let channel = &channel[..pilot_count];
