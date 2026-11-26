@@ -322,7 +322,6 @@ static DECODER_AUDIO: Channel<CriticalSectionRawMutex, AudioBlock, DECODER_AUDIO
     Channel::new();
 static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_RESULT_CAPACITY> =
     Channel::new();
-#[cfg(not(feature = "basic-receiver"))]
 static FM_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_analyzer::FmReport)> =
     Signal::new();
 static DECODER_CLOCK: Channel<
