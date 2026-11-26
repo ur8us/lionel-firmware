@@ -183,6 +183,8 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 
 The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages. The 46.9 MHz LO is below the 70 MHz lower limit of the documented extended configuration. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
 
+On a direct cable the received audio level rose substantially during 29.5 MHz tests at −60 and −48 dB TX gain. Across three receiver tuning offsets, the test found no narrow tone that tracked tuning. Two AM trials also failed to recover their commanded tones. Live HF DRM reception remains unverified. The VHF example uses Lionel's separate VHF input.
+
 ### VHF DRM
 
 In the optional receive or audio image, tune the receiver within 40–130 MHz and open **More → Decoders → More → VHF DRM**. The button requires the same 8 MiB startup PSRAM check as HF DRM. The decoder uses the selected antenna and the CMX918 100 kHz / 240 ksps capture profile. Auto selects the VHF antenna in this range. Back restores the previous receiver configuration.
