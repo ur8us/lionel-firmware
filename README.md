@@ -172,7 +172,7 @@ Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output connecte
 # Start by checking the carrier on the receiver's HF input.
 python3 scripts/pluto_drm.py carrier 29500000 --lo-hz 46900000 --seconds 8
 
-# Play a stereo I/Q recording as a digital RF signal.
+# Play a stereo I/Q recording through Lionel's VHF input.
 python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeE-IQ.wav' 99125000 --seconds 15
 
 # Translate to HF using a Pluto LO within its configured range.
@@ -185,4 +185,4 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 
 In the optional receive or audio image, tune the receiver within 40–130 MHz and open **More → Decoders → More → VHF DRM**. The button requires the same 8 MiB startup PSRAM check as HF DRM. The decoder uses the selected antenna and the CMX918 100 kHz / 240 ksps capture profile. Auto selects the VHF antenna in this range. Back restores the previous receiver configuration.
 
-Core 0 delivers 240 ksps complex I/Q via DMA and a short ring in internal SRAM. Core 1 filters it to 120 ksps, acquires the Mode E frame, equalizes the carriers, checks FAC and SDC CRCs, then deinterleaves and decodes the MSC. Large decoder buffers use PSRAM. The DRM screen shows lock, bandwidth, station labels and audio service details. The debug log reports control and multiplex block counts, peak processing time and dropped I/Q blocks. Offline replay recovered the station description, AAC frames and CRC-checked broadcast text. Live RF lock, processing headroom with an acquired signal and VHF audio playback remain to be verified. See the [Mode E replay and CPU measurements](PLAN.md#mode-e-vhf-replay).
+Core 0 delivers 240 ksps complex I/Q via DMA and a short ring in internal SRAM. Core 1 filters it to 120 ksps, acquires the Mode E frame, equalizes the carriers, checks FAC and SDC CRCs, then deinterleaves and decodes the MSC. Large decoder buffers use PSRAM. The DRM screen shows lock, bandwidth, station labels and audio service details. The debug log reports control and multiplex block counts, peak processing time and dropped I/Q blocks. Offline replay recovered the station description, CRC-checked broadcast text and decoded AAC audio. A generated VHF multiplex exercised Journaline navigation while audio frames continued through the receiver. Live RF lock, processing headroom with an acquired signal and hardware audio playback remain to be verified. See the [Mode E replay and CPU measurements](PLAN.md#mode-e-vhf-replay).

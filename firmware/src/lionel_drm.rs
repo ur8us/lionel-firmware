@@ -455,6 +455,114 @@ pub mod receiver {
                 .collect()
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use alloc::{vec, vec::Vec};
+        use decdrm_embedded_core::{
+            drm_data::{
+                nml::MenuItem,
+                packet::{PacketHeader, build_packet},
+            },
+            fac::ServiceParams,
+            mux::{
+                EntityBody, SdcEntity, multiplex,
+                audio::{AacSuperFrameFormat, AudioFrame, build_aac_super_frame},
+                msc::MscGeometry,
+                sdc::{AudioInfo, MultiplexDescription},
+            },
+            rx::MscFrame,
+        };
+
+        #[test]
+        fn mode_e_journaline_navigation_keeps_generating_audio_frames() {
+            let mut services = Services::default();
+            let audio = ServiceParams {
+                service_id: 1,
+                short_id: 0,
+                audio_ca: false,
+                language: 0,
+                is_data: false,
+                descriptor: 0,
+                data_ca: false,
+            };
+            services.ensemble.update_mode_e_fac(&[
+                audio,
+                ServiceParams { service_id: 2, short_id: 1, is_data: true, ..audio },
+            ], 2, 0);
+            let lengths = [
+                StreamLengths { part_a: 0, part_b: 32 },
+                StreamLengths { part_a: 0, part_b: 67 },
+            ];
+            let mux = MultiplexDescription::new(0, 0, &lengths);
+            let entities = [
+                EntityBody::Multiplex(mux.clone()),
+                EntityBody::Audio(AudioInfo { sample_rate: 3, ..AudioInfo::default() }),
+                EntityBody::Application(ApplicationInfo {
+                    short_id: 1,
+                    stream_id: 1,
+                    packet_mode: true,
+                    data_unit_indicator: true,
+                    packet_length: 64,
+                    application_data: vec![0x04, 0x4a, 0],
+                    ..ApplicationInfo::default()
+                }),
+            ];
+            for entity in entities {
+                let bytes = SdcEntity::new(false, entity).encode().unwrap();
+                services.update_sdc(&bytes);
+            }
+            let format = AacSuperFrameFormat::aac(5, StreamLengths { part_a: 0, part_b: 64 });
+            let frames: Vec<_> = [10, 10, 11, 11, 11].into_iter().map(|len| AudioFrame {
+                data: vec![0x55; len],
+                crc_byte: Some(0),
+                crc_ok: None,
+            }).collect();
+            let pcm_source = build_aac_super_frame(&frames, &format, 64).unwrap();
+            let pages = [
+                NmlObject::menu(0, "News", vec![MenuItem::new(1, "Headlines")]),
+                NmlObject::plain_text(1, "Headlines", "Lionel digital radio bench"),
+            ];
+            let mut delivered = 0;
+            for i in 0..4 {
+                let group = DataGroup::new(group_type::GENERAL_DATA, pages[i % 2].to_bytes(true).unwrap());
+                let packets = build_packet(PacketHeader {
+                    first: true,
+                    last: true,
+                    continuity: i as u8,
+                    ..PacketHeader::default()
+                }, &group.to_bytes(), 67).unwrap();
+                let audio = &pcm_source[i % 2 * 32..][..32];
+                let bits = multiplex(&[audio, &packets], &mux, MscGeometry {
+                    lpp_bits: (32 + 67) * 8,
+                    ..MscGeometry::default()
+                }).unwrap();
+                let block = crate::lionel_drm_mode_e::ModeEMsc {
+                    second_half: i % 2 == 1,
+                    frame: MscFrame {
+                        vspp: Vec::new(),
+                        bits,
+                        hpp_bits: 0,
+                        path_metric: 0.0,
+                        complete: true,
+                    },
+                };
+                services.push_mode_e(&block, |_, _, _, _| delivered += 1);
+                if i == 1 {
+                    let root = services.status(Status::default());
+                    assert!(root.journaline);
+                    assert_eq!(root.journaline_links[0].1, "Headlines");
+                    assert_eq!(delivered, 5);
+                    services.page = root.journaline_links[0].0;
+                }
+            }
+            let article = services.status(Status::default());
+            assert_eq!(article.journaline_title, "Headlines");
+            assert_eq!(article.journaline_text, "Lionel digital radio bench");
+            assert_eq!(delivered, 10);
+        }
+    }
 }
 
 pub fn draw<
