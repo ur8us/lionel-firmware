@@ -538,7 +538,8 @@ impl MlcDecoder {
                         .decode(&self.metrics, &self.masks[j], &mut self.info[j])
                 });
 
-                if pass < self.iterations || j < last_branch {
+                let extra_pass_needed = pass < self.iterations && !(all_exact && j + 1 == nl);
+                if extra_pass_needed || j < last_branch {
                     let mut c = core::mem::take(&mut self.decided[j]);
                     conv::encode(&self.info[j], &self.masks[j], &mut c);
                     if let Some(order) = il {

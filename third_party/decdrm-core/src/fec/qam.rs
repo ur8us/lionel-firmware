@@ -10,6 +10,7 @@
 
 use super::{BitMetric, interleaver::BitInterleaver};
 use crate::Cplx;
+use crate::dsp::sqrt;
 use crate::tables;
 use alloc::{
     borrow::ToOwned,
@@ -257,7 +258,7 @@ impl Mapping {
             _ => 0.0,
         };
         let weight = |power: f32| match kind {
-            MetricKind::DreamLinear | MetricKind::HuberAmplitude(_) => power.sqrt(),
+            MetricKind::DreamLinear | MetricKind::HuberAmplitude(_) => sqrt(power),
             _ => power,
         };
         let mut push = |a: f32, weight: f32, table: &[f32], delta: f32, k: usize| {

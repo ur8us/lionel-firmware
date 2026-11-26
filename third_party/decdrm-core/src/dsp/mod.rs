@@ -16,6 +16,39 @@ pub mod resampler;
 
 use crate::{Cplx, Real};
 
+#[cfg(all(target_arch = "arm", target_abi = "eabihf", target_os = "none"))]
+core::arch::global_asm!(
+    ".pushsection .text.decdrm_sqrtf, \"ax\", %progbits",
+    ".thumb",
+    ".cpu cortex-m33",
+    ".fpu fpv5-sp-d16",
+    ".global decdrm_sqrtf",
+    ".type decdrm_sqrtf, %function",
+    ".thumb_func",
+    "decdrm_sqrtf:",
+    "vsqrt.f32 s0, s0",
+    "bx lr",
+    ".size decdrm_sqrtf, .-decdrm_sqrtf",
+    ".popsection",
+);
+
+/// Use the target's single-precision FPU for hot magnitude calculations.
+#[inline]
+pub(crate) fn sqrt(value: Real) -> Real {
+    #[cfg(all(target_arch = "arm", target_abi = "eabihf", target_os = "none"))]
+    {
+        unsafe extern "C" {
+            fn decdrm_sqrtf(value: Real) -> Real;
+        }
+        // SAFETY: hard-float ARM passes and returns this value in s0.
+        unsafe { decdrm_sqrtf(value) }
+    }
+    #[cfg(not(all(target_arch = "arm", target_abi = "eabihf", target_os = "none")))]
+    {
+        value.sqrt()
+    }
+}
+
 /// Pole of a one-pole IIR smoother with time constant `tau` seconds updated at
 /// `rate` Hz (Dream's `IIR1Lam`).
 pub fn iir1_lambda(tau: Real, rate: Real) -> Real {
