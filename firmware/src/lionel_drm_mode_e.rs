@@ -2,9 +2,11 @@
 //! A cyclic-prefix match identifies a candidate waveform. Valid FAC is needed
 //! to identify a DRM station.
 
-use decdrm_embedded_core::{Cplx, dsp::fft::Fft};
+use decdrm_embedded_core::Cplx;
 mod fac;
+mod fft;
 mod msc;
+use fft::SymbolFft;
 pub use fac::{FrameDecoder, ModeEFac, ModeESdc};
 pub use msc::ModeEMsc;
 
@@ -53,7 +55,7 @@ pub struct Frontend {
     rolling_corr: Cplx,
     rolling_energy: f32,
     timing: Option<Timing>,
-    fft: Fft,
+    fft: SymbolFft,
     correction: [Cplx; N],
     carriers: [Cplx; N],
 }
@@ -72,7 +74,7 @@ impl Default for Frontend {
             rolling_corr: ZERO,
             rolling_energy: 0.0,
             timing: None,
-            fft: Fft::new(N),
+            fft: SymbolFft::default(),
             correction: [ZERO; N],
             carriers: [ZERO; N],
         }
@@ -183,13 +185,7 @@ impl Frontend {
     }
 
     fn transform(&mut self) {
-        let start = (self.phase + GUARD) % SYMBOL;
-        let (prefix, suffix) = self.ring.split_at(start);
-        let samples = suffix.iter().chain(prefix);
-        for ((carrier, &sample), &correction) in self.carriers.iter_mut().zip(samples).zip(&self.correction) {
-            *carrier = sample * correction;
-        }
-        self.fft.forward(&mut self.carriers);
+        self.fft.forward(&self.ring, self.phase, &self.correction, &mut self.carriers);
     }
 
     pub fn carriers(&self) -> &[Cplx; N] {
@@ -201,6 +197,7 @@ impl Frontend {
 mod tests {
     extern crate std;
     use super::*;
+    use decdrm_embedded_core::dsp::fft::Fft;
 
     #[test]
     fn mixed_radix_fft_keeps_drm_carrier_order() {
