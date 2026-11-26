@@ -147,8 +147,12 @@ pub static SCAN: embassy_sync::signal::Signal<CriticalSectionRawMutex, (u32, Sca
 static AUDIO_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 #[inline(never)]
-pub fn analyze_spectrum(command: u32, current: &AtomicU32, rate: u32) {
-    let mut analyzer = astra918_firmware::lionel_analyzer::drm::Analyzer::default();
+pub fn analyze_spectrum(
+    command: u32,
+    current: &AtomicU32,
+    profile: astra918_firmware::lionel_analyzer::SpectrumProfile,
+) {
+    let mut analyzer = astra918_firmware::lionel_analyzer::drm::Analyzer::new(profile);
     let mut next = None;
     while command == current.load(Ordering::Acquire) {
         let Some(iq) = dequeue_iq() else {
@@ -162,10 +166,8 @@ pub fn analyze_spectrum(command: u32, current: &AtomicU32, rate: u32) {
             analyzer.reset();
         }
         next = Some(iq.index + iq.samples.len() as u64);
-        for (i, q) in iq.samples {
-            if let Some(spectrum) = analyzer.push(i, q, rate) {
-                SPECTRUM.signal((command, spectrum));
-            }
+        if let Some(spectrum) = analyzer.push_block(&iq.samples) {
+            SPECTRUM.signal((command, spectrum));
         }
     }
 }

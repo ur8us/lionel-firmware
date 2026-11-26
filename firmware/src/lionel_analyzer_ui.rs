@@ -1,4 +1,5 @@
 use crate::lionel::{Mode, Settings};
+use crate::lionel_analyzer::SpectrumProfile;
 use crate::lionel_ui::{Panel, draw_menu_label};
 use core::fmt::Write;
 use embedded_graphics::{
@@ -8,8 +9,8 @@ use embedded_graphics::{
     },
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::Rectangle,
-    text::Text,
+    primitives::{Line, PrimitiveStyle, Rectangle},
+    text::{Alignment, Text},
 };
 use heapless::String;
 
@@ -155,6 +156,7 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     )?;
 
     const PLOT: Rectangle = Rectangle::new(Point::new(142, 42), Size::new(448, 104));
+    let profile = if panel.spectrum_e { SpectrumProfile::E } else { SpectrumProfile::B };
     target.fill_solid(&PLOT, Rgb565::BLACK)?;
     for (label, y) in [("0", 42), ("-50", 93), ("-100", 142)] {
         target.fill_solid(
@@ -163,33 +165,38 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
         )?;
         Text::new(label, Point::new(594, y + 3), text).draw(target)?;
     }
+    let half_span = profile.half_span_khz as i32;
+    let mut label = String::<12>::new();
+    for tick in -2..=2 {
+        let x = 142 + (tick + 2) * 447 / 4;
+        target.fill_solid(&Rectangle::new(Point::new(x, 42), Size::new(1, 104)), BUTTON)?;
+        label.clear();
+        let alignment = match tick {
+            -2 => Alignment::Left,
+            2 => Alignment::Right,
+            _ => Alignment::Center,
+        };
+        if tick == 0 {
+            let _ = label.push_str("0");
+        } else {
+            let _ = write!(label, "{:+} kHz", tick * half_span / 2);
+        }
+        Text::with_alignment(&label, Point::new(x, 165), text, alignment).draw(target)?;
+    }
     if let Some(spectrum) = &panel.spectrum {
-        for (index, &level) in spectrum.bins.iter().enumerate() {
-            let height = u32::from(level) * 102 / 100;
-            if height != 0 {
-                target.fill_solid(
-                    &Rectangle::new(
-                        Point::new(
-                            142 + (index * 448 / spectrum.bins.len()) as i32,
-                            146 - height as i32,
-                        ),
-                        Size::new(2, height),
-                    ),
-                    ACCENT,
-                )?;
-            }
+        let scale = |index: usize, level: u8| {
+            Point::new(142 + (index * 448 / spectrum.bins.len()) as i32,
+                       145 - i32::from(level) * 102 / 100)
+        };
+        let mut previous = scale(0, spectrum.bins[0]);
+        for (index, &level) in spectrum.bins.iter().enumerate().skip(1) {
+            let next = scale(index, level);
+            Line::new(previous, next).into_styled(PrimitiveStyle::with_stroke(ACCENT, 1)).draw(target)?;
+            previous = next;
         }
     } else {
         Text::new("Waiting for I/Q", Point::new(302, 112), text).draw(target)?;
     }
-    let (left, right) = if panel.spectrum_e {
-        ("-60 kHz", "+60 kHz")
-    } else {
-        ("-12 kHz", "+12 kHz")
-    };
-    Text::new(left, Point::new(142, 165), text).draw(target)?;
-    Text::new("0", Point::new(363, 165), text).draw(target)?;
-    Text::new(right, Point::new(540, 165), text).draw(target)?;
     Text::new("dBFS", Point::new(594, 165), text).draw(target)?;
     Ok(())
 }

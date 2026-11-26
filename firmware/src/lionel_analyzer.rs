@@ -232,9 +232,21 @@ pub struct Spectrum {
     pub bins: [u8; 128],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpectrumProfile {
+    pub bandwidth_hz: u32,
+    pub rate: u32,
+    pub half_span_khz: u32,
+}
+
+impl SpectrumProfile {
+    pub const B: Self = Self { bandwidth_hz: 100_000, rate: 240_000, half_span_khz: 30 };
+    pub const E: Self = Self { bandwidth_hz: 200_000, rate: 480_000, half_span_khz: 90 };
+}
+
 #[cfg(feature = "drm-hf")]
 pub mod drm {
-    use super::Spectrum;
+    use super::{Spectrum, SpectrumProfile};
     use decdrm_embedded_core::{Cplx, dsp::fft::Fft};
 
     const FFT_SIZE: usize = 1024;
@@ -245,10 +257,13 @@ pub mod drm {
         window: [f32; FFT_SIZE],
         samples: [Cplx; FFT_SIZE],
         filled: usize,
-        wait_samples: u32,
+        wait_samples: usize,
+        samples_per_update: usize,
+        bins_per_column: usize,
     }
-    impl Default for Analyzer {
-        fn default() -> Self {
+    impl Analyzer {
+        pub fn new(profile: SpectrumProfile) -> Self {
+            let span_bins = profile.half_span_khz as usize * 2000 * FFT_SIZE / profile.rate as usize;
             Self {
                 fft: Fft::new(FFT_SIZE),
                 window: core::array::from_fn(|i| {
@@ -257,36 +272,42 @@ pub mod drm {
                 samples: [ZERO; FFT_SIZE],
                 filled: 0,
                 wait_samples: 0,
+                samples_per_update: profile.rate as usize / 4,
+                bins_per_column: span_bins / 128,
             }
         }
-    }
-    impl Analyzer {
+
         pub fn reset(&mut self) {
             self.filled = 0;
             self.wait_samples = 0;
         }
 
-        pub fn push(&mut self, i: i16, q: i16, rate: u32) -> Option<Spectrum> {
-            if self.wait_samples > 0 {
-                self.wait_samples -= 1;
-                return None;
+        pub fn push_block(&mut self, samples: &[(i16, i16); 64]) -> Option<Spectrum> {
+            let skip = self.wait_samples.min(samples.len());
+            self.wait_samples -= skip;
+            let remaining = &samples[skip..];
+            let count = remaining.len().min(FFT_SIZE - self.filled);
+            let end = self.filled + count;
+            for ((sample, &window), &(i, q)) in self.samples[self.filled..end]
+                .iter_mut().zip(&self.window[self.filled..end]).zip(remaining)
+            {
+                *sample = Cplx::new(f32::from(i), f32::from(q)) * (window / 32768.0);
             }
-            self.samples[self.filled] =
-                Cplx::new(f32::from(i), f32::from(q)) * (self.window[self.filled] / 32768.0);
-            self.filled += 1;
+            self.filled = end;
             if self.filled < FFT_SIZE {
                 return None;
             }
             self.filled = 0;
-            self.wait_samples = (rate / 4).saturating_sub(FFT_SIZE as u32);
+            self.wait_samples = self.samples_per_update - FFT_SIZE - (remaining.len() - count);
             self.fft.forward(&mut self.samples);
             let mut bins = [0; 128];
-            // Plot the central half of the complex spectrum with four FFT
-            // bins per column. A peak preserves narrow carriers.
+            // FFT bins wrap around DC. A peak preserves narrow carriers and
+            // keeps each column tied to its displayed frequency interval.
+            let first = FFT_SIZE - self.bins_per_column * bins.len() / 2;
             for (group, level) in bins.iter_mut().enumerate() {
-                let peak = (0..4).fold(0.0f32, |peak, bin| {
+                let peak = (0..self.bins_per_column).fold(0.0f32, |peak, bin| {
                     peak.max(
-                        self.samples[(group * 4 + bin + 3 * FFT_SIZE / 4) % FFT_SIZE].norm_sqr(),
+                        self.samples[(first + group * self.bins_per_column + bin) % FFT_SIZE].norm_sqr(),
                     )
                 });
                 let db = 10.0 * libm::log10f(peak / (512.0 * 512.0));
@@ -326,24 +347,28 @@ mod tests {
 
     #[cfg(feature = "drm-hf")]
     #[test]
-    fn spectrum_preserves_the_sign_and_location_of_an_iq_tone() {
-        for (rate, direction, expected) in [(48_000, -1.0, 32), (240_000, 1.0, 96)] {
-            let mut analyzer = drm::Analyzer::default();
-            let spectrum = (0..1024)
-                .filter_map(|n| {
-                    let phase = direction * TAU * (n % 8) as f32 / 8.0;
-                    analyzer.push(
-                        (16_384.0 * libm::cosf(phase)) as i16,
-                        (16_384.0 * libm::sinf(phase)) as i16,
-                        rate,
+    fn spectrum_resolves_shoulders_beyond_the_old_span() {
+        for (profile, fft_bin, left, right) in [
+            (SpectrumProfile::B, 96, 16, 112), // ±22.5 kHz
+            (SpectrumProfile::E, 160, 10, 117), // ±75 kHz
+        ] {
+            let mut analyzer = drm::Analyzer::new(profile);
+            let spectrum = (0..16).filter_map(|block| {
+                let samples = core::array::from_fn(|i| {
+                    let phase = TAU * ((block * 64 + i) * fft_bin % 1024) as f32 / 1024.0;
+                    // Strong tone at the center and unequal shoulders.
+                    (
+                        (16_384.0 + 5_120.0 * libm::cosf(phase)) as i16,
+                        (3_072.0 * libm::sinf(phase)) as i16,
                     )
-                })
-                .last()
-                .unwrap();
-            let (largest, level) = spectrum.bins.into_iter().enumerate()
-                .max_by_key(|&(_, level)| level).unwrap();
-            assert_eq!(largest, expected);
-            assert!((93..=94).contains(&level));
+                });
+                analyzer.push_block(&samples)
+            }).last().unwrap();
+            assert!((93..=94).contains(&spectrum.bins[64]));
+            assert!((23..=25).contains(&(spectrum.bins[64] - spectrum.bins[left])));
+            assert!((11..=13).contains(&(spectrum.bins[64] - spectrum.bins[right])));
+            assert!(spectrum.bins[left - 4] < spectrum.bins[left]);
+            assert!(spectrum.bins[right + 4] < spectrum.bins[right]);
         }
     }
 }

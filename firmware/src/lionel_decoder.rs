@@ -92,6 +92,15 @@ impl DecoderKind {
         }
     }
 
+    pub const fn drm_spectrum_profile(self) -> Option<crate::lionel_analyzer::SpectrumProfile> {
+        use crate::lionel_analyzer::SpectrumProfile;
+        match self {
+            Self::DrmSpectrumB => Some(SpectrumProfile::B),
+            Self::DrmSpectrumE => Some(SpectrumProfile::E),
+            _ => None,
+        }
+    }
+
     pub fn slot_period_us(self) -> Option<u64> {
         match self {
             Self::Ft8 | Self::Js8 => Some(15_000_000),

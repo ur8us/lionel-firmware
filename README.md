@@ -172,7 +172,7 @@ The host replay tests use the same decoder and codec bridge with a native FDK li
 
 **More → RDS** opens the decoded RDS pages. The same pages are accessible from FM Analysis. Both screens use the current WFM tuning.
 
-**More → DRM Spectrum** is available in PSRAM-equipped DRM builds. The landscape screen plots live complex I/Q in dBFS. DRM B shows ±12 kHz and DRM E shows ±60 kHz around the tuned frequency. The E profile is available from 40 MHz. Back restores the receiver mode and the previous screen orientation.
+**More… → DRM Test** is available in PSRAM-equipped DRM builds. The landscape spectrum plots live I/Q in dBFS. DRM B shows ±30 kHz with a 100 kHz receiver filter. DRM E shows ±90 kHz with a 200 kHz filter. Both spans leave room around the signal for its shoulders. The E profile is available from 40 MHz. Back restores the receiver mode and saved screen orientation.
 
 The DRM build reserves one display frame in PSRAM and stages the LCD transfer through SRAM. Without PSRAM, that build paints in 32-row strips. The DRM-disabled diagnostic build paints through one 160-row SRAM tile. In the earlier PSRAM bench, median return from More to Home fell from 1,593 ms to 384 ms including probe overhead. [Before](artifacts/drm-bench/menu-redraw-before.log) · [After](artifacts/drm-bench/menu-redraw-after.log)
 

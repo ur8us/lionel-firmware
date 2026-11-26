@@ -596,11 +596,9 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
                 command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
             ),
-            DecoderKind::DrmSpectrumB => {
-                lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 48_000)
-            }
-            DecoderKind::DrmSpectrumE => {
-                lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 240_000)
+            DecoderKind::DrmSpectrumB | DecoderKind::DrmSpectrumE => {
+                let profile = kind.drm_spectrum_profile().unwrap();
+                lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, profile)
             }
             DecoderKind::DrmInfoB => {
                 lionel_drm_runtime::scan_metadata(command, &DECODER_COMMAND, 48_000)
@@ -2610,7 +2608,8 @@ async fn apply(
         })
         .await
         .map_err(|_| Error::Timeout)?;
-        let drm = drm_capture().and_then(DecoderKind::drm_capture_mode);
+        let drm_capture = drm_capture();
+        let drm = drm_capture.and_then(DecoderKind::drm_capture_mode);
         let codec_rate = if next.mode == Mode::Wfm && drm.is_none() {
             Rate::Hz48000
         } else {
@@ -2640,7 +2639,11 @@ async fn apply(
             _ => next,
         };
         let mut config = capture_settings.radio_config()?;
-        if drm == Some(DecoderKind::DrmVhf) {
+        if let Some(profile) = drm_capture.and_then(DecoderKind::drm_spectrum_profile) {
+            config.bandwidth = profile.bandwidth_hz;
+            config.rate = profile.rate;
+            config = config.validate()?;
+        } else if drm == Some(DecoderKind::DrmVhf) {
             config.bandwidth = 100_000;
             config.rate = 240_000;
             config = config.validate()?;
