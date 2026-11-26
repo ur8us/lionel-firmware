@@ -181,7 +181,9 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 
 `--start` selects the position in the WAV. `--segment` controls how much is uploaded and repeated, and `--seconds` controls transmit time. A wider frequency offset requires a larger sample rate and leaves room for a shorter recording in Pluto's cyclic buffer. The short translated example checks RF playback. A continuous DRM lock also requires an uninterrupted waveform through acquisition and deinterleaving. The sender powers TX down and restores its settings on exit.
 
-The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages. The 46.9 MHz LO is below the 70 MHz lower limit of the documented extended configuration. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
+The connected Pluto reports a TX LO range of 46,875,001 Hz to 6 GHz and accepted the 46.9 MHz setting. Analog Devices documents an extended range starting at 70 MHz. Use the 99.125 MHz example on Lionel's VHF input for a carrier check within that range. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
+
+The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages.
 
 On a direct cable the received audio level rose substantially during 29.5 MHz tests at −60 and −48 dB TX gain. Across three receiver tuning offsets, the test found no narrow tone that tracked tuning. Two AM trials also failed to recover their commanded tones. Live HF DRM reception remains unverified. The VHF example uses Lionel's separate VHF input.
 
