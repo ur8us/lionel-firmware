@@ -6,6 +6,7 @@ use decdrm_embedded_core::{
 };
 
 const CELLS: usize = 244;
+const SDC_CELLS: usize = 936;
 const FRAME_SYMBOLS: u8 = 40;
 const TIME: [(i32, i32); 21] = [
     (-80, 219), (-79, 475), (-77, 987), (-53, 652), (-52, 652), (-51, 140),
@@ -78,6 +79,28 @@ impl ModeEFac {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModeESdc {
+    pub afs_index: u8,
+    pub data: heapless::Vec<u8, 113>,
+}
+
+impl ModeESdc {
+    fn parse(bits: &[u8]) -> Option<Self> {
+        let mut reader = BitReader::from_bits(bits);
+        let afs_index = reader.read(4) as u8;
+        let mut crc = Crc::crc16();
+        crc.add_byte(afs_index);
+        let mut data = heapless::Vec::new();
+        for _ in 0..(bits.len() - 20) / 8 {
+            let byte = reader.read_byte();
+            crc.add_byte(byte);
+            data.push(byte).ok()?;
+        }
+        (reader.read(16) == crc.value()).then_some(Self { afs_index, data })
+    }
+}
+
 pub struct FacDecoder {
     time_refs: [Cplx; TIME.len()],
     cells: [EqCell; CELLS],
@@ -86,6 +109,9 @@ pub struct FacDecoder {
     offset: i32,
     decoder: MlcDecoder,
     bits: alloc::vec::Vec<u8>,
+    sdc_cells: alloc::vec::Vec<EqCell>,
+    sdc_decoder: Option<(bool, MlcDecoder)>,
+    sdc: Option<ModeESdc>,
 }
 
 impl Default for FacDecoder {
@@ -97,7 +123,10 @@ impl Default for FacDecoder {
             symbol: None,
             offset: 0,
             decoder: MlcDecoder::new(MlcParams::fac_mode_e(), 1),
-            bits: alloc::vec::Vec::with_capacity(116),
+            bits: alloc::vec::Vec::with_capacity(930),
+            sdc_cells: alloc::vec::Vec::with_capacity(SDC_CELLS),
+            sdc_decoder: None,
+            sdc: None,
         }
     }
 }
@@ -120,10 +149,29 @@ fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
     phasor(phase) * gain
 }
 
+fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
+    let position = ((carrier - first_gain) as f32 / 16.0).clamp(0.0, (channel.len() - 1) as f32);
+    let lo = position as usize;
+    let hi = (lo + 1).min(channel.len() - 1);
+    let fraction = position - lo as f32;
+    let h = channel[lo] * (1.0 - fraction) + channel[hi] * fraction;
+    let power = h.norm_sqr();
+    EqCell {
+        sig: bin(bins, carrier + offset) * h.conj() * (1.0 / power.max(1e-12)),
+        chan: power,
+    }
+}
+
 impl FacDecoder {
     pub fn reset(&mut self) {
         self.symbol = None;
         self.filled = 0;
+        self.sdc_cells.clear();
+        self.sdc = None;
+    }
+
+    pub fn take_sdc(&mut self) -> Option<ModeESdc> {
+        self.sdc.take()
     }
 
     fn sync(&self, bins: &[Cplx; N]) -> Option<i32> {
@@ -155,7 +203,8 @@ impl FacDecoder {
             }
         }
         self.symbol = Some((symbol + 1) % FRAME_SYMBOLS);
-        if !(5..=26).contains(&symbol) { return None; }
+        if symbol == 0 { self.sdc_cells.clear(); }
+        if symbol > 26 { return None; }
 
         let first_gain = [-94, -106, -102, -98][usize::from(symbol % 4)];
         let mut channel = [Cplx::new(0.0, 0.0); 14];
@@ -165,19 +214,23 @@ impl FacDecoder {
             channel[pilot_count] = bin(bins, carrier + self.offset) * p.conj() * (1.0 / p.norm_sqr());
             pilot_count += 1;
         }
+        let channel = &channel[..pilot_count];
+        if symbol < 5 {
+            for carrier in -106i32..=106 {
+                if (carrier - first_gain).rem_euclid(16) == 0
+                    || (symbol == 0 && TIME.iter().any(|&(time, _)| time == carrier))
+                    || (symbol == 4 && carrier.rem_euclid(4) == 2)
+                {
+                    continue;
+                }
+                self.sdc_cells.push(equalize(bins, carrier, self.offset, first_gain, channel));
+            }
+            return None;
+        }
         let first_fac = [-82, -78, -90, -86][usize::from(symbol % 4)];
         for carrier in (first_fac..=90).step_by(16).take(if symbol == 26 { 3 } else { 12 }) {
             if self.filled == CELLS { self.reset(); return None; }
-            let position = ((carrier - first_gain) as f32 / 16.0).clamp(0.0, (pilot_count - 1) as f32);
-            let lo = position as usize;
-            let hi = (lo + 1).min(pilot_count - 1);
-            let fraction = position - lo as f32;
-            let h = channel[lo] * (1.0 - fraction) + channel[hi] * fraction;
-            let power = h.norm_sqr();
-            self.cells[self.filled] = EqCell {
-                sig: bin(bins, carrier + self.offset) * h.conj() * (1.0 / power.max(1e-12)),
-                chan: power,
-            };
+            self.cells[self.filled] = equalize(bins, carrier, self.offset, first_gain, channel);
             self.filled += 1;
         }
 
@@ -189,7 +242,18 @@ impl FacDecoder {
             None
         };
         self.filled = 0;
-        if fac.is_none() { self.reset(); }
+        if let Some(fac) = fac {
+            if matches!(fac.identity, 0 | 3) && self.sdc_cells.len() == SDC_CELLS {
+                if self.sdc_decoder.as_ref().is_none_or(|(strong, _)| *strong != fac.strong_sdc) {
+                    self.sdc_decoder = Some((fac.strong_sdc, MlcDecoder::new(MlcParams::sdc_mode_e(fac.strong_sdc), 1)));
+                }
+                let (_, decoder) = self.sdc_decoder.as_mut().unwrap();
+                decoder.decode(&self.sdc_cells, &mut self.bits);
+                self.sdc = ModeESdc::parse(&self.bits);
+            }
+        } else {
+            self.reset();
+        }
         fac
     }
 }

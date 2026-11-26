@@ -112,6 +112,17 @@ impl MlcParams {
         params
     }
 
+    /// Mode E uses 936 SDC cells with 4-QAM at rate 1/2 or 1/4.
+    pub fn sdc_mode_e(strong: bool) -> Self {
+        let mut params = Self::sdc(Mapping::Qam4, 936);
+        if strong {
+            params.levels[0].rate_b = 0;
+            params.levels[0].bits_b = 465;
+            params.bits_lpp = 465;
+        }
+        params
+    }
+
     /// SDC with 4-QAM (R = 0.5) or 16-QAM (R = 0.5) over `n_sdc` cells.
     pub fn sdc(mapping: Mapping, n_sdc: usize) -> Self {
         let coded = 2 * n_sdc as i64 - 12;
