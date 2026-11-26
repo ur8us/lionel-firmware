@@ -63,7 +63,7 @@ impl ViterbiDecoder {
             }
             reg = (reg << 1) & 0x7f;
             let mut input = None;
-            for tap in 0..4 {
+            for tap in 0..6 {
                 if mask & (1 << tap) == 0 {
                     continue;
                 }
@@ -130,6 +130,16 @@ impl ViterbiDecoder {
             for (j, mj) in m.iter_mut().enumerate() {
                 if mask & (1 << j) != 0 {
                     *mj = metrics.get(pos).copied().unwrap_or(BitMetric::ERASURE);
+                    pos += 1;
+                }
+            }
+            // The fifth and sixth mother-code outputs repeat b1 and b2.
+            // Sum their costs into the existing four-output branch table.
+            for (output, repeated) in [(4, 1), (5, 2)] {
+                if mask & (1 << output) != 0 {
+                    let value = metrics.get(pos).copied().unwrap_or(BitMetric::ERASURE);
+                    m[repeated].to0 += value.to0;
+                    m[repeated].to1 += value.to1;
                     pos += 1;
                 }
             }

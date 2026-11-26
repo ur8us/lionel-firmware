@@ -571,14 +571,13 @@ pub const NUM_STATES: usize = 1 << (CONSTRAINT_LENGTH - 1);
 /// where bit `i` holds the input bit delayed by `i` (bit 0 = current input).
 /// The standard gives them as octal 133, 171, 145, 133 with the current input as the
 /// most significant tap; these are the bit-reversed forms (Dream's `byGeneratorMatrix`).
-pub const GENERATORS: [u8; 4] = [0o155, 0o117, 0o123, 0o155];
+pub const GENERATORS: [u8; 6] = [0o155, 0o117, 0o123, 0o155, 0o117, 0o123];
 
 /// Which of the four mother-code outputs b0..b3 are transmitted for one input bit.
 /// Bit `i` of the mask set ⇒ output `b_i` is kept (Dream's `PP_TYPE_*`).
 pub type PunctureMask = u8;
 
-/// The 13 code rates used by DRM, index 0..=12 (§7.3.1, table 66):
-/// 1/4, 3/10, 1/3, 4/11, 1/2, 4/7, 3/5, 2/3, 8/11, 3/4, 4/5, 7/8, 8/9.
+/// A puncturing rate used by DRM (§7.3.2, table 27).
 #[derive(Debug, Clone, Copy)]
 pub struct CodeRate {
     /// Numerator RX (input bits per puncturing period).
@@ -601,7 +600,9 @@ const P0011: PunctureMask = 0b0011;
 const P0001: PunctureMask = 0b0001;
 const P0101: PunctureMask = 0b0101;
 
-pub const CODE_RATES: [CodeRate; 13] = [
+pub const RATE_1_6: usize = 13;
+pub const RATE_2_5: usize = 14;
+pub const CODE_RATES: [CodeRate; 15] = [
     CodeRate {
         rx: 1,
         ry: 4,
@@ -666,6 +667,16 @@ pub const CODE_RATES: [CodeRate; 13] = [
         rx: 8,
         ry: 9,
         pattern: &[P0011, P0001, P0001, P0001, P0001, P0001, P0001, P0001],
+    },
+    CodeRate {
+        rx: 1,
+        ry: 6,
+        pattern: &[0b11_1111],
+    },
+    CodeRate {
+        rx: 2,
+        ry: 5,
+        pattern: &[P0111, P0011],
     },
 ];
 

@@ -14,7 +14,7 @@ use super::viterbi::ViterbiDecoder;
 use crate::Cplx;
 use crate::tables::{
     BIT_INTERLEAVER_T0, CODE_RATES, FAC_RATE, MSC16_SM, MSC64_HMMIX, MSC64_HMSYM, MSC64_SM,
-    NUM_FAC_CELLS, PunctureMask, SDC4_RATE, SDC16_RATES,
+    NUM_FAC_CELLS, PunctureMask, RATE_1_6, RATE_2_5, SDC4_RATE, SDC16_RATES,
 };
 use alloc::{format, string::String, vec, vec::Vec};
 use num_traits::Float;
@@ -121,6 +121,46 @@ impl MlcParams {
             params.bits_lpp = 465;
         }
         params
+    }
+
+    /// Mode E MSC parameters (ES 201 980 tables 29, 31 and 45).
+    pub fn msc_mode_e(mapping: Mapping, prot: MscProtection, part_a_bytes: usize) -> Option<Self> {
+        let rates: &[(&[usize], usize)] = match mapping {
+            Mapping::Qam4 => &[(&[0], 4), (&[2], 3), (&[RATE_2_5], 5), (&[4], 2)],
+            Mapping::Qam16 => &[
+                (&[RATE_1_6, 4], 6), (&[0, 5], 28), (&[2, 7], 3), (&[4, 9], 4),
+            ],
+            _ => return None,
+        };
+        let &(rates_a, multiple) = rates.get(prot.part_a)?;
+        let &(rates_b, _) = rates.get(prot.part_b)?;
+        let bits_per_multiple: usize = rates_a.iter().map(|&idx| {
+            let r = CODE_RATES[idx];
+            2 * r.rx * (multiple / r.ry)
+        }).sum();
+        let n1 = part_a_bytes.checked_mul(8)?.div_ceil(bits_per_multiple).checked_mul(multiple)?;
+        let cells = 7460usize;
+        let n2 = cells.checked_sub(n1)?;
+        if n2 < 6 { return None; }
+        let levels: Vec<_> = rates_a.iter().zip(rates_b).enumerate().map(|(i, (&a, &b))| {
+            let r = CODE_RATES[a];
+            LevelParams {
+                bits_a: 2 * n1 * r.rx / r.ry,
+                bits_b: floor_bits(b, 2 * n2 as i64 - 12),
+                rate_a: a,
+                rate_b: b,
+                interleaver: Some(if mapping == Mapping::Qam4 { 1 } else { i }),
+            }
+        }).collect();
+        Some(Self {
+            mapping, cells, n1, n2,
+            bits_hpp: levels.iter().map(|level| level.bits_a).sum(),
+            bits_lpp: levels.iter().map(|level| level.bits_b).sum(),
+            bits_vspp: 0,
+            levels,
+            tail_rule: TailRule::Standard,
+            is_fac: false,
+        })
     }
 
     /// SDC with 4-QAM (R = 0.5) or 16-QAM (R = 0.5) over `n_sdc` cells.

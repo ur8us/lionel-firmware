@@ -397,8 +397,9 @@ pub async fn audio_task() {
 }
 
 /// Exercise the actual CMX, DMA and external I/Q queue at the Mode E rate.
-/// Report enough information to compare the DSP front end with the 2.5 ms
-/// symbol deadline. FAC/SDC and audio decoding are not part of the probe.
+/// Count verified control blocks and recovered multiplex frames within the
+/// same queue and CPU budget used for live reception.
+#[inline(never)]
 pub fn probe_mode_e(
     command: u32,
     current: &AtomicU32,
@@ -407,7 +408,7 @@ pub fn probe_mode_e(
 ) {
     use astra918_firmware::{
         lionel_decoder::{DecoderKind, DecoderResult},
-        lionel_drm_mode_e::Frontend,
+        lionel_drm_mode_e::{FrameDecoder, Frontend},
     };
     use core::fmt::Write;
     use embassy_time::Instant;
@@ -417,6 +418,8 @@ pub fn probe_mode_e(
 
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
+    let mut decoder = FrameDecoder::default();
+    let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
     let mut next = None;
     let mut report_blocks = 0;
     let mut bucket = 0;
@@ -433,6 +436,7 @@ pub fn probe_mode_e(
         }
         if next.is_some_and(|n| n != iq.index) {
             frontend.reset();
+            decoder.reset();
             edge_db = None;
         }
         next = Some(iq.index + iq.samples.len() as u64);
@@ -440,6 +444,15 @@ pub fn probe_mode_e(
         for (i, q) in iq.samples {
             if frontend.push(i, q) {
                 let bins = frontend.carriers();
+                if decoder.push_symbol(bins).is_some() {
+                    fac = fac.saturating_add(1);
+                }
+                if decoder.take_sdc().is_some() {
+                    sdc = sdc.saturating_add(1);
+                }
+                if decoder.take_msc().is_some() {
+                    msc = msc.saturating_add(1);
+                }
                 let outer = (99..=106).fold(0.0, |power, bin| {
                     power + bins[bin].norm_sqr() + bins[bins.len() - bin].norm_sqr()
                 });
@@ -477,6 +490,7 @@ pub fn probe_mode_e(
                 let _ = writeln!(result.text, "SEARCHING CP");
             }
             let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
+            let _ = writeln!(result.text, "FAC {fac} SDC {sdc} MSC {msc}");
             let _ = write!(result.text, "PEAK {peak_us} US\nIQ LOST {drops}");
             let _ = results.try_send(result);
             report_blocks = 0;

@@ -4,7 +4,9 @@
 
 use decdrm_embedded_core::{Cplx, dsp::fft::Fft};
 mod fac;
-pub use fac::{FacDecoder, ModeEFac, ModeESdc};
+mod msc;
+pub use fac::{FrameDecoder, ModeEFac, ModeESdc};
+pub use msc::ModeEMsc;
 
 const N: usize = 270;
 const GUARD: usize = 30;
@@ -200,6 +202,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mode_e_msc_payload_sizes_and_fec() {
+        use decdrm_embedded_core::fec::{
+            mlc::{MlcDecoder, MlcEncoder, MlcParams, MscProtection},
+            qam::{EqCell, Mapping},
+        };
+        for (mapping, sizes) in [
+            (Mapping::Qam4, [3727, 4969, 5962, 7454]),
+            (Mapping::Qam16, [9938, 12243, 14907, 18635]),
+        ] {
+            for (part_b, bits) in sizes.into_iter().enumerate() {
+                let protection = MscProtection { part_b, ..MscProtection::default() };
+                let params = MlcParams::msc_mode_e(mapping, protection, 0).unwrap();
+                assert_eq!(params.bits_lpp, bits);
+                let source: alloc::vec::Vec<_> = (0..bits)
+                    .map(|n| ((n as u32).wrapping_mul(2_654_435_761) >> 25) as u8 & 1)
+                    .collect();
+                let mut symbols = alloc::vec::Vec::new();
+                MlcEncoder::new(params.clone()).encode(&source, &mut symbols);
+                let mut cells: alloc::vec::Vec<_> = symbols
+                    .into_iter()
+                    .map(|sig| EqCell { sig, chan: 1.0 })
+                    .collect();
+                cells[113].chan = 0.0; // Erasure forces the soft decoder.
+                let mut output = alloc::vec::Vec::new();
+                MlcDecoder::new(params, 1).decode(&cells, &mut output);
+                assert_eq!(output, source, "{mapping:?}, protection {part_b}");
+            }
+        }
+    }
+
+    #[test]
     fn recovers_prefix_timing_and_fractional_carrier_offset() {
         let mut frontend = Frontend::default();
         let mut rng = 367u32;
@@ -236,13 +269,23 @@ mod tests {
     #[test]
     #[ignore = "requires stereo PCM converted from a 192 ksps Mode E capture"]
     fn replay_240k_iq() {
+        use decdrm_embedded_core::mux::{
+            TextMessageDecoder, audio::{AacSuperFrameFormat, parse_aac_super_frame},
+            sdc::StreamLengths, text::TextEvent,
+        };
         let path = std::env::var_os("LIONEL_MODE_E_PCM").unwrap();
         let data = std::fs::read(path).unwrap();
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
-        let mut fac = FacDecoder::default();
+        let mut fac = FrameDecoder::default();
         let mut crc_good = 0;
         let mut sdc_good = 0;
+        let mut msc_frames = 0;
+        let mut access_units = 0;
+        let mut first_half = None;
+        let mut text = TextMessageDecoder::new();
+        let mut messages = 0;
+        let format = AacSuperFrameFormat::aac(5, StreamLengths { part_a: 0, part_b: 3052 });
         for frame in data.chunks_exact(4) {
             if frontend.push(
                 i16::from_le_bytes([frame[0], frame[1]]),
@@ -256,10 +299,34 @@ mod tests {
                     crc_good += 1;
                 }
                 if let Some(sdc) = fac.take_sdc() {
-                    if sdc_good == 0 {
-                        std::println!("First CRC-valid Mode E SDC {sdc:?}");
+                    if sdc_good < 2 {
+                        std::println!("Mode E SDC entities {:?}", decdrm_embedded_core::mux::parse_sdc(&sdc.data));
                     }
                     sdc_good += 1;
+                }
+                if let Some(msc) = fac.take_msc() {
+                    msc_frames += 1;
+                    let mut streams = decdrm_embedded_core::mux::demultiplex(
+                        &msc.frame, fac.multiplex().unwrap(),
+                    );
+                    if let Some(mut stream) = streams[0].take() {
+                        // This reference broadcast has one 24 kHz AAC stream
+                        // and puts a text fragment at the end of each 100 ms block.
+                        let end = stream.data.len() - 4;
+                        if let Some(TextEvent::Message(message)) = text.push(stream.data[end..].try_into().unwrap()) {
+                            messages += 1;
+                            std::println!("Mode E recovered text {:?}", message.text());
+                        }
+                        stream.data.truncate(end);
+                        if !msc.second_half {
+                            first_half = Some(stream.data);
+                        } else if let Some(mut bytes) = first_half.take() {
+                            bytes.extend_from_slice(&stream.data);
+                            if let Ok(frames) = parse_aac_super_frame(&bytes, &format) {
+                                access_units += frames.iter().filter(|frame| !frame.data.is_empty()).count();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -268,7 +335,11 @@ mod tests {
         assert!(frontend.timing().is_some());
         std::println!("Mode E FAC CRC passes {crc_good}");
         std::println!("Mode E SDC CRC passes {sdc_good}");
+        std::println!("Mode E multiplex frames {msc_frames}, AAC units {access_units}, CRC-checked text messages {messages}");
         assert!(crc_good >= 10);
         assert!(sdc_good >= 2);
+        assert!(msc_frames >= 10);
+        assert!(access_units >= 10);
+        assert!(messages >= 1);
     }
 }

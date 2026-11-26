@@ -3,7 +3,9 @@ use super::N;
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
     fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
+    mux::sdc::{self, EntityBody, MultiplexDescription},
 };
+use super::msc::{self, ModeEMsc};
 
 const CELLS: usize = 244;
 const SDC_CELLS: usize = 936;
@@ -45,6 +47,14 @@ pub struct ModeEFac {
 }
 
 impl ModeEFac {
+    fn frame_index(self) -> u8 {
+        match self.identity {
+            1 => if self.toggle { 1 } else { 2 },
+            2 => 3,
+            _ => 0,
+        }
+    }
+
     fn parse(bits: &[u8]) -> Option<Self> {
         if bits.len() != 116 { return None; }
         let mut crc = Crc::crc8();
@@ -101,7 +111,7 @@ impl ModeESdc {
     }
 }
 
-pub struct FacDecoder {
+pub struct FrameDecoder {
     time_refs: [Cplx; TIME.len()],
     cells: [EqCell; CELLS],
     filled: usize,
@@ -112,9 +122,12 @@ pub struct FacDecoder {
     sdc_cells: alloc::vec::Vec<EqCell>,
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
+    frame: Option<u8>,
+    multiplex: Option<msc::Decoder>,
+    msc: Option<ModeEMsc>,
 }
 
-impl Default for FacDecoder {
+impl Default for FrameDecoder {
     fn default() -> Self {
         Self {
             time_refs: TIME.map(|(_, phase)| phasor(phase)),
@@ -127,6 +140,9 @@ impl Default for FacDecoder {
             sdc_cells: alloc::vec::Vec::with_capacity(SDC_CELLS),
             sdc_decoder: None,
             sdc: None,
+            frame: None,
+            multiplex: None,
+            msc: None,
         }
     }
 }
@@ -162,17 +178,26 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
     }
 }
 
-impl FacDecoder {
+impl FrameDecoder {
     pub fn reset(&mut self) {
         self.symbol = None;
         self.filled = 0;
         self.sdc_cells.clear();
         self.sdc = None;
+        self.frame = None;
+        self.multiplex = None;
+        self.msc = None;
     }
 
     pub fn take_sdc(&mut self) -> Option<ModeESdc> {
         self.sdc.take()
     }
+
+    pub fn multiplex(&self) -> Option<&MultiplexDescription> {
+        self.multiplex.as_ref().map(|msc| &msc.multiplex)
+    }
+
+    pub fn take_msc(&mut self) -> Option<ModeEMsc> { self.msc.take() }
 
     fn sync(&self, bins: &[Cplx; N]) -> Option<i32> {
         let mut best = 0.55;
@@ -195,6 +220,7 @@ impl FacDecoder {
         let mut symbol = self.symbol.unwrap_or(0);
         if self.symbol.is_none() || symbol <= 1 || symbol == FRAME_SYMBOLS - 1 {
             if let Some(offset) = self.sync(bins) {
+                if symbol != 0 { self.reset(); }
                 self.offset = offset;
                 self.filled = 0;
                 symbol = 0;
@@ -203,8 +229,14 @@ impl FacDecoder {
             }
         }
         self.symbol = Some((symbol + 1) % FRAME_SYMBOLS);
-        if symbol == 0 { self.sdc_cells.clear(); }
-        if symbol > 26 { return None; }
+        if symbol == 0 {
+            self.sdc_cells.clear();
+            self.frame = self.frame.map(|frame| (frame + 1) % 4);
+            if self.frame == Some(0) && let Some(msc) = &mut self.multiplex {
+                msc.start_superframe();
+            }
+        }
+        if symbol > 26 && self.multiplex.is_none() { return None; }
 
         let first_gain = [-94, -106, -102, -98][usize::from(symbol % 4)];
         let mut channel = [Cplx::new(0.0, 0.0); 14];
@@ -215,20 +247,35 @@ impl FacDecoder {
             pilot_count += 1;
         }
         let channel = &channel[..pilot_count];
-        if symbol < 5 {
+        let first_fac = [-82, -78, -90, -86][usize::from(symbol % 4)];
+        let fac_count = if symbol == 26 { 3 } else { 12 };
+        let is_fac = |k| (5..=26).contains(&symbol)
+            && k >= first_fac && k <= 90 && (k - first_fac) % 16 == 0
+            && (k - first_fac) / 16 < fac_count;
+        if symbol < 5 || self.multiplex.is_some() {
             for carrier in -106i32..=106 {
                 if (carrier - first_gain).rem_euclid(16) == 0
                     || (symbol == 0 && TIME.iter().any(|&(time, _)| time == carrier))
-                    || (symbol == 4 && carrier.rem_euclid(4) == 2)
                 {
                     continue;
                 }
-                self.sdc_cells.push(equalize(bins, carrier, self.offset, first_gain, channel));
+                let afs = carrier.rem_euclid(4) == 2;
+                if symbol < 5 && !(symbol == 4 && afs) {
+                    self.sdc_cells.push(equalize(bins, carrier, self.offset, first_gain, channel));
+                }
+                if let Some(msc) = &mut self.multiplex
+                    && let Some(frame) = self.frame
+                    && !(frame == 0 && symbol < 5)
+                    && !(frame == 3 && symbol == 39 && afs)
+                    && !is_fac(carrier)
+                    && let Some(result) = msc.push(equalize(bins, carrier, self.offset, first_gain, channel))
+                {
+                    self.msc = Some(result);
+                }
             }
-            return None;
         }
-        let first_fac = [-82, -78, -90, -86][usize::from(symbol % 4)];
-        for carrier in (first_fac..=90).step_by(16).take(if symbol == 26 { 3 } else { 12 }) {
+        if !(5..=26).contains(&symbol) { return None; }
+        for carrier in (first_fac..=90).step_by(16).take(fac_count as usize) {
             if self.filled == CELLS { self.reset(); return None; }
             self.cells[self.filled] = equalize(bins, carrier, self.offset, first_gain, channel);
             self.filled += 1;
@@ -243,13 +290,31 @@ impl FacDecoder {
         };
         self.filled = 0;
         if let Some(fac) = fac {
-            if matches!(fac.identity, 0 | 3) && self.sdc_cells.len() == SDC_CELLS {
+            let frame = fac.frame_index();
+            if self.frame.is_some_and(|expected| expected != frame) {
+                self.multiplex = None;
+                self.msc = None;
+            }
+            self.frame = Some(frame);
+            if frame == 0 && self.sdc_cells.len() == SDC_CELLS {
                 if self.sdc_decoder.as_ref().is_none_or(|(strong, _)| *strong != fac.strong_sdc) {
                     self.sdc_decoder = Some((fac.strong_sdc, MlcDecoder::new(MlcParams::sdc_mode_e(fac.strong_sdc), 1)));
                 }
                 let (_, decoder) = self.sdc_decoder.as_mut().unwrap();
                 decoder.decode(&self.sdc_cells, &mut self.bits);
                 self.sdc = ModeESdc::parse(&self.bits);
+                if let Some(sdc) = &self.sdc {
+                    for entity in sdc::parse_sdc(&sdc.data) {
+                        if let EntityBody::Multiplex(mux) = entity.body
+                            && !entity.version
+                            && self.multiplex.as_ref().is_none_or(|old| {
+                                old.bits_per_cell != fac.msc_bits_per_cell || old.multiplex != mux
+                            })
+                        {
+                            self.multiplex = msc::Decoder::new(fac.msc_bits_per_cell, mux);
+                        }
+                    }
+                }
             }
         } else {
             self.reset();
