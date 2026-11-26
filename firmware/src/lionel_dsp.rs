@@ -212,6 +212,33 @@ impl ReceiveDsp {
         result
     }
 
+    /// Batch both audio and the optional composite on the configured WFM path.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+    pub fn process_wfm_multiplex_block(
+        &mut self,
+        input: &[(i16, i16)],
+        speaker: &mut [i16],
+        usb: &mut [i16],
+        multiplex: &mut [i16],
+        scale: f32,
+    ) -> Option<(BlockAudio, usize)> {
+        let ActiveDsp::Wfm(wfm) = &mut self.active else { return None };
+        assert!(speaker.len() >= input.len() && usb.len() >= input.len());
+        assert!(multiplex.len() >= input.len().div_ceil(3));
+        let mut result = BlockAudio::default();
+        let mut count = 0;
+        for &(i, q) in input {
+            let (audio, recording, auxiliary) = wfm.process_with_multiplex(i, q, true);
+            result.store(i, q, audio.map(pcm), recording.map(pcm), speaker, usb);
+            if let Some(auxiliary) = auxiliary {
+                multiplex[count] = pcm(auxiliary * scale);
+                count += 1;
+            }
+        }
+        Some((result, count))
+    }
+
     pub fn process(&mut self, i: i16, q: i16) -> AudioFrame {
         self.process_for_decoder(i, q, false)
     }
@@ -881,13 +908,14 @@ mod tests {
     #[test]
     fn audio_blocks_match_scalar_processing_in_every_mode() {
         use crate::lionel::{Mode, Settings};
-        for mode in [
-            Mode::Lsb,
-            Mode::Usb,
-            Mode::Cw,
-            Mode::Am,
-            Mode::Nfm,
-            Mode::Wfm,
+        for (mode, with_multiplex) in [
+            (Mode::Lsb, false),
+            (Mode::Usb, false),
+            (Mode::Cw, false),
+            (Mode::Am, false),
+            (Mode::Nfm, false),
+            (Mode::Wfm, false),
+            (Mode::Wfm, true),
         ] {
             let settings = Settings {
                 mode,
@@ -909,10 +937,17 @@ mod tests {
                     sample_index += 1;
                 }
                 let (mut a, mut b) = ([0; 256], [0; 256]);
-                let result = batch.process_audio_block(&iq[..count], &mut a, &mut b);
-                let (mut na, mut nb, mut power) = (0, 0, 0);
+                let mut multiplex = [0; 256];
+                let (result, multiplex_count) = if with_multiplex {
+                    batch.process_wfm_multiplex_block(
+                        &iq[..count], &mut a, &mut b, &mut multiplex, 0.5,
+                    ).unwrap()
+                } else {
+                    (batch.process_audio_block(&iq[..count], &mut a, &mut b), 0)
+                };
+                let (mut na, mut nb, mut nx, mut power) = (0, 0, 0, 0);
                 for &(i, q) in &iq[..count] {
-                    let frame = scalar.process(i, q);
+                    let frame = scalar.process_for_decoder_scaled(i, q, with_multiplex, 0.5);
                     if let Some(sample) = frame.speaker {
                         assert!(
                             (i32::from(sample) - i32::from(a[na])).abs() <= 1,
@@ -927,11 +962,16 @@ mod tests {
                         );
                         nb += 1;
                     }
+                    if let Some(sample) = frame.decoder {
+                        assert_eq!(sample, multiplex[nx]);
+                        nx += 1;
+                    }
                     let i = i32::from(i) >> 8;
                     let q = i32::from(q) >> 8;
                     power += (i * i + q * q) as u32;
                 }
                 assert_eq!((result.speaker, result.usb, result.power), (na, nb, power));
+                assert_eq!(multiplex_count, nx);
             }
         }
     }

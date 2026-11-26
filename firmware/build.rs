@@ -185,6 +185,9 @@ fn main() {
             // reserve 24 KiB, before driver frames and nested interrupts.
             let stack_kib = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some() {
                 32
+            } else if env::var_os("CARGO_FEATURE_DRM_HF").is_none() {
+                // Leave room for high-rate capture interrupts during RF recovery.
+                64
             } else {
                 48
             };

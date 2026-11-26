@@ -2187,59 +2187,78 @@ async fn engine_task(mut capture: capture::Capture) {
                                 let voice = cfg!(feature = "freedv")
                                     && matches!(settings.mode, Mode::Usb | Mode::Lsb)
                                     && kind.is_some_and(DecoderKind::is_freedv);
-                                for (i, q) in block {
-                                    let i_scaled = i32::from(i) >> 8;
-                                    let q_scaled = i32::from(q) >> 8;
-                                    block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                    let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
-                                    if let Some(sample) = audio.decoder {
-                                        decoder_samples[decoder_len] = sample;
-                                        decoder_len += 1;
-                                        if decoder_len == BLOCK_SAMPLES {
-                                            let message = AudioBlock {
-                                                generation,
-                                                sample_index: audio_index,
-                                                sample_rate: if settings.mode == Mode::Wfm {
-                                                    160_000
-                                                } else {
-                                                    12_000
-                                                },
-                                                frequency_hz: settings.frequency,
-                                                mode: settings.mode,
-                                                capture_read_us: started.as_micros(),
-                                                len: BLOCK_SAMPLES as u8,
-                                                samples: decoder_samples,
-                                            };
-                                            audio_index =
-                                                audio_index.wrapping_add(BLOCK_SAMPLES as u32);
-                                            decoder_len = 0;
-                                            if DECODER_AUDIO.try_send(message).is_err() {
-                                                DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
+                                let mut enqueue = |sample| {
+                                    decoder_samples[decoder_len] = sample;
+                                    decoder_len += 1;
+                                    if decoder_len == BLOCK_SAMPLES {
+                                        let message = AudioBlock {
+                                            generation,
+                                            sample_index: audio_index,
+                                            sample_rate: if settings.mode == Mode::Wfm {
+                                                160_000
                                             } else {
-                                                cortex_m::asm::sev();
-                                            }
+                                                12_000
+                                            },
+                                            frequency_hz: settings.frequency,
+                                            mode: settings.mode,
+                                            capture_read_us: started.as_micros(),
+                                            len: BLOCK_SAMPLES as u8,
+                                            samples: decoder_samples,
+                                        };
+                                        audio_index =
+                                            audio_index.wrapping_add(BLOCK_SAMPLES as u32);
+                                        decoder_len = 0;
+                                        if DECODER_AUDIO.try_send(message).is_err() {
+                                            DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            cortex_m::asm::sev();
                                         }
                                     }
-                                    if !voice && let Some(sample) = audio.speaker {
-                                        speaker_full_scale +=
-                                            u32::from(sample == i16::MIN || sample == i16::MAX);
-                                        speaker[speaker_count] = sample;
-                                        speaker_count += 1;
+                                };
+                                let mut multiplex = [0i16; BATCH.div_ceil(3)];
+                                if let Some((audio, count)) = decoder.process_wfm_multiplex_block(
+                                    &block, &mut speaker, &mut usb, &mut multiplex, multiplex_scale,
+                                ) {
+                                    for &sample in &multiplex[..count] {
+                                        enqueue(sample);
                                     }
-                                    if !voice && let Some(sample) = audio.usb {
-                                        usb_full_scale +=
-                                            u32::from(sample == i16::MIN || sample == i16::MAX);
-                                        usb[usb_count] = sample;
-                                        usb_count += 1;
+                                    (
+                                        audio.speaker,
+                                        audio.usb,
+                                        audio.speaker_full_scale,
+                                        audio.usb_full_scale,
+                                        audio.power,
+                                    )
+                                } else {
+                                    for (i, q) in block {
+                                        let i_scaled = i32::from(i) >> 8;
+                                        let q_scaled = i32::from(q) >> 8;
+                                        block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
+                                        let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
+                                        if let Some(sample) = audio.decoder {
+                                            enqueue(sample);
+                                        }
+                                        if !voice && let Some(sample) = audio.speaker {
+                                            speaker_full_scale +=
+                                                u32::from(sample == i16::MIN || sample == i16::MAX);
+                                            speaker[speaker_count] = sample;
+                                            speaker_count += 1;
+                                        }
+                                        if !voice && let Some(sample) = audio.usb {
+                                            usb_full_scale +=
+                                                u32::from(sample == i16::MIN || sample == i16::MAX);
+                                            usb[usb_count] = sample;
+                                            usb_count += 1;
+                                        }
                                     }
+                                    (
+                                        speaker_count,
+                                        usb_count,
+                                        speaker_full_scale,
+                                        usb_full_scale,
+                                        block_power,
+                                    )
                                 }
-                                (
-                                    speaker_count,
-                                    usb_count,
-                                    speaker_full_scale,
-                                    usb_full_scale,
-                                    block_power,
-                                )
                             }
                         };
                         if seek_enabled && let Some((noise, dc)) = decoder.fm_seek_measurement() {
