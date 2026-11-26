@@ -197,6 +197,10 @@ impl PresentedView {
         self.shown = None;
     }
 
+    pub fn is_current(&self, screen: Screen, rotation: u8) -> bool {
+        self.shown.is_some_and(|(shown, view, _)| (shown, view) == (screen, rotation))
+    }
+
     pub fn accepts(&self, screen: Screen, rotation: u8, pressed_at: u64) -> bool {
         self.shown.is_some_and(|(shown, view, at)| {
             (shown, view) == (screen, rotation) && pressed_at >= at

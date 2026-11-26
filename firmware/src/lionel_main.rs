@@ -1625,8 +1625,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             #[cfg(not(feature = "basic-receiver"))]
             let paint_tuning = false;
             dirty |= tuning_feedback && !paint_tuning;
-            tuning_feedback = false;
-            if paint_tuning {
+            // On a view already shown, consume pending touch before painting.
+            // In particular, a queued lift must not wait for a second redraw.
+            let handle_touch_first = display_ready
+                && presented.is_current(panel.screen, panel.display_orientation())
+                && !TOUCH_EVENTS.is_empty();
+            if handle_touch_first {
+                dirty |= clock_changed || battery_changed;
+            } else if paint_tuning {
                 #[cfg(feature = "basic-receiver")]
                 {
                     let digits_changed = displayed.is_some_and(|old| old.frequency != settings.frequency);
@@ -1717,6 +1723,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 shown_status = Some(status_key);
                 status_at = Instant::now() + Duration::from_millis(250);
             }
+            tuning_feedback &= handle_touch_first;
             if !display_ready {
                 presented.clear();
             }
@@ -1843,7 +1850,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 }
                 dirty |= !tuning_outline_changed && (started || released || cancelled);
                 if screen_changed || (started && new_press.is_some() && display_ready
-                    && (!audio_screen || TOUCH_EVENTS.is_empty()))
+                    && TOUCH_EVENTS.is_empty())
                 {
                     // Paint the captured outline before processing a lift that
                     // may already be waiting in the queue.
