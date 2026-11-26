@@ -2036,6 +2036,7 @@ async fn engine_task(mut capture: capture::Capture) {
             for _ in 0..8 {
                 match capture.read_samples(&mut block) {
                     Ok(Some(_index)) => {
+                        IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
                         #[cfg(feature = "drm-hf")]
                         if let Some(capture_mode) = drm_capture() {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
@@ -2055,7 +2056,6 @@ async fn engine_task(mut capture: capture::Capture) {
                             continue;
                         }
                         let started = Instant::now();
-                        IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
                         let mut speaker = [0i16; BATCH];
                         let mut usb = [0i16; BATCH];
                         #[cfg(feature = "basic-receiver")]
@@ -2413,7 +2413,6 @@ async fn apply(
         let capture_settings = match drm {
             Some(DecoderKind::DrmVhfTest) => Settings {
                 mode: Mode::Wfm,
-                rf_input: astra918_firmware::controls::RfInput::Vhf as u8,
                 ..next
             },
             Some(DecoderKind::DrmHf) => Settings {

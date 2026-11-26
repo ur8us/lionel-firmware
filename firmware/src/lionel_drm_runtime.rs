@@ -73,29 +73,33 @@ pub fn init(bytes: u32) {
     // SAFETY: Startup verified this window. The reserved range is exclusive
     // to the allocator and this method runs once, before starting core 1.
     critical_section::with(|cs| unsafe {
-        let start = crate::lionel_device_info::PSRAM_BASE + IQ_BYTES;
+        let fast = (&raw mut FAST_HEAP).cast::<u8>();
         let mut heap = HEAP.0.borrow_ref_mut(cs);
-        heap.fast.init((&raw mut FAST_HEAP).cast(), FAST_HEAP_BYTES);
-        heap.bulk.init(start as *mut u8, bytes as usize - IQ_BYTES);
+        // Keep the producer and consumer off the shared flash bus at the
+        // continuous capture rate. The IQ ring shares the existing SRAM budget.
+        heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
+        heap.bulk.init(crate::lionel_device_info::PSRAM_BASE as *mut u8, bytes as usize);
     });
 }
 
 pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;
 
+#[repr(C)]
 pub struct Iq {
     pub generation: u32,
     pub index: u64,
     pub samples: [(i16, i16); 64],
 }
 
-const IQ_BLOCKS: usize = 1024;
+const IQ_BLOCKS: usize = 128;
 const IQ_BYTES: usize = IQ_BLOCKS * core::mem::size_of::<Iq>();
+const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
+const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
 static IQ_WRITE: AtomicU32 = AtomicU32::new(0);
 static IQ_READ: AtomicU32 = AtomicU32::new(0);
 
 fn slot(index: u32) -> *mut Iq {
-    let offset = (index as usize & (IQ_BLOCKS - 1)) * core::mem::size_of::<Iq>();
-    (crate::lionel_device_info::PSRAM_BASE + offset) as *mut Iq
+    (&raw mut FAST_HEAP).cast::<Iq>().wrapping_add(index as usize & (IQ_BLOCKS - 1))
 }
 
 /// The capture task is the sole producer and owns a slot until publication.
@@ -104,7 +108,7 @@ pub fn enqueue_iq(block: Iq) -> bool {
     if write.wrapping_sub(IQ_READ.load(Ordering::Acquire)) == IQ_BLOCKS as u32 {
         return false;
     }
-    // SAFETY: Only used with verified PSRAM. The consumer has released this slot.
+    // SAFETY: The consumer has released this slot in the reserved SRAM ring.
     unsafe { slot(write).write(block) };
     IQ_WRITE.store(write.wrapping_add(1), Ordering::Release);
     true
@@ -490,6 +494,10 @@ pub fn probe_mode_e(
                 let _ = writeln!(result.text, "SEARCHING CP");
             }
             let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
+            defmt::info!(
+                "DRM Mode E: fac={} sdc={} msc={} peak_us={} iq_lost={}",
+                fac, sdc, msc, peak_us, drops
+            );
             let _ = writeln!(result.text, "FAC {fac} SDC {sdc} MSC {msc}");
             let _ = write!(result.text, "PEAK {peak_us} US\nIQ LOST {drops}");
             let _ = results.try_send(result);
