@@ -17,6 +17,7 @@ use embassy_rp::{
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 static DMA_ERROR: AtomicBool = AtomicBool::new(false);
+const LCD_DMA_IRQ_MASK: u32 = 1 << 1;
 #[cfg(not(feature = "basic-receiver"))]
 const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 32 } else { 40 };
 #[cfg(not(feature = "basic-receiver"))]
@@ -33,13 +34,19 @@ static FRAME: static_cell::ConstStaticCell<astra918_firmware::lionel_display::Fr
 pub struct DmaInterrupt;
 impl interrupt::typelevel::Handler<interrupt::typelevel::DMA_IRQ_0> for DmaInterrupt {
     unsafe fn on_interrupt() {
+        if pac::DMA.ints(0).read() & LCD_DMA_IRQ_MASK == 0 {
+            return;
+        }
         let channel = pac::DMA.ch(1);
         if channel.ctrl_trig().read().ahb_error() {
             DMA_ERROR.store(true, Ordering::Release);
-            channel.ctrl_trig().modify(|w| {
-                w.set_read_error(true);
-                w.set_write_error(true);
-            });
+            stop_and_clear_dma(channel);
+            if channel.ctrl_trig().read().ahb_error() {
+                // The transfer timeout will recover the display if the
+                // error is still latched. Embassy would panic on it.
+                pac::DMA.ints(0).write_value(LCD_DMA_IRQ_MASK);
+                return;
+            }
         }
         // SAFETY: this wrapper is invoked by the IRQ bound to this handler.
         unsafe {
@@ -48,6 +55,15 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::DMA_IRQ_0> for DmaInter
             >>::on_interrupt();
         }
     }
+}
+
+fn stop_and_clear_dma(channel: pac::dma::Channel) {
+    let mut ctrl = channel.ctrl_trig().read();
+    ctrl.set_en(false);
+    ctrl.set_read_error(true);
+    ctrl.set_write_error(true);
+    // CTRL_TRIG can start the failed transfer again. Use its non-triggering alias.
+    channel.al1_ctrl().write_value(ctrl.0);
 }
 
 pub struct Display {
@@ -190,11 +206,8 @@ impl Display {
     fn recover(&mut self) {
         self.cs.set_high();
         self.set_brightness(0);
-        pac::DMA.ch(1).ctrl_trig().modify(|w| {
-            w.set_read_error(true);
-            w.set_write_error(true);
-        });
-        pac::DMA.ints(0).write_value(1 << 1);
+        stop_and_clear_dma(pac::DMA.ch(1));
+        pac::DMA.ints(0).write_value(LCD_DMA_IRQ_MASK);
         DMA_ERROR.store(false, Ordering::Release);
         self.sm.set_enable(false);
         self.sm.clear_fifos();
