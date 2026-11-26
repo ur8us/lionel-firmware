@@ -178,6 +178,9 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
         };
         if tick == 0 {
             let _ = label.push_str("0");
+        } else if (tick * half_span) % 2 != 0 {
+            let sign = if tick < 0 { '-' } else { '+' };
+            let _ = write!(label, "{sign}{}.5 kHz", (tick * half_span).abs() / 2);
         } else {
             let _ = write!(label, "{:+} kHz", tick * half_span / 2);
         }

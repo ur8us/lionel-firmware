@@ -240,7 +240,7 @@ pub struct SpectrumProfile {
 }
 
 impl SpectrumProfile {
-    pub const B: Self = Self { bandwidth_hz: 100_000, rate: 240_000, half_span_khz: 30 };
+    pub const B: Self = Self { bandwidth_hz: 100_000, rate: 240_000, half_span_khz: 15 };
     pub const E: Self = Self { bandwidth_hz: 200_000, rate: 480_000, half_span_khz: 90 };
 }
 
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn spectrum_resolves_shoulders_beyond_the_old_span() {
         for (profile, fft_bin, left, right) in [
-            (SpectrumProfile::B, 96, 16, 112), // ±22.5 kHz
+            (SpectrumProfile::B, 56, 8, 120), // ±13.125 kHz
             (SpectrumProfile::E, 160, 10, 117), // ±75 kHz
         ] {
             let mut analyzer = drm::Analyzer::new(profile);
