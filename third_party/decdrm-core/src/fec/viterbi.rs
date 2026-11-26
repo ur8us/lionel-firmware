@@ -7,7 +7,7 @@
 
 use super::BitMetric;
 use super::conv::mother_output;
-use crate::tables::{CONSTRAINT_LENGTH, NUM_STATES, PunctureMask};
+use crate::tables::{CONSTRAINT_LENGTH, GENERATORS, NUM_STATES, PunctureMask};
 use alloc::{
     borrow::ToOwned,
     boxed::Box,
@@ -25,24 +25,26 @@ pub struct ViterbiDecoder {
     decisions: Vec<u64>,
 }
 
-/// For new state `s` and predecessor choice `c` (0 ⇒ `s>>1`, 1 ⇒ `(s>>1)|32`), the
-/// three distinct mother-code output bits packed as `b0 | b1<<1 | b2<<2`.
-const fn output_table() -> [[u8; 2]; NUM_STATES] {
-    let mut t = [[0u8; 2]; NUM_STATES];
-    let mut s = 0;
-    while s < NUM_STATES {
-        let mut c = 0;
-        while c < 2 {
-            let pred = (s >> 1) | (c << 5);
-            let reg = (((pred << 1) | (s & 1)) & 0x7F) as u8;
-            t[s][c] = mother_output(reg, 0) | mother_output(reg, 1) << 1
-                | mother_output(reg, 2) << 2;
-            c += 1;
-        }
-        s += 1;
+/// Mother-code outputs for the lower predecessor with input bit zero.
+const fn output_table() -> [u8; NUM_STATES / 2] {
+    let mut t = [0; NUM_STATES / 2];
+    let mut pred = 0;
+    while pred < t.len() {
+        let reg = (pred << 1) as u8;
+        t[pred] = mother_output(reg, 0) | mother_output(reg, 1) << 1
+            | mother_output(reg, 2) << 2;
+        pred += 1;
     }
     t
 }
+
+// Changing either the newest or the oldest bit flips all three outputs.
+const _: () = {
+    let endpoints = (1 << (CONSTRAINT_LENGTH - 1)) | 1;
+    assert!(GENERATORS[0] & endpoints == endpoints);
+    assert!(GENERATORS[1] & endpoints == endpoints);
+    assert!(GENERATORS[2] & endpoints == endpoints);
+};
 
 impl ViterbiDecoder {
     pub fn new() -> Self {
@@ -112,20 +114,21 @@ impl ViterbiDecoder {
     ) -> f32 {
         let steps = masks.len();
         let num_bits = steps.saturating_sub(CONSTRAINT_LENGTH - 1);
-        const OUTPUTS: [[u8; 2]; NUM_STATES] = output_table();
+        const OUTPUTS: [u8; NUM_STATES / 2] = output_table();
 
         self.decisions.clear();
-        self.decisions.resize(steps, 0);
+        self.decisions.reserve(steps);
 
         const INF: f32 = 1e30;
-        let mut old = [INF; NUM_STATES];
+        let mut first = [INF; NUM_STATES];
+        let mut second = [0.0; NUM_STATES];
+        let (mut old, mut new) = (&mut first, &mut second);
         old[0] = 0.0;
-        let mut new = [0.0f32; NUM_STATES];
         let mut pos = 0usize;
         // Branch metric of each of the eight possible output words for this step.
         let mut word_metric = [0.0f32; 8];
 
-        for (step, &mask) in masks.iter().enumerate() {
+        for &mask in masks {
             // Gather the soft values of the outputs actually transmitted.
             let mut m = [BitMetric::ERASURE; 3];
             for (j, mj) in m.iter_mut().enumerate() {
@@ -152,20 +155,24 @@ impl ViterbiDecoder {
             }
 
             let mut dec = 0u64;
-            // Keep the small lookup and path costs together for each state.
-            for (s, (new, outputs)) in new.iter_mut().zip(OUTPUTS).enumerate() {
-                let p0 = s >> 1;
-                let p1 = p0 | 32;
-                let m0 = old[p0] + word_metric[outputs[0] as usize];
-                let m1 = old[p1] + word_metric[outputs[1] as usize];
-                if m1 < m0 {
-                    *new = m1;
-                    dec |= 1u64 << s;
-                } else {
-                    *new = m0;
-                }
+            let (lower, upper) = old.split_at(NUM_STATES / 2);
+            for (((pair, &low), &high), output) in
+                new.chunks_exact_mut(2).zip(lower).zip(upper).zip(OUTPUTS)
+            {
+                // The two new states share both predecessors. Their metrics
+                // use the same pair of complementary output words in reverse order.
+                let branch = word_metric[usize::from(output)];
+                let complement = word_metric[usize::from(output ^ 7)];
+                let (even0, even1) = (low + branch, high + complement);
+                let (odd0, odd1) = (low + complement, high + branch);
+                let even = even1 < even0;
+                let odd = odd1 < odd0;
+                pair[0] = if even { even1 } else { even0 };
+                pair[1] = if odd { odd1 } else { odd0 };
+                dec = (dec >> 2) | (u64::from(even) << 62) | (u64::from(odd) << 63);
             }
-            self.decisions[step] = dec;
+            self.decisions.push(dec);
+            // Swap the references so no path costs are copied between steps.
             core::mem::swap(&mut old, &mut new);
         }
 
