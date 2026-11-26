@@ -206,6 +206,8 @@ python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-Mod
 
 The connected Pluto reports a TX LO range of 46,875,001 Hz to 6 GHz and accepted the 46.9 MHz setting. Analog Devices documents an extended range starting at 70 MHz. Use the 99.125 MHz example on Lionel's VHF input for a carrier check within that range. [Analog Devices Pluto frequency ranges](https://developer.analog.com/docs/system-level/solutions/platforms/pluto/setup/hacking.html)
 
+Where the libiio connection exposes AD936x register reads, the sender checks the transmit PLL before and during playback. An unlocked PLL ends the run and restores the transmitter settings. The extended tuning range can report the requested frequency even when the transmit PLL has failed to lock. [Analog Devices AD936x register definitions](https://github.com/analogdevicesinc/linux/blob/main/drivers/iio/adc/ad9361_regs.h)
+
 Use `--channel right` for the opposite FM isolation measurement. The stereo reference has a 7.5 kHz pilot deviation and uses the same nominal 75 kHz full-scale deviation on both channels. With `--rds` the service name is `LIONEL` and the PI is `1234`.
 
 Run `python3 scripts/measure_cpu_load.py` with the debug probe free to sample both cores' awake time without halting them. Add `--elf` with the matching Lionel ELF to also measure the share of time inside the core 0 receive DSP. Leave the receiver on the desired screen for the whole measurement.

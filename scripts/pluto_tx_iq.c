@@ -23,6 +23,13 @@ static bool set(struct iio_channel *channel, const char *name, long long value) 
     return rc >= 0;
 }
 
+static int tx_pll_locked(struct iio_device *phy) {
+    // AD936x TX_CP_OVERRANGE_VCO_LOCK, VCO_LOCK bit.
+    uint32_t status;
+    int rc = iio_device_reg_read(phy, 0x287, &status);
+    return rc < 0 ? rc : (status & 0x02) != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 8) {
         fprintf(stderr, "usage: %s URI TX-HZ RATE-HZ INPUT-S16LE-IQ GAIN-DB SECONDS BW-HZ\n", argv[0]);
@@ -99,11 +106,37 @@ int main(int argc, char **argv) {
     ssize_t pushed = iio_buffer_push(buffer);
     if (pushed != length) { fprintf(stderr, "Pluto TX push: %zd\n", pushed); goto restore; }
     if (stop || !set(lo, "powerdown", 0)) goto restore;
+    int lock = tx_pll_locked(phy);
+    bool monitor_lock = lock >= 0;
+    if (monitor_lock) {
+        const struct timespec settle = { .tv_nsec = 50000000 };
+        unsigned locked = 0;
+        for (unsigned sample = 0; !stop && sample < 10; ++sample) {
+            if (lock < 0) { fprintf(stderr, "Pluto TX PLL status: %s\n", strerror(-lock)); goto restore; }
+            locked = lock == 1 ? locked + 1 : 0;
+            if (locked == 3) break;
+            nanosleep(&settle, NULL);
+            lock = tx_pll_locked(phy);
+        }
+        if (stop) goto restore;
+        if (locked != 3) {
+            fprintf(stderr, "Pluto TX PLL did not lock consistently at %lld Hz\n", frequency);
+            goto restore;
+        }
+    } else {
+        fprintf(stderr, "Pluto TX PLL status unavailable: %s\n", strerror(-lock));
+    }
     printf("Repeating %zu samples at %lld Hz, LO %lld Hz, gain %.1f dB\n",
            samples, readback, frequency, gain);
     fflush(stdout);
-    struct timespec span = { .tv_sec = seconds };
-    nanosleep(&span, NULL);
+    const struct timespec interval = { .tv_nsec = 250000000 };
+    for (long period = 0; !stop && period < seconds * 4; ++period) {
+        nanosleep(&interval, NULL);
+        if (monitor_lock && !stop && tx_pll_locked(phy) != 1) {
+            fprintf(stderr, "Pluto TX PLL lock could not be confirmed during playback at %lld Hz\n", frequency);
+            goto restore;
+        }
+    }
     result = 0;
 
 restore:
