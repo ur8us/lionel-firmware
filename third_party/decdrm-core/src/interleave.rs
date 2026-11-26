@@ -81,6 +81,28 @@ impl CellDeinterleaver {
         self.d
     }
 
+    /// Store one cell of a received multiplex frame in transmission order.
+    pub fn store_cell(&mut self, index: usize, cell: EqCell) {
+        let bank = self.cur[index % self.d];
+        self.mem[bank][self.table[index]] = cell;
+    }
+
+    fn advance_frame(&mut self) -> usize {
+        let complete = self.cur[self.d - 1];
+        for bank in &mut self.cur {
+            *bank = if *bank == 0 { self.d - 1 } else { *bank - 1 };
+        }
+        complete
+    }
+
+    /// Borrow the deinterleaved frame after all its incoming cells were stored.
+    /// Discard the first `depth() - 1` frames while the banks fill. A complete
+    /// frame overwrites every cell before reusing its bank.
+    pub fn finish_frame(&mut self) -> &[EqCell] {
+        let bank = self.advance_frame();
+        &self.mem[bank]
+    }
+
     /// Push one received multiplex frame; returns the deinterleaved frame whose
     /// cells are now complete (erasures where nothing was received).
     pub fn push(&mut self, frame: &[EqCell]) -> Option<Vec<EqCell>> {
@@ -88,16 +110,11 @@ impl CellDeinterleaver {
         if frame.len() != n {
             return None;
         }
-        for (i, cell) in frame.iter().enumerate() {
-            let b = self.cur[i % self.d];
-            self.mem[b][self.table[i]] = *cell;
+        for (index, &cell) in frame.iter().enumerate() {
+            self.store_cell(index, cell);
         }
-        let out_b = self.cur[self.d - 1];
-        let out = core::mem::replace(&mut self.mem[out_b], vec![EqCell::default(); n]);
-        for c in &mut self.cur {
-            *c = if *c == 0 { self.d - 1 } else { *c - 1 };
-        }
-        Some(out)
+        let bank = self.advance_frame();
+        Some(core::mem::replace(&mut self.mem[bank], vec![EqCell::default(); n]))
     }
 }
 

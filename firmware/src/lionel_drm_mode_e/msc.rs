@@ -18,7 +18,6 @@ pub struct ModeEMsc {
 pub(super) struct Decoder {
     pub multiplex: MultiplexDescription,
     pub bits_per_cell: u8,
-    pending: Vec<EqCell>,
     position: usize,
     blocks: usize,
     interleaver: CellDeinterleaver,
@@ -33,7 +32,6 @@ impl Decoder {
         )?;
         Some(Self {
             multiplex, bits_per_cell,
-            pending: Vec::with_capacity(CELLS),
             position: 4 * CELLS,
             blocks: 0,
             interleaver: CellDeinterleaver::new(CELLS, DEPTH),
@@ -42,21 +40,20 @@ impl Decoder {
     }
 
     pub fn start_superframe(&mut self) {
-        self.pending.clear();
         self.position = 0;
     }
 
     pub fn push(&mut self, cell: EqCell) -> Option<ModeEMsc> {
         if self.position >= 4 * CELLS { return None; } // includes two unused tail cells
+        let index = self.position % CELLS;
         self.position += 1;
-        self.pending.push(cell);
-        if self.pending.len() != CELLS { return None; }
-        let cells = self.interleaver.push(&self.pending)?;
-        self.pending.clear();
+        self.interleaver.store_cell(index, cell);
+        if index + 1 != CELLS { return None; }
+        let cells = self.interleaver.finish_frame();
         self.blocks += 1;
         if self.blocks < DEPTH { return None; }
         let mut bits = Vec::new();
-        let result = self.decoder.decode(&cells, &mut bits);
+        let result = self.decoder.decode(cells, &mut bits);
         Some(ModeEMsc {
             second_half: (self.blocks - DEPTH) % 2 != 0,
             frame: MscFrame {
