@@ -1,5 +1,6 @@
 [workspace]
 members = ["firmware", "host"]
+exclude = ["third_party/decdrm-core"]
 resolver = "2"
 
 [profile.release]

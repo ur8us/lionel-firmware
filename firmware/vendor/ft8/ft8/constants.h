@@ -52,6 +52,7 @@ extern "C"
 typedef enum
 {
     FTX_PROTOCOL_FT4,
+    FTX_PROTOCOL_JS8,
     FTX_PROTOCOL_FT8
 } ftx_protocol_t;
 

@@ -63,10 +63,7 @@ pub struct Demodulator {
     dec_coeff: [f32; DEC_TAPS],
     dec_head: usize,
     dec_phase: usize,
-    ssb_history: [(f32, f32); SSB_TAPS * 2],
-    ssb_coeff: [(f32, f32); SSB_TAPS],
-    ssb_head: usize,
-    ssb_phase: bool,
+    ssb: Sideband,
     pub clipped: u32,
 }
 impl Demodulator {
@@ -77,10 +74,7 @@ impl Demodulator {
             dec_coeff: [0.; DEC_TAPS],
             dec_head: 0,
             dec_phase: 0,
-            ssb_history: [(0., 0.); SSB_TAPS * 2],
-            ssb_coeff: [(0., 0.); SSB_TAPS],
-            ssb_head: 0,
-            ssb_phase: false,
+            ssb: Sideband::empty(),
             clipped: 0,
         };
         let mut total = 0.;
@@ -93,15 +87,7 @@ impl Demodulator {
         for c in &mut s.dec_coeff {
             *c /= total;
         }
-        let width = f32::from(settings.high - settings.low);
-        let center = f32::from(settings.high + settings.low) / 2.;
-        let sign = if settings.mode == Mode::Usb { 1. } else { -1. };
-        for n in 0..SSB_TAPS {
-            let t = n as f32 - (SSB_TAPS - 1) as f32 / 2.;
-            let amplitude = width / 24_000. * sinc(width * t / 24_000.) * window(n, SSB_TAPS);
-            let angle = sign * 2. * PI * center * t / 24_000.;
-            s.ssb_coeff[n] = (amplitude * libm::cosf(angle), amplitude * libm::sinf(angle));
-        }
+        s.ssb.configure(settings.mode, settings.low, settings.high);
         s
     }
     fn sample(&mut self, v: f32) -> i16 {
@@ -146,28 +132,67 @@ impl Demodulator {
     /// The input is already channel-selected and centered by the CMX918.
     /// Unlike `process`, this entry point does not use the 120 ksps NCO or
     /// the first decimator.
+    pub fn process_24k(&mut self, di: f32, dq: f32) -> Option<i16> {
+        let value = self.ssb.process(di, dq)?;
+        Some(self.sample(value))
+    }
+}
+
+/// The 24 kHz channel filter shared by Astra and Lionel.
+pub(crate) struct Sideband {
+    history: [(f32, f32); SSB_TAPS * 2],
+    coeff: [(f32, f32); SSB_TAPS],
+    head: usize,
+    phase: bool,
+}
+
+impl Sideband {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            history: [(0., 0.); SSB_TAPS * 2],
+            coeff: [(0., 0.); SSB_TAPS],
+            head: 0,
+            phase: false,
+        }
+    }
+
+    pub(crate) fn configure(&mut self, mode: Mode, low: u16, high: u16) {
+        self.history.fill((0., 0.));
+        self.head = 0;
+        self.phase = false;
+        let width = f32::from(high - low);
+        let center = f32::from(high + low) / 2.;
+        let sign = if mode == Mode::Usb { 1. } else { -1. };
+        for n in 0..SSB_TAPS {
+            let t = n as f32 - (SSB_TAPS - 1) as f32 / 2.;
+            let amplitude = width / 24_000. * sinc(width * t / 24_000.) * window(n, SSB_TAPS);
+            let angle = sign * 2. * PI * center * t / 24_000.;
+            self.coeff[n] = (amplitude * libm::cosf(angle), amplitude * libm::sinf(angle));
+        }
+    }
+
     #[inline(never)]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.rx_dsp"))]
-    pub fn process_24k(&mut self, di: f32, dq: f32) -> Option<i16> {
-        self.ssb_history[self.ssb_head] = (di, dq);
-        self.ssb_history[self.ssb_head + SSB_TAPS] = (di, dq);
-        let newest = self.ssb_head;
-        self.ssb_head = (self.ssb_head + 1) % SSB_TAPS;
-        self.ssb_phase = !self.ssb_phase;
-        if self.ssb_phase {
+    pub(crate) fn process(&mut self, di: f32, dq: f32) -> Option<f32> {
+        self.history[self.head] = (di, dq);
+        self.history[self.head + SSB_TAPS] = (di, dq);
+        let newest = self.head;
+        self.head = (self.head + 1) % SSB_TAPS;
+        self.phase = !self.phase;
+        if self.phase {
             return None;
         }
         let mut value = 0.;
-        let history = &self.ssb_history[newest + 1..newest + 1 + SSB_TAPS];
-        for ((&(re, im), &(i1, q1)), &(i2, q2)) in self.ssb_coeff[..SSB_TAPS / 2]
+        let history = &self.history[newest + 1..newest + 1 + SSB_TAPS];
+        for ((&(re, im), &(i1, q1)), &(i2, q2)) in self.coeff[..SSB_TAPS / 2]
             .iter()
             .zip(history.iter().rev())
             .zip(history.iter())
         {
             value += re * (i1 + i2) + im * (q2 - q1);
         }
-        value += self.ssb_coeff[SSB_TAPS / 2].0 * history[SSB_TAPS / 2].0;
-        Some(self.sample(value))
+        value += self.coeff[SSB_TAPS / 2].0 * history[SSB_TAPS / 2].0;
+        Some(value)
     }
 }
 
@@ -235,16 +260,17 @@ mod tests {
             di += c * i;
             dq += c * q;
         }
-        d.ssb_history[d.ssb_head] = (di, dq);
-        let newest = d.ssb_head;
-        d.ssb_head = (d.ssb_head + 1) % SSB_TAPS;
-        d.ssb_phase = !d.ssb_phase;
-        if d.ssb_phase {
+        let ssb = &mut d.ssb;
+        ssb.history[ssb.head] = (di, dq);
+        let newest = ssb.head;
+        ssb.head = (ssb.head + 1) % SSB_TAPS;
+        ssb.phase = !ssb.phase;
+        if ssb.phase {
             return (wide, None);
         }
         let mut value = 0.;
-        for (n, &(re, im)) in d.ssb_coeff.iter().enumerate() {
-            let (i, q) = d.ssb_history[(newest + SSB_TAPS - n) % SSB_TAPS];
+        for (n, &(re, im)) in ssb.coeff.iter().enumerate() {
+            let (i, q) = ssb.history[(newest + SSB_TAPS - n) % SSB_TAPS];
             value += re * i - im * q;
         }
         (wide, Some(d.sample(value)))

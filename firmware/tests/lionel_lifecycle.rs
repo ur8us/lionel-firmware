@@ -175,8 +175,8 @@ fn independent_audio_cat_touch_and_simulated_failure_recovery() {
     s.tap(50, 140); // Back to More
     s.tap(50, 140); // Back to home
     s.tap(450, 140); // Audio
-    s.tap(200, 40); // Volume down
-    assert_eq!(s.receiver.applied().volume, 50);
+    s.tap(168, 76); // Silent endpoint of the volume slider
+    assert_eq!(s.receiver.applied().volume, 0);
     assert_eq!(s.restarts, restarts);
     s.fail_next = true;
     assert_eq!(s.cat(b"FA00007100000;FA;"), "?;FA00007074000;");

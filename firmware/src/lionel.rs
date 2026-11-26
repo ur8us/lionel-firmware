@@ -2,7 +2,7 @@
 
 pub const MIN_FREQUENCY: u32 = 70_000;
 pub const MAX_FREQUENCY: u32 = 130_000_000;
-pub const WFM_TUNING_STEP: u32 = 50_000;
+pub const WFM_TUNING_STEP: u32 = 100_000;
 
 /// Fixed-width MHz readout, with a space separating the final three Hz digits.
 pub fn frequency_label(hz: u32) -> heapless::String<16> {
@@ -69,6 +69,39 @@ pub enum Mode {
     Wfm,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AmDetector {
+    #[default]
+    Envelope,
+    Sync,
+    SyncUsb,
+    SyncLsb,
+}
+
+impl AmDetector {
+    pub const ALL: [Self; 4] = [Self::Envelope, Self::Sync, Self::SyncUsb, Self::SyncLsb];
+
+    /// Display order is independent of the stable byte values in flash.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Envelope => Self::Sync,
+            Self::Sync => Self::SyncLsb,
+            Self::SyncLsb => Self::SyncUsb,
+            Self::SyncUsb => Self::Envelope,
+        }
+    }
+
+    pub const fn mode_label(self) -> &'static str {
+        match self {
+            Self::Envelope => "AM",
+            Self::Sync => "SAM",
+            Self::SyncUsb => "SAM-R",
+            Self::SyncLsb => "SAM-L",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Profile {
     pub bandwidth: u32,
@@ -114,7 +147,9 @@ pub struct Edit {
 
 impl Edit {
     pub fn rebase(self, mut current: Settings) -> Settings {
-        if self.base.frequency != self.next.frequency {
+        let mut mode_only = self.base;
+        mode_only.set_mode(self.next.mode);
+        if self.base.frequency != self.next.frequency && mode_only.frequency != self.next.frequency {
             if self.relative_frequency {
                 current.tune(self.next.frequency > self.base.frequency);
             } else {
@@ -122,12 +157,17 @@ impl Edit {
             }
         }
         if self.base.mode != self.next.mode {
-            current.mode = self.next.mode;
+            current.set_mode(self.next.mode);
         }
         for i in 0..current.steps.len() {
             if self.base.steps[i] != self.next.steps[i] && current.mode.step_index() == Some(i) {
                 current.steps[i] = self.next.steps[i];
             }
+        }
+        if self.base.wfm_step != self.next.wfm_step && current.mode==Mode::Wfm { current.wfm_step=self.next.wfm_step; }
+        for index in 0..6 {
+            if self.base.squelch_enabled[index]!=self.next.squelch_enabled[index] {current.squelch_enabled[index]=self.next.squelch_enabled[index];}
+            if self.base.squelch[index]!=self.next.squelch[index] {current.squelch[index]=self.next.squelch[index];}
         }
         if self.base.volume != self.next.volume {
             current.volume = self.next.volume;
@@ -138,14 +178,14 @@ impl Edit {
         if self.base.muted != self.next.muted {
             current.muted = self.next.muted;
         }
-        if self.base.squelch != self.next.squelch {
-            current.squelch = self.next.squelch;
-        }
         if self.base.cw_pitch != self.next.cw_pitch {
             current.cw_pitch = self.next.cw_pitch;
         }
         if self.base.wfm_deemphasis_us != self.next.wfm_deemphasis_us {
             current.wfm_deemphasis_us = self.next.wfm_deemphasis_us;
+        }
+        if self.base.am_detector != self.next.am_detector {
+            current.am_detector = self.next.am_detector;
         }
         if self.base.rotation != self.next.rotation {
             current.rotation = self.next.rotation;
@@ -156,21 +196,16 @@ impl Edit {
         if self.base.rf_input != self.next.rf_input {
             current.rf_input = self.next.rf_input;
         }
-        if self.base.rf_auto != self.next.rf_auto {
-            current.rf_auto = self.next.rf_auto;
+        for index in 0..3 {
+            let old=self.base.gain_profiles[index]; let new=self.next.gain_profiles[index];
+            let current=&mut current.gain_profiles[index];
+            if old.rf_auto!=new.rf_auto {current.rf_auto=new.rf_auto;}
+            if old.if_auto!=new.if_auto {current.if_auto=new.if_auto;}
+            if old.rf!=new.rf {current.rf=new.rf;}
+            if old.if_code!=new.if_code {current.if_code=new.if_code;}
         }
-        if self.base.if_auto != self.next.if_auto {
-            current.if_auto = self.next.if_auto;
-        }
-        if self.base.rf_gain != self.next.rf_gain {
-            current.rf_gain = self.next.rf_gain;
-        }
-        if self.base.if_gain != self.next.if_gain {
-            current.if_gain = self.next.if_gain;
-        }
-        if self.base.lf_gain != self.next.lf_gain {
-            current.lf_gain = self.next.lf_gain;
-        }
+        if self.base.lf_attenuator!=self.next.lf_attenuator {current.lf_attenuator=self.next.lf_attenuator;}
+        if self.base.lf_capacitor!=self.next.lf_capacitor {current.lf_capacitor=self.next.lf_capacitor;}
         for index in 0..current.filter_hz.len() {
             if self.base.filter_hz[index] != self.next.filter_hz[index] {
                 current.filter_hz[index] = self.next.filter_hz[index];
@@ -180,51 +215,82 @@ impl Edit {
     }
 }
 
+/// Independent manual codes and automatic-control flags for one RF input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GainProfile {pub rf:u8,pub if_code:u8,pub rf_auto:bool,pub if_auto:bool}
+impl Default for GainProfile {
+    fn default()->Self {Self{rf:38,if_code:31,rf_auto:true,if_auto:true}}
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub frequency: u32,
     pub mode: Mode,
     pub steps: [u32; 4],
+    pub wfm_step: u32,
     pub volume: u8,
     pub brightness: u8,
     pub muted: bool,
-    pub squelch: u8,
+    pub squelch: [u8;6],
+    pub squelch_enabled: [bool;6],
     pub cw_pitch: u16,
     pub wfm_deemphasis_us: u8,
+    pub am_detector: AmDetector,
     pub rotation: u8,
     pub theme: u8,
     pub rf_input: u8,
-    pub rf_auto: bool,
-    pub if_auto: bool,
-    pub rf_gain: u8,
-    pub if_gain: u8,
-    pub lf_gain: u8,
+    /// HF, VHF and LF, respectively. Auto routing chooses the effective input.
+    pub gain_profiles: [GainProfile;3],
+    pub lf_attenuator: u8,
+    pub lf_capacitor: u16,
     pub filter_hz: [u16; 6],
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            frequency: 14_200_000,
-            mode: Mode::Usb,
+            frequency: 98_300_000,
+            mode: Mode::Wfm,
             steps: [100, 10, 1_000, 1_000],
+            wfm_step: WFM_TUNING_STEP,
             volume: 55,
             brightness: 100,
             muted: false,
-            squelch: 0,
+            squelch: [0;6],
+            squelch_enabled: [true;6],
             cw_pitch: 700,
             wfm_deemphasis_us: 50,
+            am_detector: AmDetector::Envelope,
             rotation: 0,
             theme: 0,
             rf_input: 2,
-            rf_auto: true,
-            if_auto: true,
-            rf_gain: 38,
-            if_gain: 31,
-            lf_gain: 15,
+            gain_profiles: [GainProfile::default(),GainProfile::default(),GainProfile{rf:15,..GainProfile::default()}],
+            lf_attenuator:15,
+            lf_capacitor:0,
             filter_hz: [2400, 2400, 500, 3500, 2700, 12000],
         }
     }
+}
+
+/// Fine low-level steps and conventional 5% steps above 20%.
+pub const VOLUME_LEVELS: &[u8] = &[
+    0, 1, 2, 3, 5, 7, 10, 13, 15, 18, 20, 25, 30, 35, 40, 45,
+    50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+pub fn volume_step(volume: u8, up: bool) -> u8 {
+    if up {
+        VOLUME_LEVELS.iter().copied().find(|&v| v > volume).unwrap_or(100)
+    } else {
+        VOLUME_LEVELS.iter().copied().rev().find(|&v| v < volume).unwrap_or(0)
+    }
+}
+
+/// GPIO36 injects filtered PWM into AP3032 FB through 10k + 39k.
+/// With the 5.1k sense-feed resistor, zero LED current is near 64% duty,
+/// not 100%. GP37 supplies the actual off state.
+pub fn backlight_compare(brightness: u8) -> u16 {
+    if brightness == 0 { 101 }
+    else { u16::from(100 - brightness.min(100)) * 65 / 100 }
 }
 
 /// True when an edit requires a muted RF/DSP stream transition.
@@ -235,13 +301,29 @@ pub fn requires_rf_restart(current: Settings, next: Settings, initialized: bool)
         || current.filter() != next.filter()
         || current.cw_pitch != next.cw_pitch
         || current.squelch != next.squelch
+        || current.squelch_enabled != next.squelch_enabled
         || current.wfm_deemphasis_us != next.wfm_deemphasis_us
+        || (next.mode == Mode::Am && current.am_detector != next.am_detector)
         || current.rf_input != next.rf_input
-        || current.rf_auto != next.rf_auto
-        || current.if_auto != next.if_auto
-        || current.rf_gain != next.rf_gain
-        || current.if_gain != next.if_gain
-        || current.lf_gain != next.lf_gain
+        || current.controls() != next.controls()
+}
+
+/// Retune the LO in place when the demodulator, RF path and IF stay compatible.
+pub fn can_live_retune(current: Settings, next: Settings) -> bool {
+    let mut frequency_only = current;
+    frequency_only.frequency = next.frequency;
+    frequency_only == next && current.frequency != next.frequency
+        && current.if_frequency() == next.if_frequency()
+        && (current.frequency >= 2_000_000) == (next.frequency >= 2_000_000)
+        && current.controls().input.actual(current.frequency)
+            == next.controls().input.actual(next.frequency)
+}
+
+/// Gain and LF matching edits do not change sample format or PLL state.
+pub fn can_live_controls(current:Settings,next:Settings)->bool {
+    let mut changed=current;
+    changed.gain_profiles=next.gain_profiles;changed.lf_attenuator=next.lf_attenuator;changed.lf_capacitor=next.lf_capacitor;
+    changed==next && current!=next
 }
 
 /// An RF edit cannot be committed if capture stopped during hardware apply.
@@ -284,18 +366,34 @@ pub async fn select_fair<C: core::future::Future, U: core::future::Future>(
 }
 
 impl Settings {
-    pub fn controls(&self) -> crate::controls::Controls {
-        crate::controls::Controls {
-            input: crate::controls::RfInput::parse(self.rf_input)
-                .unwrap_or(crate::controls::RfInput::Hf),
-            rf_auto: self.rf_auto,
-            if_auto: self.if_auto,
-            rf_gain: self.rf_gain,
-            if_gain: self.if_gain,
-            lf_gain: self.lf_gain,
-            ..Default::default()
+    pub fn gain_index(&self)->usize {
+        use crate::controls::RfInput;
+        match RfInput::parse(self.rf_input).unwrap_or(RfInput::Hf).actual(self.frequency) {
+            RfInput::Hf=>0,RfInput::Vhf=>1,_=>2,
         }
     }
+    pub fn gain(&self)->&GainProfile {&self.gain_profiles[self.gain_index()]}
+    pub fn gain_mut(&mut self)->&mut GainProfile {let index=self.gain_index();&mut self.gain_profiles[index]}
+    pub fn controls(&self) -> crate::controls::Controls {
+        let gain=self.gain();
+        crate::controls::Controls {
+            input: crate::controls::RfInput::parse(self.rf_input).unwrap_or(crate::controls::RfInput::Hf),
+            rf_auto:gain.rf_auto,if_auto:gain.if_auto,
+            rf_gain:gain.rf,if_gain:gain.if_code,lf_gain:self.gain_profiles[2].rf,
+            lf_attenuator:self.lf_attenuator,lf_mf_capacitor:self.lf_capacitor,
+        }
+    }
+    /// The physical input selected by the current antenna setting.
+    pub fn antenna_label(&self) -> &'static str {
+        use crate::controls::RfInput;
+        match self.controls().input.actual(self.frequency) {
+            RfInput::Hf => "HF",
+            RfInput::Vhf => "VHF",
+            RfInput::Lf => "LF",
+            RfInput::Auto => unreachable!(),
+        }
+    }
+
     /// Receiver-only CMX918 profile. The reference is selected separately
     /// when applying the configuration to the chip.
     pub fn radio_config(&self) -> Result<crate::Config, crate::Error> {
@@ -343,16 +441,46 @@ impl Settings {
         true
     }
 
-    /// WFM always uses 50 kHz; the stored step is retained for other modes.
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode != Mode::Wfm && mode == Mode::Wfm {
+            self.frequency = (self.frequency + WFM_TUNING_STEP / 2)
+                / WFM_TUNING_STEP
+                * WFM_TUNING_STEP;
+        }
+        self.mode = mode;
+    }
+
+    /// Independent stored steps for WFM and the narrowband mode groups.
     pub const fn tuning_step(&self) -> u32 {
         if matches!(self.mode, Mode::Wfm) {
-            WFM_TUNING_STEP
+            self.wfm_step
         } else {
             self.steps[self.mode.step_index().unwrap()]
         }
     }
 
+    pub const fn squelch_level(&self)->u8 {self.squelch[self.mode.index()]}
+    pub const fn squelch_is_enabled(&self)->bool {self.squelch_enabled[self.mode.index()]}
+    pub fn set_squelch_level(&mut self,value:u8) {self.squelch[self.mode.index()]=value.min(100);}
+    pub fn set_squelch_enabled(&mut self,value:bool) {self.squelch_enabled[self.mode.index()]=value;}
+    pub const fn effective_squelch(&self)->u8 { if self.squelch_is_enabled() {self.squelch_level()} else {0} }
+
+    pub fn cycle_tuning_step(&mut self) {
+        let choices:&[u32]=match self.mode {
+            Mode::Wfm=>&[50_000,100_000],
+            Mode::Lsb|Mode::Usb=>&[10,100,1_000],
+            Mode::Am|Mode::Nfm=>&[100,1_000],
+            Mode::Cw=>return,
+        };
+        let next=choices.iter().position(|&s|s==self.tuning_step()).map_or(0,|i|(i+1)%choices.len());
+        self.set_tuning_step(choices[next]);
+    }
+
     pub fn set_tuning_step(&mut self, step: u32) -> bool {
+        if self.mode==Mode::Wfm {
+            if [50_000,100_000].contains(&step) {self.wfm_step=step;return true;}
+            return false;
+        }
         if let Some(index) = self.mode.step_index() {
             if [10, 100, 1_000, 10_000, 100_000].contains(&step) {
                 self.steps[index] = step;
@@ -423,15 +551,15 @@ impl Receiver {
                 .steps
                 .iter()
                 .any(|step| ![10, 100, 1_000, 10_000, 100_000].contains(step))
+            || ![50_000,100_000].contains(&settings.wfm_step)
             || settings.volume > 100
-            || settings.squelch > 100
+            || settings.squelch.iter().any(|v|*v>100)
             || settings.brightness > 100
             || settings.theme > 4
             || settings.rotation > 4
             || settings.rf_input > 3
-            || settings.rf_gain > 38
-            || settings.if_gain > 31
-            || settings.lf_gain > 15
+            || settings.gain_profiles.iter().enumerate().any(|(i,g)| g.rf>if i==2 {15} else {38} || g.if_code>31)
+            || settings.lf_attenuator>15 || settings.lf_capacitor>4095
             || ![500, 700, 900].contains(&settings.cw_pitch)
             || ![50, 75].contains(&settings.wfm_deemphasis_us)
         {
@@ -467,10 +595,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_routing_and_rebased_edits_keep_each_gain_profile() {
+        let mut settings=Settings{rf_input:0,..Default::default()};
+        settings.gain_profiles[0].rf=7;settings.gain_profiles[1].rf=19;settings.gain_profiles[2].rf=3;
+        for (hz,index,gain) in [(137_000,2,3),(14_200_000,0,7),(98_300_000,1,19)] {
+            settings.frequency=hz;assert_eq!(settings.gain_index(),index);assert_eq!(settings.gain().rf,gain);
+        }
+        let base=settings;let mut hf=base;hf.gain_profiles[0].if_code=11;
+        let mut concurrent=base;concurrent.gain_profiles[1].rf=23;
+        let rebased=Edit{base,next:hf,relative_frequency:false}.rebase(concurrent);
+        assert_eq!(rebased.gain_profiles[0].if_code,11);assert_eq!(rebased.gain_profiles[1].rf,23);
+        assert!(can_live_controls(base,hf));assert!(!can_live_controls(base,Settings{frequency:14_200_000,..hf}));
+    }
+
+    #[test]
+    fn volume_grid_low_steps_and_backlight_operating_range() {
+        assert_eq!(volume_step(1, true), 2);
+        assert_eq!(volume_step(4, true), 5);
+        assert_eq!(volume_step(4, false), 3);
+        assert_eq!(volume_step(100, true), 100);
+        assert_eq!(volume_step(0, false), 0);
+        assert!(VOLUME_LEVELS.windows(2).all(|v| v[0] < v[1]));
+        // Board FB network reaches zero current around 65/101 PWM duty.
+        for level in 1..=100 { assert!(backlight_compare(level) < 65); }
+        assert_eq!(backlight_compare(35), 42);
+        assert_eq!(backlight_compare(100), 0);
+        assert_eq!(backlight_compare(0), 101);
+    }
+    #[test]
+    fn live_retune_rejects_path_if_and_demodulator_changes() {
+        let s = Settings::default();
+        let mut n = s; n.frequency += 50_000;
+        assert!(can_live_retune(s, n));
+        n.mode = Mode::Usb; assert!(!can_live_retune(s, n));
+        let s = Settings { frequency: 1_999_000, mode: Mode::Usb, ..s };
+        let n = Settings { frequency: 2_001_000, ..s };
+        assert!(!can_live_retune(s, n));
+        let s = Settings { frequency: 80_000, ..s };
+        assert!(!can_live_retune(s, Settings { frequency: 90_000, ..s }));
+    }
+
+    #[test]
     fn tuning_is_bounded_and_rejects_invalid_entry() {
         let mut state = Settings::default();
         assert!(!state.set_frequency(MIN_FREQUENCY - 1));
-        assert_eq!(state.frequency, 14_200_000);
+        assert_eq!(state.frequency, 98_300_000);
         assert!(state.set_frequency(MAX_FREQUENCY));
         state.tune(true);
         assert_eq!(state.frequency, MAX_FREQUENCY);
@@ -510,7 +679,10 @@ mod tests {
 
     #[test]
     fn local_display_and_volume_edits_do_not_restart_rf() {
-        let current = Settings::default();
+        let current = Settings {
+            mode: Mode::Usb,
+            ..Settings::default()
+        };
         let mut next = current;
         next.volume = 80;
         next.brightness = 35;
@@ -534,20 +706,11 @@ mod tests {
         let controls = s.controls();
         assert_eq!(controls.input, crate::controls::RfInput::Hf);
         assert!(controls.rf_auto && controls.if_auto);
-        let next = Settings {
-            rf_auto: false,
-            rf_gain: 10,
-            ..s
-        };
+        let mut next=s;next.gain_mut().rf_auto=false;next.gain_mut().rf=10;
         assert!(!next.controls().rf_auto && next.controls().if_auto);
         assert_eq!(next.controls().rf_gain, 10);
         assert!(requires_rf_restart(s, next, true));
-        let next = Settings {
-            if_auto: false,
-            if_gain: 12,
-            rf_input: 3,
-            ..s
-        };
+        let mut next=Settings{rf_input:3,..s};next.gain_mut().if_auto=false;next.gain_mut().if_code=12;
         assert!(next.controls().rf_auto && !next.controls().if_auto);
         assert_eq!(next.controls().input, crate::controls::RfInput::Vhf);
         assert!(requires_rf_restart(s, next, true));
@@ -678,6 +841,7 @@ mod tests {
         }
         let mut narrow = Settings {
             frequency: 87_194,
+            mode: Mode::Usb,
             ..Settings::default()
         };
         assert_eq!(narrow.if_frequency(), 120_000);
@@ -686,16 +850,16 @@ mod tests {
     }
 
     #[test]
-    fn wfm_step_is_fixed_and_narrow_step_is_preserved() {
+    fn wfm_step_has_its_own_value_and_narrow_step_is_preserved() {
         let mut settings = Settings {
             mode: Mode::Wfm,
             frequency: 65_800_000,
             steps: [1_000, 10, 1_000, 1_000],
             ..Settings::default()
         };
-        assert_eq!(settings.tuning_step(), 50_000);
+        assert_eq!(settings.tuning_step(), 100_000);
         settings.tune(true);
-        assert_eq!(settings.frequency, 65_850_000);
+        assert_eq!(settings.frequency, 65_900_000);
         settings.tune(false);
         assert_eq!(settings.frequency, 65_800_000);
         settings.mode = Mode::Usb;
@@ -719,7 +883,7 @@ mod tests {
         }
         .rebase(current);
         assert_eq!(rebased.steps[0], 1_000);
-        assert_eq!(rebased.tuning_step(), 50_000);
+        assert_eq!(rebased.tuning_step(), 100_000);
     }
 
     #[test]
@@ -731,7 +895,7 @@ mod tests {
             (Mode::Cw, 10),
             (Mode::Am, 1_000),
             (Mode::Nfm, 1_000),
-            (Mode::Wfm, 50_000),
+            (Mode::Wfm, 100_000),
         ] {
             s.mode = mode;
             assert_eq!(s.tuning_step(), expected);
@@ -817,7 +981,7 @@ mod tests {
         assert!(receiver.prepare(candidate));
         assert!(!receiver.prepare(candidate));
         receiver.finish(false);
-        assert_eq!(receiver.applied().mode, Mode::Usb);
+        assert_eq!(receiver.applied().mode, Mode::Wfm);
         assert!(receiver.prepare(candidate));
         receiver.finish(true);
         assert_eq!(receiver.applied().filter(), 250);
@@ -826,8 +990,38 @@ mod tests {
     }
 
     #[test]
+    fn entering_wfm_rounds_the_current_dial_and_leaving_keeps_it() {
+        let base = Settings { mode: Mode::Lsb, frequency: 98_269_780, ..Settings::default() };
+        let mut wfm = base;
+        wfm.set_mode(Mode::Wfm);
+        assert_eq!(wfm.frequency, 98_300_000);
+        wfm.set_mode(Mode::Usb);
+        assert_eq!(wfm.frequency, 98_300_000);
+
+        let mut next = base;
+        next.set_mode(Mode::Wfm);
+        let current = Settings { frequency: 88_049_999, ..base };
+        let edit = Edit { base, next, relative_frequency: false };
+        assert_eq!(edit.rebase(current).frequency, 88_000_000);
+
+        for (before, rounded) in [(MIN_FREQUENCY, 100_000), (99_950_000, 100_000_000),
+            (MAX_FREQUENCY, MAX_FREQUENCY)]
+        {
+            let mut settings = Settings { frequency: before, ..base };
+            settings.set_mode(Mode::Wfm);
+            assert_eq!(settings.frequency, rounded);
+        }
+        next.set_frequency(98_250_000);
+        next.set_mode(Mode::Wfm);
+        assert_eq!(next.frequency, 98_250_000);
+    }
+
+    #[test]
     fn touch_edits_rebase_on_latest_cat_frequency() {
-        let base = Settings::default();
+        let base = Settings {
+            mode: Mode::Usb,
+            ..Settings::default()
+        };
         let mut mode_edit = base;
         mode_edit.mode = Mode::Cw;
         let mut current = base;

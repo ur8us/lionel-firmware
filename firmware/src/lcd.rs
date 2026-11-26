@@ -6,7 +6,7 @@ use embassy_rp::{
     gpio::{Level, Output},
     interrupt, pac,
     peripherals::{
-        DMA_CH1, PIN_20, PIN_21, PIN_22, PIN_23, PIN_24, PIN_25, PIN_34, PIN_36, PIN_37, PIO1,
+        DMA_CH1, PIN_20, PIN_21, PIN_22, PIN_23, PIN_24, PIN_25, PIN_34, PIN_36, PIO1,
         PWM_SLICE10,
     },
     pio::{self, Direction, FifoJoin, ShiftConfig, ShiftDirection},
@@ -14,6 +14,9 @@ use embassy_rp::{
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 static DMA_ERROR: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "basic-receiver")]
+static FRAME: static_cell::ConstStaticCell<astra918_firmware::lionel_display::Frame> =
+    static_cell::ConstStaticCell::new(astra918_firmware::lionel_display::Frame::new());
 
 /// Preserve Embassy's completion wakeup while turning its panic-on-bus-error
 /// behavior into a display-local failure that the task can recover from.
@@ -38,6 +41,8 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::DMA_IRQ_0> for DmaInter
 }
 
 pub struct Display {
+    #[cfg(feature = "basic-receiver")]
+    frame: &'static mut astra918_firmware::lionel_display::Frame,
     _common: pio::Common<'static, PIO1>,
     _program: pio::LoadedProgram<'static, PIO1>,
     _pins: [pio::Pin<'static, PIO1>; 5],
@@ -46,7 +51,7 @@ pub struct Display {
     dma: dma::Channel<'static>,
     cs: Output<'static>,
     reset: Output<'static>,
-    _power: Output<'static>,
+    enable: Output<'static>,
     backlight: embassy_rp::pwm::Pwm<'static>,
 }
 
@@ -63,7 +68,7 @@ impl Display {
         cs: Peri<'static, PIN_25>,
         reset: Peri<'static, PIN_34>,
         backlight: Peri<'static, PIN_36>,
-        power: Peri<'static, PIN_37>,
+        power: Output<'static>,
         pwm: Peri<'static, PWM_SLICE10>,
         irqs: crate::Irqs,
     ) -> Self {
@@ -99,6 +104,8 @@ impl Display {
         sm0.set_pin_dirs(Direction::Out, &[&clk, &d0, &d1, &d2, &d3]);
         sm0.set_enable(true);
         Self {
+            #[cfg(feature = "basic-receiver")]
+            frame: FRAME.take(),
             _common: common,
             _program: program,
             _pins: [clk, d0, d1, d2, d3],
@@ -107,7 +114,7 @@ impl Display {
             dma: dma::Channel::new(dma, irqs),
             cs: Output::new(cs, Level::High),
             reset: Output::new(reset, Level::High),
-            _power: Output::new(power, Level::High),
+            enable: power,
             backlight: embassy_rp::pwm::Pwm::new_output_a(
                 pwm,
                 backlight,
@@ -153,7 +160,8 @@ impl Display {
         for &(command, data) in crate::lcd_init::INIT {
             self.register(command, data).await;
         }
-        self.set_brightness(100);
+        self.register(0x3a, &[0x55]).await; // RGB565
+        // Keep the backlight off until valid pixel data has been transferred.
     }
 
     /// Leave CS inactive and discard partial framing after a timed-out write.
@@ -190,23 +198,21 @@ impl Display {
         let mut config = embassy_rp::pwm::Config::default();
         config.top = 100;
         config.divider = fixed::FixedU16::from_num(50);
-        config.compare_a = if brightness == 0 {
-            101
-        } else {
-            u16::from(100 - brightness.min(100))
-        };
+        config.compare_a = astra918_firmware::lionel::backlight_compare(brightness);
         config
     }
 
     pub fn set_brightness(&mut self, brightness: u8) {
+        if brightness == 0 { self.enable.set_low(); }
         self.backlight
             .set_config(&Self::brightness_config(brightness));
+        if brightness != 0 { self.enable.set_high(); }
     }
 
-    async fn strip(&mut self, first_row: u16, pixels: &[u8; BYTES]) -> Result<(), ()> {
+    async fn begin_pixels(&mut self, end_row: usize) {
         let (columns, rows) =
-            astra918_firmware::lionel_display::native_window(usize::from(first_row), ROWS)
-                .expect("strip lies inside the native panel");
+            astra918_firmware::lionel_display::native_window(0, end_row)
+                .expect("pixel window lies inside the native panel");
         self.register(0x2a, &columns).await;
         self.register(0x2b, &rows).await;
         // Waveshare's SetWindows issues RAMWR once before the quad pixel
@@ -216,6 +222,9 @@ impl Display {
         for byte in [0x32, 0, 0x2c, 0] {
             self.byte(byte).await;
         }
+    }
+
+    async fn send_strip(&mut self, pixels: &[u8; BYTES]) -> Result<(), ()> {
         DMA_ERROR.store(false, Ordering::Release);
         self.sm.tx().dma_push(&mut self.dma, pixels, false).await;
         let hardware_error = pac::DMA.ch(1).ctrl_trig().read().ahb_error();
@@ -223,11 +232,10 @@ impl Display {
         if hardware_error || irq_error {
             return Err(());
         }
-        self.drain().await;
-        self.cs.set_high();
         Ok(())
     }
 
+    #[cfg(not(feature = "basic-receiver"))]
     pub async fn redraw(
         &mut self,
         panel: &astra918_firmware::lionel_ui::Panel,
@@ -238,11 +246,12 @@ impl Display {
         rows: Option<core::ops::Range<usize>>,
     ) -> bool {
         let mut pixels = [0u8; BYTES];
-        let orientation = panel.orientation.min(3);
+        let status = if panel.seeking { astra918_firmware::lionel_ui::ReceiverStatus::Searching } else { status };
+        let orientation = panel.display_orientation();
         let rows = if orientation % 2 == 1 {
             rows.map(|_| {
                 let logical = if panel.screen == astra918_firmware::lionel_ui::Screen::Home {
-                    0..160
+                    0..280
                 } else if panel.screen == astra918_firmware::lionel_ui::Screen::Time {
                     592..640
                 } else {
@@ -266,24 +275,38 @@ impl Display {
                 }
             })
             .unwrap_or(0..640);
-        for row in rows.step_by(ROWS) {
+        // Restart RAMWR at row zero and keep CS asserted across DMA strips.
+        // On this QSPI controller a new RAMWR can reset the write cursor even
+        // after changing RASET. A prefix refresh leaves the remaining rows intact.
+        if rows.is_empty() {
+            return true;
+        }
+        if with_timeout(Duration::from_millis(50), self.begin_pixels(rows.end))
+            .await
+            .is_err()
+        {
+            crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.recover();
+            return false;
+        }
+        for row in (0..rows.end).step_by(ROWS) {
             let started = Instant::now();
             pixels.fill(0);
             let mut target = Strip::oriented(row, &mut pixels, orientation).unwrap();
-            let _ = astra918_firmware::lionel_ui::draw(&mut target, panel, settings);
+            target.draw_panel(panel, settings);
             if panel.screen == astra918_firmware::lionel_ui::Screen::Home && orientation % 2 == 0 {
-                let _ = astra918_firmware::lionel_ui::draw_status_state(
+                let _ = astra918_firmware::lionel_ui::draw_receive_status(
                     &mut astra918_firmware::lionel_ui::ThemeTarget::new(
                         &mut target,
                         settings.theme,
                     ),
-                    level,
+                    panel, settings, level,
                     recording,
                     status,
                 );
             }
             if !matches!(
-                with_timeout(Duration::from_millis(50), self.strip(row as u16, &pixels)).await,
+                with_timeout(Duration::from_millis(50), self.send_strip(&pixels)).await,
                 Ok(Ok(()))
             ) {
                 crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -296,6 +319,134 @@ impl Display {
             );
             embassy_futures::yield_now().await;
         }
+        if with_timeout(Duration::from_millis(50), self.drain())
+            .await
+            .is_err()
+        {
+            crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.recover();
+            return false;
+        }
+        self.cs.set_high();
         true
     }
+
+    #[cfg(feature = "basic-receiver")]
+    pub async fn redraw(
+        &mut self,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        level: u8,
+        recording: bool,
+        status: astra918_firmware::lionel_ui::ReceiverStatus,
+        rows: Option<core::ops::Range<usize>>,
+    ) -> bool {
+        let started = Instant::now();
+        let status = if panel.seeking { astra918_firmware::lionel_ui::ReceiverStatus::Searching } else { status };
+        let orientation = panel.display_orientation();
+        self.frame.set_orientation(orientation);
+        let full_redraw = rows.is_none();
+        let status_only = panel.screen == astra918_firmware::lionel_ui::Screen::Home
+            && rows.as_ref() == Some(&(224..640));
+        let rows = rows.map(|rows| match orientation {
+            1 | 3 => {
+                let logical = if panel.screen == astra918_firmware::lionel_ui::Screen::Home {
+                    0..280
+                } else if panel.screen == astra918_firmware::lionel_ui::Screen::Time {
+                    592..640
+                } else {
+                    0..640
+                };
+                if orientation == 3 { 640 - logical.end..640 - logical.start } else { logical }
+            }
+            2 => 640 - rows.end..640 - rows.start,
+            _ => rows,
+        }).unwrap_or(0..640);
+        self.frame.set_native_rows(rows);
+        if !status_only {
+            let _ = astra918_firmware::lionel_ui::draw(self.frame, panel, settings);
+        }
+        if panel.screen == astra918_firmware::lionel_ui::Screen::Home && (status_only || orientation % 2 == 0) {
+            self.paint_receive_status(panel, settings, (u32::from(level), recording, status));
+        }
+        let draw_us = started.elapsed().as_micros() as u32;
+        crate::LCD_DRAW_US_MAX.fetch_max(draw_us, Ordering::Relaxed);
+        if !self.send_frame().await {
+            return false;
+        }
+        let frame_us = started.elapsed().as_micros() as u32;
+        crate::LCD_FRAME_US_MAX.fetch_max(frame_us, Ordering::Relaxed);
+        if full_redraw {
+            defmt::info!("frame screen={} draw_us={} total_us={}", panel.screen as u8, draw_us, frame_us);
+        }
+        true
+    }
+
+    #[cfg(feature = "basic-receiver")]
+    pub async fn redraw_tuning(
+        &mut self,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        digits_changed: bool,
+        status: Option<(u32, bool, astra918_firmware::lionel_ui::ReceiverStatus)>,
+    ) -> bool {
+        let started = Instant::now();
+        self.frame.set_native_rows(0..640);
+        let _ = astra918_firmware::lionel_ui::redraw_home_tuning(
+            self.frame, panel, settings, digits_changed,
+        );
+        if let Some(status) = status {
+            self.paint_receive_status(panel, settings, status);
+        }
+        let draw_us = started.elapsed().as_micros() as u32;
+        if !self.send_frame().await {
+            return false;
+        }
+        defmt::info!(
+            "tuning frame digits={} draw_us={} total_us={}",
+            digits_changed, draw_us, started.elapsed().as_micros(),
+        );
+        true
+    }
+
+    #[cfg(feature = "basic-receiver")]
+    fn paint_receive_status(
+        &mut self,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        (level, recording, status): (u32, bool, astra918_firmware::lionel_ui::ReceiverStatus),
+    ) {
+        use astra918_firmware::lionel_ui;
+        let mut target = lionel_ui::ThemeTarget::new(self.frame, settings.theme);
+        if panel.display_orientation() % 2 == 0 {
+            let _ = lionel_ui::draw_receive_status(&mut target, panel, settings, level as u8, recording, status);
+        } else {
+            let _ = astra918_firmware::lionel_portrait::draw_receive_status(&mut target, panel, settings, recording);
+        }
+    }
+
+    #[cfg(feature = "basic-receiver")]
+    async fn send_frame(&mut self) -> bool {
+        let _bus = crate::LCD_TOUCH_BUS.lock().await;
+        let transfer = with_timeout(Duration::from_millis(100), async {
+            self.begin_pixels(640).await;
+            DMA_ERROR.store(false, Ordering::Release);
+            self.sm.tx().dma_push(&mut self.dma, self.frame.pixels(), false).await;
+            if pac::DMA.ch(1).ctrl_trig().read().ahb_error()
+                || DMA_ERROR.swap(false, Ordering::AcqRel)
+            {
+                return Err(());
+            }
+            self.drain().await;
+            self.cs.set_high();
+            Ok(())
+        }).await;
+        if !matches!(transfer, Ok(Ok(()))) {
+            crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.recover();
+            return false;
+        }
+        true
+    }
+
 }

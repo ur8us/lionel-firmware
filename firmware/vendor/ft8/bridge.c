@@ -20,7 +20,7 @@ typedef struct {
     kiss_fftr_cfg fft;
     int used, blocks, phase, candidates_count, next_candidate, decoded_count;
     int fft_size, symbol_samples;
-    bool ft4;
+    bool ft4, js8;
     ftx_candidate_t candidates[MAX_CANDIDATES];
     ftx_message_t decoded[16];
     ftx_waterfall_t wf;
@@ -30,29 +30,31 @@ _Static_assert(_Alignof(lionel_ft8_t) <= 8, "FT8 workspace requires more than 8-
 
 void lionel_ft8_reset(lionel_ft8_t *decoder)
 {
-    int oversampling = decoder->ft4 ? 2 : 1;
-    int bins = decoder->ft4 ? 144 : NBINS;
+    int frequency_osr = decoder->ft4 ? 2 : 1;
+    int time_osr = decoder->ft4 || decoder->js8 ? 2 : 1;
+    int bins = decoder->ft4 ? 144 : decoder->js8 ? 432 : NBINS;
     decoder->wf = (ftx_waterfall_t){
         .max_blocks = decoder->ft4 ? MAX_BLOCKS : 93,
         .num_blocks = 0, .num_bins = bins,
-        .time_osr = oversampling, .freq_osr = oversampling, .mag = decoder->waterfall,
-        .block_stride = bins * oversampling * oversampling,
-        .protocol = decoder->ft4 ? FTX_PROTOCOL_FT4 : FTX_PROTOCOL_FT8,
+        .time_osr = time_osr, .freq_osr = frequency_osr, .mag = decoder->waterfall,
+        .block_stride = bins * time_osr * frequency_osr,
+        .protocol = decoder->ft4 ? FTX_PROTOCOL_FT4 : decoder->js8 ? FTX_PROTOCOL_JS8 : FTX_PROTOCOL_FT8,
     };
     decoder->used = decoder->blocks = decoder->phase = decoder->candidates_count = 0;
     decoder->next_candidate = decoder->decoded_count = 0;
 }
 
-lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int ft4)
+lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
 {
     if (bytes < sizeof(lionel_ft8_t) || (uintptr_t)memory % _Alignof(lionel_ft8_t) != 0) {
         return NULL;
     }
 
     lionel_ft8_t *decoder = memory;
-    decoder->ft4 = ft4 != 0;
-    decoder->symbol_samples = ft4 ? 576 : NFFT;
-    decoder->fft_size = ft4 ? 1152 : NFFT;
+    decoder->ft4 = mode == 1;
+    decoder->js8 = mode == 2;
+    decoder->symbol_samples = decoder->ft4 ? 576 : NFFT;
+    decoder->fft_size = decoder->ft4 ? 1152 : NFFT;
     size_t fft_bytes = sizeof(decoder->workspace.bytes);
     decoder->fft = kiss_fftr_alloc(decoder->fft_size, 0, decoder->workspace.bytes, &fft_bytes);
     if (!decoder->fft) {
@@ -91,8 +93,8 @@ int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
                 row[sub * bins + bin] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
             }
         }
-        decoder->used = decoder->ft4 ? symbol / 2 : 0;
-        if (decoder->ft4) {
+        decoder->used = decoder->wf.time_osr == 2 ? symbol / 2 : 0;
+        if (decoder->used) {
             memmove(decoder->samples, decoder->samples + decoder->used, decoder->used * sizeof(float));
         }
         if (++decoder->phase == decoder->wf.time_osr) {
@@ -142,6 +144,35 @@ int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int
         float spacing = decoder->ft4 ? 1.0f / FT4_SYMBOL_PERIOD : 6.25f;
         *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr)
             * spacing + 0.5f);
+        return 1;
+    }
+    return 0;
+}
+
+
+// JS8 Normal shares the FT8 Costas sequence and tone spacing. Its data
+// tones carry binary indices, with a different LDPC code and CRC.
+int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz)
+{
+    while (decoder->next_candidate < decoder->candidates_count) {
+        const ftx_candidate_t *candidate = &decoder->candidates[decoder->next_candidate++];
+        if (candidate->time_offset < 0 || candidate->time_offset + 78 >= decoder->wf.num_blocks) {
+            continue;
+        }
+        for (int symbol = 0; symbol < 58; ++symbol) {
+            int row = candidate->time_offset + symbol + (symbol < 29 ? 7 : 14);
+            const uint8_t *levels = decoder->waterfall + row * decoder->wf.block_stride
+                + candidate->time_sub * decoder->wf.num_bins + candidate->freq_offset;
+            for (int bit = 0; bit < 3; ++bit) {
+                int strongest[2] = {0, 0};
+                for (int tone = 0; tone < 8; ++tone) {
+                    int index = (tone >> (2 - bit)) & 1;
+                    if (levels[tone] > strongest[index]) strongest[index] = levels[tone];
+                }
+                out[symbol * 3 + bit] = strongest[0] - strongest[1];
+            }
+        }
+        *hz = (int)(candidate->freq_offset * 6.25f + 0.5f);
         return 1;
     }
     return 0;

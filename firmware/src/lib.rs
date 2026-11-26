@@ -1,4 +1,6 @@
 #![no_std]
+#[cfg(feature = "drm-hf")]
+extern crate alloc;
 
 pub mod astra;
 pub mod audio;
@@ -14,6 +16,7 @@ pub mod iq_stream;
 pub mod lionel;
 pub mod lionel_cat;
 pub mod lionel_clock;
+pub mod lionel_battery;
 pub mod lionel_codec;
 pub mod lionel_cw;
 pub mod lionel_dcf39;
@@ -21,15 +24,29 @@ pub mod lionel_dcf77;
 pub mod lionel_decoder;
 pub mod lionel_diagnostics;
 pub mod lionel_display;
+pub mod lionel_drm;
+#[cfg(feature = "drm-hf-audio")]
+pub mod lionel_drm_audio;
+#[cfg(feature = "drm-hf")]
+pub mod lionel_drm_mode_e;
 pub mod lionel_dsp;
+#[cfg(feature = "freedv")]
+pub mod lionel_freedv;
+pub mod lionel_fst4w;
 pub mod lionel_ft8;
+pub mod lionel_js8;
+mod lionel_ldpc;
 pub mod lionel_meter;
 pub mod lionel_orientation;
 pub mod lionel_persistence;
 pub mod lionel_portrait;
+pub mod lionel_power;
+pub mod lionel_presets;
 pub mod lionel_rds;
 pub mod lionel_rtc;
+pub mod lionel_sitor;
 pub mod lionel_touch;
+pub mod lionel_tuning;
 pub mod lionel_ui;
 pub mod lionel_usb;
 pub mod lionel_wspr;

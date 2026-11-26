@@ -14,6 +14,13 @@ pub enum DecoderKind {
     Cw = 5,
     Ft4 = 6,
     Wspr = 7,
+    DrmHf = 8,
+    Fst4w = 9,
+    DrmVhfTest = 10,
+    Sitor = 11,
+    Js8 = 12,
+    FreeDv700d = 13,
+    FreeDv1600 = 14,
 }
 impl DecoderKind {
     pub fn from_code(code: u32) -> Option<Self> {
@@ -25,6 +32,13 @@ impl DecoderKind {
             5 => Some(Self::Cw),
             6 => Some(Self::Ft4),
             7 => Some(Self::Wspr),
+            8 => Some(Self::DrmHf),
+            9 => Some(Self::Fst4w),
+            10 => Some(Self::DrmVhfTest),
+            11 => Some(Self::Sitor),
+            12 => Some(Self::Js8),
+            13 => Some(Self::FreeDv700d),
+            14 => Some(Self::FreeDv1600),
             _ => None,
         }
     }
@@ -37,14 +51,29 @@ impl DecoderKind {
             Self::Cw => "CW TEXT",
             Self::Ft4 => "FT4",
             Self::Wspr => "WSPR",
+            Self::DrmHf => "HF DRM",
+            Self::Fst4w => "FST4W-120",
+            Self::DrmVhfTest => "DRM+ TEST",
+            Self::Sitor => "SITOR-B",
+            Self::Js8 => "JS8 NORMAL",
+            Self::FreeDv700d => "FREEDV 700D",
+            Self::FreeDv1600 => "FREEDV 1600",
         }
+    }
+
+    pub const fn is_freedv(self) -> bool {
+        matches!(self, Self::FreeDv700d | Self::FreeDv1600)
+    }
+
+    pub const fn uses_drm_iq(self) -> bool {
+        matches!(self, Self::DrmHf | Self::DrmVhfTest)
     }
 
     pub fn slot_period_us(self) -> Option<u64> {
         match self {
-            Self::Ft8 => Some(15_000_000),
+            Self::Ft8 | Self::Js8 => Some(15_000_000),
             Self::Ft4 => Some(7_500_000),
-            Self::Wspr => Some(120_000_000),
+            Self::Wspr | Self::Fst4w => Some(120_000_000),
             _ => None,
         }
     }
@@ -142,8 +171,15 @@ impl DecoderResult {
         let _ = text.push_str(match kind {
             DecoderKind::Rds => "SEARCHING RDS",
             DecoderKind::Dcf77 | DecoderKind::Dcf138 => "SEARCHING  PACKETS 0",
-            DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr => "WAITING FOR UTC SLOT",
+            DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr | DecoderKind::Fst4w => {
+                "WAITING FOR UTC SLOT"
+            }
             DecoderKind::Cw => "LISTENING FOR CW",
+            DecoderKind::DrmHf => "SEARCHING DRM",
+            DecoderKind::DrmVhfTest => "SEARCHING MODE E",
+            DecoderKind::Sitor => "SEARCHING SITOR-B",
+            DecoderKind::Js8 => "WAITING FOR UTC SLOT",
+            DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
         });
         Self {
             generation,

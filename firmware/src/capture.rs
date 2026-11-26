@@ -40,10 +40,13 @@ pub struct Capture {
     cursor: RingCursor,
     last_poll: Instant,
     last_progress: Instant,
+    rate_limit: u32,
 }
 
 impl Capture {
     /// Read a bounded block of consecutive I/Q frames without USB framing.
+    #[inline(never)]
+    #[unsafe(link_section = ".data.ram_func")]
     pub fn read_samples(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
         if data.is_empty() || data.len() > SAMPLES {
             return Err(Error::Profile);
@@ -104,8 +107,10 @@ impl Capture {
             "wait 0 gpio 10",
             "jmp pin badframe",
             "wait 1 gpio 10",
-            "jmp pin badframe",
+            // Sample immediately after the synchronized rising edge. At
+            // 19.2 MHz WFM SCLK, checking CS first consumes setup margin.
             "in pins, 1",
+            "jmp pin badframe",
             "jmp x-- bitloop",
             "push block",
             "wait 1 gpio 9",
@@ -155,6 +160,7 @@ impl Capture {
             cursor: RingCursor::new(WORDS),
             last_poll: Instant::now(),
             last_progress: Instant::now(),
+            rate_limit: MAX_INPUT_RATE,
         }
     }
 
@@ -177,6 +183,10 @@ impl Capture {
     }
 
     pub fn start(&mut self) -> Result<(), Error> {
+        self.start_with_limit(MAX_INPUT_RATE)
+    }
+
+    pub fn start_with_limit(&mut self, rate_limit: u32) -> Result<(), Error> {
         self.stop()?;
         self.sm.clear_fifos();
         self.sm.restart();
@@ -206,12 +216,15 @@ impl Capture {
             w.set_en(true);
         });
         self.cursor = RingCursor::new(WORDS);
+        self.rate_limit = rate_limit;
         self.last_poll = Instant::now();
         self.last_progress = self.last_poll;
         self.sm.set_enable(true);
         Ok(())
     }
 
+    #[inline(never)]
+    #[unsafe(link_section = ".data.ram_func")]
     fn poll(&mut self) -> Result<(), Error> {
         let now = Instant::now();
         let stalled = pac::PIO0.fdebug().read().rxstall() & 1 != 0;
@@ -230,7 +243,7 @@ impl Capture {
         let position = address.wrapping_sub(Self::base() as usize) / 4;
         let before = self.cursor.produced;
         let elapsed = now.duration_since(self.last_poll).as_micros();
-        if let Err(error) = self.cursor.update(position, elapsed, MAX_INPUT_RATE) {
+        if let Err(error) = self.cursor.update(position, elapsed, self.rate_limit) {
             defmt::error!(
                 "capture ring fault: position={} elapsed={} us produced={} consumed={}",
                 position,

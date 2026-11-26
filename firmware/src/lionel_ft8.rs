@@ -3,10 +3,11 @@ use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 use heapless::String;
 
 unsafe extern "C" {
-    fn lionel_ft8_init(memory: *mut c_void, bytes: usize, ft4: i32) -> *mut c_void;
+    fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
+    fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
     fn lionel_ft8_next(decoder: *mut c_void, text: *mut u8, hz: *mut i32) -> i32;
 }
 
@@ -23,12 +24,20 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn new(memory: &'a mut [MaybeUninit<u64>], ft4: bool) -> Option<Self> {
+        Self::with_mode(memory, i32::from(ft4))
+    }
+
+    pub(crate) fn js8(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Self::with_mode(memory, 2)
+    }
+
+    fn with_mode(memory: &'a mut [MaybeUninit<u64>], mode: i32) -> Option<Self> {
         // The bridge validates size and alignment before writing to this workspace.
         let state = unsafe {
             lionel_ft8_init(
                 memory.as_mut_ptr().cast(),
                 core::mem::size_of_val(memory),
-                i32::from(ft4),
+                mode,
             )
         };
         Some(Self {
@@ -49,6 +58,13 @@ impl<'a> Decoder<'a> {
 
     pub fn prepare(&mut self) -> u32 {
         unsafe { lionel_ft8_prepare(self.state.as_ptr()).max(0) as u32 }
+    }
+
+    pub(crate) fn next_js8_candidate(&mut self, metrics: &mut [i16; 174]) -> Option<u16> {
+        let mut hz = 0;
+        let found =
+            unsafe { lionel_js8_candidate(self.state.as_ptr(), metrics.as_mut_ptr(), &mut hz) };
+        (found != 0).then_some(hz as u16)
     }
 
     pub fn next_message(&mut self) -> Option<Message> {

@@ -1,0 +1,122 @@
+//! Mixed-radix complex FFT with precomputed twiddles.
+use crate::Cplx;
+use alloc::{rc::Rc, vec, vec::Vec};
+use num_traits::Float;
+
+#[derive(Clone, Debug)]
+pub struct Fft {
+    twiddles: Rc<[Cplx]>,
+    output: Vec<Cplx>,
+    scratch: Vec<Cplx>,
+}
+impl Fft {
+    pub fn new(len: usize) -> Self {
+        Self {
+            twiddles: (0..len)
+                .map(|k| Cplx::from_polar(1.0, -core::f32::consts::TAU * (k as f32 / len as f32)))
+                .collect(),
+            output: vec![Cplx::new(0.0, 0.0); len],
+            scratch: vec![Cplx::new(0.0, 0.0); len],
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.output.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.output.is_empty()
+    }
+    pub fn forward(&mut self, data: &mut [Cplx]) {
+        if data.len().is_power_of_two() {
+            radix2(data, &self.twiddles);
+            return;
+        }
+        transform(data, &mut self.output, &mut self.scratch, 1, &self.twiddles);
+        data.copy_from_slice(&self.output);
+    }
+    pub fn inverse(&mut self, data: &mut [Cplx]) {
+        for x in data.iter_mut() {
+            x.im = -x.im;
+        }
+        self.forward(data);
+        for x in data {
+            x.im = -x.im;
+        }
+    }
+}
+
+fn radix2(data: &mut [Cplx], twiddles: &[Cplx]) {
+    let n = data.len();
+    if n <= 1 {
+        return;
+    }
+    let shift = usize::BITS - n.trailing_zeros();
+    for index in 1..n {
+        let flipped = index.reverse_bits() >> shift;
+        if flipped > index {
+            data.swap(index, flipped);
+        }
+    }
+    let mut width = 2;
+    while width <= n {
+        let half = width / 2;
+        let stride = n / width;
+        for pair in data.chunks_exact_mut(width) {
+            let (even, odd) = pair.split_at_mut(half);
+            for ((a, b), &w) in even
+                .iter_mut()
+                .zip(odd)
+                .zip(twiddles.iter().step_by(stride))
+            {
+                let o = *b * w;
+                *b = *a - o;
+                *a += o;
+            }
+        }
+        width *= 2;
+    }
+}
+
+fn transform(input: &[Cplx], out: &mut [Cplx], scratch: &mut [Cplx], step: usize, tw: &[Cplx]) {
+    let n = out.len();
+    if n == 1 {
+        out[0] = input[0];
+        return;
+    }
+    let radix = if n % 2 == 0 {
+        2
+    } else if n % 3 == 0 {
+        3
+    } else if n % 5 == 0 {
+        5
+    } else {
+        n
+    };
+    let width = n / radix;
+    for lane in 0..radix {
+        let p = lane * width;
+        transform(
+            &input[lane * step..],
+            &mut out[p..p + width],
+            &mut scratch[p..p + width],
+            step * radix,
+            tw,
+        );
+    }
+    if radix == 2 {
+        for k in 0..width {
+            let even = out[k];
+            let odd = out[k + width] * tw[k * step];
+            out[k] = even + odd;
+            out[k + width] = even - odd;
+        }
+    } else {
+        for k in 0..n {
+            let mut sum = Cplx::new(0.0, 0.0);
+            for lane in 0..radix {
+                sum += out[(k % width) + lane * width] * tw[(k * step * lane) % tw.len()];
+            }
+            scratch[k] = sum;
+        }
+        out.copy_from_slice(&scratch[..n]);
+    }
+}

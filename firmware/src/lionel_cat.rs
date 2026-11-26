@@ -144,7 +144,7 @@ pub fn candidate(settings: Settings, command: Command, last_fm: Mode) -> Option<
             next.set_filter(width);
         }
         Command::Mode(Some(digit)) => {
-            next.mode = match digit {
+            next.set_mode(match digit {
                 1 => Mode::Lsb,
                 2 => Mode::Usb,
                 3 => Mode::Cw,
@@ -152,7 +152,7 @@ pub fn candidate(settings: Settings, command: Command, last_fm: Mode) -> Option<
                 4 => Mode::Nfm,
                 5 => Mode::Am,
                 _ => return None,
-            }
+            });
         }
         _ => return None,
     }
@@ -333,6 +333,7 @@ mod tests {
     fn hamlib_read_only_queries_reflect_the_shared_receiver() {
         let settings = Settings {
             frequency: 7_074_000,
+            mode: Mode::Usb,
             ..Settings::default()
         };
         let mut parser = Parser::default();

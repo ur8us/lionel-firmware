@@ -4,10 +4,10 @@ use core::{fmt::Write, mem::MaybeUninit};
 use crate::lionel_ft8::Message;
 
 const SYMBOLS: usize = 162;
-const FFT: usize = 512;
+pub(crate) const FFT: usize = 512;
 const SYMBOL_SAMPLES: usize = FFT / 2;
 const HOP: usize = SYMBOL_SAMPLES / 4;
-const RATE: f32 = 375.0;
+pub(crate) const RATE: f32 = 375.0;
 const BINS: usize = 301;
 const ROWS: usize = 680;
 const POLY: [u32; 2] = [0xf2d05351, 0xe4613c47];
@@ -182,8 +182,8 @@ struct Candidate {
     sync: i32,
 }
 
-struct Workspace {
-    spectrum: [u8; ROWS * BINS],
+struct Workspace<const CELLS: usize> {
+    spectrum: [u8; CELLS],
     mix: [Iq; 8],
     twiddle: [Iq; FFT / 2],
     filter: [Iq; 2 * LOWPASS.len() - 1],
@@ -191,24 +191,29 @@ struct Workspace {
     transform: [Iq; FFT],
 }
 
-pub struct Decoder<'a> {
-    workspace: &'a mut Workspace,
+pub(crate) struct Spectrogram<'a, const ROWS: usize, const BINS: usize, const CELLS: usize> {
+    workspace: &'a mut Workspace<CELLS>,
     input: usize,
     decimated: usize,
     rows: usize,
 }
 
-impl<'a> Decoder<'a> {
-    pub const WORKSPACE_WORDS: usize = size_of::<Workspace>().div_ceil(size_of::<u64>());
+impl<'a, const ROWS: usize, const BINS: usize, const CELLS: usize>
+    Spectrogram<'a, ROWS, BINS, CELLS>
+{
+    pub const WORKSPACE_WORDS: usize = size_of::<Workspace<CELLS>>().div_ceil(size_of::<u64>());
 
     pub fn new(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
         let buffer = memory.get_mut(..Self::WORKSPACE_WORDS)?;
-        const { assert!(align_of::<u64>() >= align_of::<Workspace>()) };
+        const {
+            assert!(align_of::<u64>() >= align_of::<Workspace<CELLS>>());
+            assert!(CELLS == ROWS * BINS)
+        };
         // SAFETY: The exclusive buffer has the size and alignment of Workspace.
         // Its arrays contain only floats and bytes, all valid after zeroing.
         // Initialize in place to keep the workspace off the core-1 stack.
         let workspace = unsafe {
-            let ptr = buffer.as_mut_ptr().cast::<Workspace>();
+            let ptr = buffer.as_mut_ptr().cast::<Workspace<CELLS>>();
             ptr.write_bytes(0, 1);
             &mut *ptr
         };
@@ -306,9 +311,37 @@ impl<'a> Decoder<'a> {
         self.rows += 1;
     }
 
-    fn level(&self, row: usize, bin: usize) -> i32 {
+    pub(crate) fn level(&self, row: usize, bin: usize) -> i32 {
         debug_assert!(row < self.rows && bin < BINS);
         i32::from(self.workspace.spectrum[row * BINS + bin])
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.rows == ROWS
+    }
+}
+
+type WsprSpectrum<'a> = Spectrogram<'a, ROWS, BINS, { ROWS * BINS }>;
+
+pub struct Decoder<'a> {
+    spectrum: WsprSpectrum<'a>,
+}
+
+impl<'a> Decoder<'a> {
+    pub const WORKSPACE_WORDS: usize = WsprSpectrum::WORKSPACE_WORDS;
+
+    pub fn new(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Some(Self {
+            spectrum: WsprSpectrum::new(memory)?,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.spectrum.reset();
+    }
+
+    pub fn push(&mut self, sample: i16) -> bool {
+        self.spectrum.push(sample)
     }
 
     /// Higher sync score means received energy favors the fixed sync bits.
@@ -319,18 +352,23 @@ impl<'a> Decoder<'a> {
                 let row = row + 4 * symbol;
                 let correct = bin + 2 * usize::from(bit);
                 let other = bin + 2 * usize::from(1 - bit);
-                self.level(row, correct).max(self.level(row, correct + 4))
-                    - self.level(row, other).max(self.level(row, other + 4))
+                self.spectrum
+                    .level(row, correct)
+                    .max(self.spectrum.level(row, correct + 4))
+                    - self
+                        .spectrum
+                        .level(row, other)
+                        .max(self.spectrum.level(row, other + 4))
             })
             .sum()
     }
 
     pub fn decode(&self, mut active: impl FnMut() -> bool) -> heapless::Vec<Message, 16> {
         let mut messages = heapless::Vec::new();
-        if self.rows < ROWS {
+        if !self.spectrum.complete() {
             return messages;
         }
-        let last_row = self.rows - 1 - 4 * (SYMBOLS - 1);
+        let last_row = ROWS - 1 - 4 * (SYMBOLS - 1);
         let mut candidates = [Candidate::default(); BINS - 6];
         for (bin, candidate) in candidates.iter_mut().enumerate() {
             if !active() {
@@ -381,7 +419,8 @@ impl<'a> Decoder<'a> {
             if symbol < SYMBOLS {
                 let bin = candidate.bin + 2 * usize::from(SYNC[symbol]);
                 let row = candidate.row + symbol * 4;
-                metrics[coded_index] = self.level(row, bin + 4) - self.level(row, bin);
+                metrics[coded_index] =
+                    self.spectrum.level(row, bin + 4) - self.spectrum.level(row, bin);
                 coded_index += 1;
             }
         }
@@ -454,20 +493,22 @@ fn recover_payload(metrics: &[i32; SYMBOLS]) -> Option<u64> {
     (ideal > 0 && best.score * 4 > ideal * 3 && best.score - second >= 12).then_some(best.bits)
 }
 
-fn unpack(payload: u64) -> Option<heapless::String<43>> {
-    const ALPHABET: &[u8; 37] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
-    fn call_chars(mut value: u32) -> Option<[u8; 6]> {
-        if value >= 37 * 36 * 10 * 27 * 27 * 27 {
-            return None;
-        }
-        let mut call = [b' '; 6];
-        for field in (0..6).rev() {
-            let (radix, offset) = [(37, 0), (36, 0), (10, 0), (27, 10), (27, 10), (27, 10)][field];
-            call[field] = ALPHABET[(value % radix + offset) as usize];
-            value /= radix;
-        }
-        Some(call)
+const ALPHABET: &[u8; 37] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
+
+pub(crate) fn call_chars(mut value: u32) -> Option<[u8; 6]> {
+    if value >= 37 * 36 * 10 * 27 * 27 * 27 {
+        return None;
     }
+    let mut call = [b' '; 6];
+    for field in (0..6).rev() {
+        let (radix, offset) = [(37, 0), (36, 0), (10, 0), (27, 10), (27, 10), (27, 10)][field];
+        call[field] = ALPHABET[(value % radix + offset) as usize];
+        value /= radix;
+    }
+    Some(call)
+}
+
+fn unpack(payload: u64) -> Option<heapless::String<43>> {
     fn power(dbm: u32) -> bool {
         dbm <= 60 && matches!(dbm % 10, 0 | 3 | 7)
     }

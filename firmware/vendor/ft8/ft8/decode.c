@@ -66,6 +66,8 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     // Get the pointer to symbol 0 of the candidate
     const WF_ELEM_T* mag_cand = get_cand_mag(wf, candidate);
 
+    static const uint8_t js8_pattern[7] = {4, 2, 5, 6, 1, 3, 0};
+    const uint8_t *pattern = wf->protocol == FTX_PROTOCOL_JS8 ? js8_pattern : kFT8_Costas_pattern;
     // Compute average score over sync symbols (m+k = 0-7, 36-43, 72-79)
     for (int m = 0; m < FT8_NUM_SYNC; ++m)
     {
@@ -90,7 +92,7 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
             // ++num_average;
 
             // Check only the neighbors of the expected symbol frequency- and time-wise
-            int sm = kFT8_Costas_pattern[k]; // Index of the expected bin
+            int sm = pattern[k]; // Index of the expected bin
             if (sm > 0)
             {
                 // look at one frequency bin lower

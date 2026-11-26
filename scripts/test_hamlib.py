@@ -72,7 +72,21 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         if rig.returncode != 0 or "7074000" not in out or "LSB" not in out or expected not in readback:
             print("Hamlib diagnostics:\n" + err, file=sys.stderr)
             raise SystemExit(rig.returncode or 1)
-        if b"FW0000;" not in trace or b"?;" in trace:
+        # Startup is now WFM with a 12 kHz filter, which cannot be encoded by
+        # Lionel's documented four-digit-Hz FW query. Its ?; reply is expected;
+        # errors after normal-filter selection, or on other commands, are not.
+        last_request = b""
+        normal_filter_sent = False
+        startup_width_errors = 0
+        for line in trace.splitlines():
+            if line.startswith(b"> "):
+                last_request = line[2:]
+                normal_filter_sent |= b"FW0000;" in last_request
+            elif line.startswith(b"< ") and b"?;" in line:
+                if last_request != b"FW;" or normal_filter_sent or startup_width_errors:
+                    raise SystemExit("Unexpected CAT error: " + line.decode(errors="replace"))
+                startup_width_errors += 1
+        if not normal_filter_sent:
             raise SystemExit("Hamlib did not select the normal filter cleanly")
     finally:
         if rig.poll() is None:

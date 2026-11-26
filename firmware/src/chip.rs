@@ -220,6 +220,52 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
         Ok(next)
     }
 
+    /// Change only receive PLL/carrier metadata while I/Q and codec keep running.
+    /// Caller verifies unchanged mode, IF and actual antenna before entering.
+    pub async fn retune_receive(
+        &mut self, previous: Config, next: Config, controls: Controls,
+        lo_below: bool, if_hz: u32,
+    ) -> Result<(), Error> {
+        let previous = previous.validate()?;
+        let next = next.validate()?;
+        let controls = controls.validate(next)?;
+        if previous.rate != next.rate || previous.bandwidth != next.bandwidth
+            || previous.flags != next.flags
+            || controls.input.actual(previous.frequency) != controls.input.actual(next.frequency)
+        { return Err(Error::Profile); }
+        let old = crate::rx_pll::plan(previous.frequency, lo_below, if_hz)?;
+        let new = crate::rx_pll::plan(next.frequency, lo_below, if_hz)?;
+        for (reg, before, after) in [
+            (0x2b, (old.n >> 8) as u8, (new.n >> 8) as u8),
+            (0x2c, old.n as u8, new.n as u8),
+            (0x2d, (old.fraction >> 16) as u8, (new.fraction >> 16) as u8),
+            (0x2e, (old.fraction >> 8) as u8, (new.fraction >> 8) as u8),
+            (0x2f, old.fraction as u8, new.fraction as u8),
+            (0x31, (old.l >> 8) as u8, (new.l >> 8) as u8),
+            (0x32, old.l as u8, new.l as u8),
+        ] {
+            if before != after {
+                self.write(reg, after).await?;
+                if self.read(reg).await? != after { return Err(Error::Readback); }
+            }
+        }
+        let fc = controls.input.routing_carrier_with(next, next.carrier_with(lo_below, if_hz));
+        for (i, value) in fc.into_iter().enumerate() { self.write(8 + i as u8, value).await?; }
+        self.delay.delay_ms(1).await;
+        if old.l != new.l || self.read(0x06).await? & 8 == 0 {
+            // UM918 $29 bit1 = VCO sub-band selection. No IF calibration,
+            // standby, output mute, FIR reload or PLL auto-calculation.
+            self.write(0x29, 2).await?;
+        }
+        for _ in 0..100 {
+            if self.read(0x29).await? & 3 == 0 && self.read(0x06).await? & 8 != 0 {
+                return Ok(());
+            }
+            self.delay.delay_ms(1).await;
+        }
+        Err(Error::Timeout)
+    }
+
     pub async fn read(&mut self, register: u8) -> Result<u8, Error> {
         let mut value = [0];
         self.bus
@@ -729,6 +775,22 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
         Ok(())
     }
 
+    /// Change only gain/matching controls while I/Q capture and the PLL run.
+    pub async fn set_receive_controls_live(&mut self, config: Config, before: Controls, next: Controls) -> Result<(),Error> {
+        next.validate(config)?;
+        let actual=next.input.actual(config.frequency);
+        if actual!=before.input.actual(config.frequency) {return Err(Error::Profile);}
+        if before.rf_auto!=next.rf_auto {self.write(0x0c,if next.rf_auto {0} else if actual==crate::controls::RfInput::Lf {0x0e} else {1}).await?;}
+        if actual==crate::controls::RfInput::Lf {
+            if before.lf_gain!=next.lf_gain || before.rf_auto && !next.rf_auto {self.write(0x13,next.lf_gain<<4|next.lf_gain).await?;}
+            if before.lf_attenuator!=next.lf_attenuator || before.rf_auto && !next.rf_auto {self.write(0x16,next.lf_attenuator).await?;}
+            if before.lf_mf_capacitor!=next.lf_mf_capacitor {self.set_lf_mf_capacitor_live(next.lf_mf_capacitor).await?;}
+        } else if before.rf_gain!=next.rf_gain || before.rf_auto && !next.rf_auto {self.write(0x0f,next.rf_gain).await?;}
+        if before.if_auto!=next.if_auto {self.write(0x1a,u8::from(!next.if_auto)).await?;}
+        if before.if_gain!=next.if_gain || before.if_auto && !next.if_auto {self.write(0x20,next.if_gain).await?;self.write(0x21,next.if_gain).await?;}
+        Ok(())
+    }
+
     /// Streaming path for the LF/MF slider. A consecutive write to $14/$15
     /// avoids four separate I2C address phases while the CMX918 is producing
     /// samples. Stopped configuration still uses `set_lf_mf_capacitor` above
@@ -853,8 +915,8 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
             .write_read(ADDRESS, &[0xd0], &mut raw)
             .await
             .map_err(|_| Error::I2c)?;
-        let value = u16::from_be_bytes(raw) & 0xfff;
-        Ok((status, ((value << 4) as i16) >> 4))
+        // UM918/2.0 pp.77–78: D0 contains bits 11:4, D1 bits 7:4 contain bits 3:0.
+        Ok((status, i16::from_be_bytes(raw) >> 4))
     }
 }
 
@@ -987,6 +1049,49 @@ mod tests {
             flags: 2,
         }
     }
+    #[test]
+    fn gain_and_lf_matching_edits_preserve_stream_and_pll_registers() {
+        futures::executor::block_on(async {
+            for input in [crate::controls::RfInput::Hf,crate::controls::RfInput::Vhf,crate::controls::RfInput::Lf] {
+                let mut chip=Chip::new(Bus::new(),Delay);
+                let before=Controls{input,..Default::default()};
+                let next=Controls{rf_auto:false,if_auto:false,rf_gain:12,if_gain:8,lf_gain:4,lf_attenuator:6,lf_mf_capacitor:1234,..before};
+                chip.set_receive_controls_live(config(),before,next).await.unwrap();
+                assert!(!chip.bus.writes.is_empty());
+                assert!(chip.bus.writes.iter().all(|&(register,_)|[0x0c,0x0f,0x13,0x14,0x15,0x16,0x1a,0x20,0x21].contains(&register)));
+                assert_eq!(chip.bus.regs[0x20],8);assert_eq!(chip.bus.regs[0x21],8);
+                if input==crate::controls::RfInput::Lf {assert_eq!(chip.bus.regs[0x13],0x44);assert_eq!(chip.bus.regs[0x16],6);}
+                else {assert_eq!(chip.bus.regs[0x0f],12);}
+                chip.bus.writes.clear();
+                // Turning manual back on rewrites the saved code, even when
+                // AGC has meanwhile changed the hardware gain register.
+                chip.bus.regs[0x0f]=0;
+                chip.set_receive_controls_live(config(),before,Controls{rf_auto:false,..before}).await.unwrap();
+                if input!=crate::controls::RfInput::Lf {assert_eq!(chip.bus.regs[0x0f],before.rf_gain);}
+            }
+        });
+    }
+
+    #[test]
+    fn receive_retune_keeps_iq_and_mute_registers_untouched() {
+        futures::executor::block_on(async {
+            for (before, after) in [(98_300_000, 98_350_000), (91_000_000, 104_000_000)] {
+                let settings = crate::lionel::Settings { frequency: before, ..Default::default() };
+                let old = settings.radio_config().unwrap();
+                let new = Config { frequency: after, ..old };
+                let mut bus = Bus::new(); bus.regs[3] = 3; bus.regs[0x28] = old.output_control(false);
+                let mut chip = Chip::new(bus, Delay);
+                chip.retune_receive(old, new, settings.controls(), true, 120_000).await.unwrap();
+                assert_eq!(chip.bus.regs[3], 3);
+                assert_eq!(chip.bus.regs[0x28], old.output_control(false));
+                assert!(chip.bus.writes.iter().all(|&(r, _)|
+                    (8..=10).contains(&r) || (0x2b..=0x2f).contains(&r)
+                    || r == 0x31 || r == 0x32 || r == 0x29));
+                assert!(chip.bus.writes.iter().filter(|w| w.0 == 0x29).all(|w| w.1 == 2));
+            }
+        });
+    }
+
     #[test]
     fn keyed_tx_retunes_only_write_changed_n_and_f_registers() {
         futures::executor::block_on(async {
@@ -2054,10 +2159,14 @@ mod tests {
     fn status_probe_reads_signed_rssi_without_programming_registers() {
         futures::executor::block_on(async {
             let mut bus = Bus::new();
-            bus.regs[0xd0] = 0x0f;
-            bus.regs[0xd1] = 0xf0;
+            bus.regs[0xd0] = 0xff;
+            bus.regs[0xd1] = 0x00;
             let mut chip = Chip::new(bus, Delay);
             assert_eq!(chip.status().await, Ok((8, -16)));
+            for (bytes, dbm_q4) in [([0xb7,0x00],-73*16),([0x87,0xf0],-120*16-1),([0x80,0],-128*16),([0x7f,0xf0],2047),([0x0a,0],160)] {
+                chip.bus.regs[0xd0]=bytes[0]; chip.bus.regs[0xd1]=bytes[1];
+                assert_eq!(chip.status().await,Ok((8,dbm_q4)));
+            }
             assert!(chip.bus.writes.is_empty());
         });
     }

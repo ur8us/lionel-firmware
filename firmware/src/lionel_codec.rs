@@ -28,10 +28,8 @@ const DAC_OSR: u8 = 0x04;
 const OSR_64: u8 = 16;
 const ADC_DAC_DIV: u8 = 0x05;
 const BCLK_CTRL: u8 = 0x06;
-const BCLK_DIV_4: u8 = 3;
 const LRCLK_HIGH: u8 = 0x07;
 const LRCLK_LOW: u8 = 0x08;
-const LRCLK_DIV_256: u16 = 255;
 const SERIAL_IN: u8 = 0x09;
 const SERIAL_OUT: u8 = 0x0a;
 const I2S_16_BIT: u8 = 3 << 2;
@@ -39,6 +37,23 @@ const DAC_CONTROL: u8 = 0x31;
 const DAC_MUTE: u8 = 0x60;
 
 impl Rate {
+    // Master-mode serial dividers use the external 6.144 MHz MCLK pin,
+    // independently of the ADC/DAC pre-divider and multiplier in register 02.
+    const fn lrclk_divider(self) -> u16 {
+        match self {
+            Self::Hz12000 => 511,
+            Self::Hz48000 => 127,
+        }
+    }
+
+    const fn bclk_divider(self) -> u8 {
+        // 64 bit clocks per stereo frame (32 clocks per 16-bit sample slot).
+        match self {
+            Self::Hz12000 => 7,
+            Self::Hz48000 => 1,
+        }
+    }
+
     const fn clock_scale(self) -> u8 {
         // The digital clock is 256 × LRCLK, which is 3.072 or 12.288 MHz.
         // DIV_PRE is encoded as divisor minus one. MULT_PRE encodes log2.
@@ -75,9 +90,9 @@ pub async fn verify_playback<I: I2c>(bus: &mut I, rate: Rate) -> Result<bool, I:
         (ADC_OSR, 0xff, OSR_64),
         (DAC_OSR, 0xff, OSR_64),
         (ADC_DAC_DIV, 0xff, 0),
-        (BCLK_CTRL, 0x1f, BCLK_DIV_4),
-        (LRCLK_HIGH, 0x3f, (LRCLK_DIV_256 >> 8) as u8),
-        (LRCLK_LOW, 0xff, LRCLK_DIV_256 as u8),
+        (BCLK_CTRL, 0x1f, rate.bclk_divider()),
+        (LRCLK_HIGH, 0x3f, (rate.lrclk_divider() >> 8) as u8),
+        (LRCLK_LOW, 0xff, rate.lrclk_divider() as u8),
         (SERIAL_IN, 0xff, I2S_16_BIT),
         (DAC_CONTROL, DAC_MUTE, DAC_MUTE),
     ];
@@ -100,10 +115,15 @@ pub async fn set_rate<I: I2c>(bus: &mut I, rate: Rate) -> Result<(), I::Error> {
         write(bus, register, value).await?;
     }
     let bclk_flags = read(bus, BCLK_CTRL).await? & 0xe0;
-    write(bus, BCLK_CTRL, bclk_flags | BCLK_DIV_4).await?;
+    write(bus, BCLK_CTRL, bclk_flags | rate.bclk_divider()).await?;
     let lrclk_flags = read(bus, LRCLK_HIGH).await? & 0xc0;
-    write(bus, LRCLK_HIGH, lrclk_flags | (LRCLK_DIV_256 >> 8) as u8).await?;
-    write(bus, LRCLK_LOW, LRCLK_DIV_256 as u8).await
+    write(
+        bus,
+        LRCLK_HIGH,
+        lrclk_flags | (rate.lrclk_divider() >> 8) as u8,
+    )
+    .await?;
+    write(bus, LRCLK_LOW, rate.lrclk_divider() as u8).await
 }
 
 /// Initialize in 16-bit I²S master mode with the DAC powered and muted.
@@ -122,8 +142,6 @@ pub async fn initialize<I: I2c, D: DelayNs>(
     ] {
         write(bus, register, value).await?;
     }
-    let clock = read(bus, BCLK_CTRL).await?;
-    write(bus, BCLK_CTRL, clock | BCLK_DIV_4).await?;
     set_rate(bus, rate).await?;
     let reset = read(bus, RESET).await?;
     write(bus, RESET, reset | SERIAL_MASTER).await?;
@@ -142,14 +160,17 @@ pub async fn initialize<I: I2c, D: DelayNs>(
     mute(bus, true).await
 }
 
+/// ES8311 register 32 is a half-dB gain, with 0xBF = unity and
+/// 0xFF = +32 dB. Keep 6 dB of additional headroom for the board's
+/// NS4150B/speaker chain; the old roughly 70% setting was near this gain.
+/// Percentages express amplitude relative to that maximum clean level.
+pub fn volume_register(volume: u8) -> u8 {
+    if volume == 0 { return 0; }
+    let db_steps = 40.0 * libm::log10f(f32::from(volume.min(100)) / 100.0);
+    (179.0 + libm::roundf(db_steps)).clamp(0.0, 179.0) as u8
+}
 pub async fn set_volume<I: I2c>(bus: &mut I, volume: u8) -> Result<(), I::Error> {
-    let volume = u16::from(volume.min(100));
-    let value = if volume == 0 {
-        0
-    } else {
-        (volume * 256 / 100 - 1) as u8
-    };
-    write(bus, 0x32, value).await
+    write(bus, 0x32, volume_register(volume)).await
 }
 
 pub async fn mute<I: I2c>(bus: &mut I, muted: bool) -> Result<(), I::Error> {
@@ -205,6 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn volume_never_boosts_and_amplitude_percent_matches_db_gain() {
+        assert_eq!(volume_register(100), 0xb3);
+        assert_eq!(volume_register(50), 167); // -12 dB including headroom
+        assert_eq!(volume_register(10), 139); // -26 dB including headroom
+        assert_eq!(volume_register(1), 99); // -46 dB including headroom
+        for v in 0..=100 {
+            assert!(volume_register(v) <= 0xb3);
+            if v > 0 { assert!(volume_register(v) >= volume_register(v - 1)); }
+        }
+    }
+
+    #[test]
     fn initialization_enables_master_clock_and_starts_muted() {
         let mut bus = Bus {
             registers: [0; 256],
@@ -243,6 +276,21 @@ mod tests {
     }
 
     #[test]
+    fn master_serial_clocks_match_pcm_rate_at_fixed_external_mclk() {
+        for (rate, hz) in [(Rate::Hz12000, 12000), (Rate::Hz48000, 48000)] {
+            let mut bus = Bus {
+                registers: [0; 256],
+                selected: 0,
+            };
+            block_on(initialize(&mut bus, &mut Delay::default(), rate)).unwrap();
+            let lr_div = (u32::from(bus.registers[7] & 0x0f) << 8) | u32::from(bus.registers[8]);
+            let b_div = u32::from(bus.registers[6] & 0x1f);
+            assert_eq!(6_144_000 / (lr_div + 1), hz);
+            assert_eq!(6_144_000 / (b_div + 1), hz * 64);
+        }
+    }
+
+    #[test]
     fn rate_and_mute_preserve_unrelated_register_bits() {
         let mut bus = Bus {
             registers: [0; 256],
@@ -254,16 +302,19 @@ mod tests {
         bus.registers[0x31] = 0x83;
         block_on(set_rate(&mut bus, Rate::Hz12000)).unwrap();
         assert_eq!(bus.registers[0x02], 0x25);
-        assert_eq!(bus.registers[0x06], 0xa3);
-        assert_eq!(bus.registers[0x07], 0xc0);
+        assert_eq!(bus.registers[0x06], 0xa7);
+        assert_eq!(bus.registers[0x07], 0xc1);
         block_on(set_rate(&mut bus, Rate::Hz48000)).unwrap();
         assert_eq!(bus.registers[0x02], 0x0d);
+        assert_eq!(bus.registers[0x06], 0xa1);
+        assert_eq!(bus.registers[0x07], 0xc0);
+        assert_eq!(bus.registers[0x08], 127);
         block_on(mute(&mut bus, true)).unwrap();
         assert_eq!(bus.registers[0x31], 0xe3);
         block_on(mute(&mut bus, false)).unwrap();
         assert_eq!(bus.registers[0x31], 0x83);
         block_on(set_volume(&mut bus, 100)).unwrap();
-        assert_eq!(bus.registers[0x32], 255);
+        assert_eq!(bus.registers[0x32], 179);
         block_on(set_volume(&mut bus, 0)).unwrap();
         assert_eq!(bus.registers[0x32], 0);
     }

@@ -102,6 +102,7 @@ dependencies = [
  "cortex-m",
  "cortex-m-rt",
  "critical-section",
+ "decdrm-embedded-core",
  "defmt",
  "defmt-rtt",
  "embassy-embedded-hal",
@@ -118,6 +119,7 @@ dependencies = [
  "futures",
  "heapless",
  "libm",
+ "linked_list_allocator",
  "pio",
  "rp-pac",
  "static_cell",
@@ -426,6 +428,17 @@ name = "debug-helper"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80a4af69c60438a1a82af89d362f4729fd38db7b73f305a237636fad31ceb2bf"
+
+[[package]]
+name = "decdrm-embedded-core"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "num-complex",
+ "num-traits",
+ "thiserror",
+ "tracing",
+]
 
 [[package]]
 name = "defmt"
@@ -1166,6 +1179,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linked_list_allocator"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
+
+[[package]]
 name = "litrs"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1281,12 +1300,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]

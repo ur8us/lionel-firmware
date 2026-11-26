@@ -6,30 +6,36 @@ use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
+    primitives::{OffsetOutline, PrimitiveStyle, Rectangle},
     text::Text,
 };
 use heapless::String;
 
-struct Double<'a, D>(&'a mut D);
-impl<D: DrawTarget<Color = Rgb565>> OriginDimensions for Double<'_, D> {
-    fn size(&self) -> Size {
-        Size::new(86, 320)
+const AUDIO_TRACK_TOP: u16 = 154;
+const AUDIO_TRACK_BOTTOM: u16 = 525;
+const AUDIO_VOLUME_X: i32 = 34;
+const AUDIO_SQL_X: i32 = 96;
+const AUDIO_METER_X: i32 = 145;
+const AUDIO_SQL_TOGGLE: Rectangle = Rectangle::new(Point::new(66, 555), Size::new(98, 58));
+const BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 48));
+
+fn audio_slider_point(key: u8, y: u16) -> (u16, u16) {
+    let position = u32::from(AUDIO_TRACK_BOTTOM - y.clamp(AUDIO_TRACK_TOP, AUDIO_TRACK_BOTTOM));
+    let length = u32::from(AUDIO_TRACK_BOTTOM - AUDIO_TRACK_TOP);
+    if key == 14 {
+        (168 + (position * 440 / length) as u16, 50)
+    } else {
+        (320 + (position * 288 / length) as u16, 141)
     }
 }
-impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Double<'_, D> {
-    type Color = Rgb565;
-    type Error = D::Error;
-    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(
-        &mut self,
-        pixels: I,
-    ) -> Result<(), Self::Error> {
-        for Pixel(p, c) in pixels {
-            Rectangle::new(p * 2, Size::new(2, 2))
-                .into_styled(PrimitiveStyle::with_fill(c))
-                .draw(self.0)?;
-        }
-        Ok(())
+
+pub(crate) fn audio_gesture(x: u16, y: u16, key: u8) -> Option<(u16, u16)> {
+    // Take hold of a slider by starting inside its lane. Once captured,
+    // vertical motion controls its value even if the finger drifts sideways.
+    match key {
+        14 | 16 => Some(audio_slider_point(key, y)),
+        0 if BACK.offset(8).contains(Point::new(i32::from(x), i32::from(y))) => Some((50, 140)),
+        _ => None,
     }
 }
 
@@ -40,50 +46,171 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     }
     if screen == Screen::Home {
         return match y {
-            38..=122 => Some((10, 40)),
-            171..=235 => Some((if x < 86 { 470 } else { 580 }, 40)),
-            249..=500 => {
-                let i = (y - 249) / 52;
-                (i < 5 && (y - 249) % 52 < 45)
+            29..=133 if (5..167).contains(&x) => Some((10,40)),
+            142..=205 if (7..82).contains(&x)||(90..165).contains(&x) => Some((if x<86 {470} else {580},40)),
+            290..=542 => {
+                let i = (y - 290) / 52;
+                (i < 5 && (y - 290) % 52 < 45 && (7..165).contains(&x))
                     .then_some(([60, 180, 300, 450, 550][i as usize], 140))
             }
             _ => None,
         };
     }
     if y < 54 {
-        return Some((50, 140));
+        return BACK.contains(Point::new(i32::from(x), i32::from(y)))
+            .then_some((50, if screen == Screen::Frequency { 20 } else { 140 }));
     }
-    if screen == Screen::Frequency {
-        if (54..102).contains(&y) {
-            return Some((50, 20));
+    if screen == Screen::DeviceInfo {
+        return None;
+    }
+    if screen == Screen::Decoder {
+        return match y {
+            460..=531 => Some((550, 130)),
+            548..=619 => Some((550, 40)),
+            _ => None,
+        };
+    }
+    if matches!(screen, Screen::DrmServices | Screen::DrmJournaline) {
+        let local = y.checked_sub(105)?;
+        let index = local / 80;
+        return (index < 6 && local % 80 < 70)
+            .then_some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40));
+    }
+    if matches!(screen,Screen::Gain|Screen::LfAntenna) {
+        if screen==Screen::Gain && (5..=75).contains(&x) {
+            if (108..=198).contains(&y) {return Some((200,40));}
+            if (228..=318).contains(&y) {return Some((200,130));}
         }
-        if !(110..590).contains(&y) {
+        let left=if screen==Screen::Gain {82} else {16};
+        if (left..=160).contains(&x) {
+            let xx=304+(u32::from(x-left)*320/u32::from(160-left)) as u16;
+            if (135..=190).contains(&y) {return Some((xx,57));}
+            if (255..=310).contains(&y) {return Some((xx,143));}
+        }
+        return None;
+    }
+    if matches!(screen, Screen::Audio | Screen::Squelch) {
+        if AUDIO_SQL_TOGGLE.contains(Point::new(i32::from(x), i32::from(y))) {
+            return Some((210, 120));
+        }
+        if !(AUDIO_TRACK_TOP - 12..=AUDIO_TRACK_BOTTOM + 12).contains(&y) {
             return None;
         }
-        let row = (y - 110) / 120;
-        // Twelve keys, three columns and four rows.
-        let col = if x < 57 {
-            0
-        } else if x < 114 {
-            1
-        } else {
-            2
+        return match x {
+            8..=60 => Some(audio_slider_point(14, y)),
+            72..=119 => Some(audio_slider_point(16, y)),
+            _ => None,
         };
-        let idx = row * 3 + col;
-        return (idx < 12).then_some((128 + (idx % 6) * 85 + 35, (idx / 6) * 86 + 40));
+    }
+    if screen == Screen::Frequency {
+        if (54..130).contains(&y) && (5..167).contains(&x) {
+            return Some((50,100));
+        }
+        if !(140..620).contains(&y) || (y - 140) % 120 >= 112 || !(1..55).contains(&(x % 57)) || x >= 171 {
+            return None;
+        }
+        let row = (y - 140) / 120;
+        let col = x / 57;
+        let visual=usize::from(row*3+col);
+        let index=crate::lionel_ui::PORTRAIT_FREQUENCY_KEYS[visual] as u16;
+        return Some(crate::lionel_ui::frequency_key_point(index as usize));
     }
     if !(60..540).contains(&y) {
         return None;
     }
     let index = (y - 60) / 80;
-    (index < 6).then_some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40))
+    (index < 6 && (5..167).contains(&x) && (y - 60) % 80 < 72)
+        .then_some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40))
+}
+
+pub(crate) fn press_outline<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    key: u8,
+    bounds: Rectangle,
+) -> Result<(), D::Error> {
+    if panel.pressed_key() == Some(key) {
+        Rectangle::new(bounds.top_left + Point::new(2, 2), bounds.size - Size::new(4, 4))
+            .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(18, 60, 24), 2))
+            .draw(target)?;
+    }
+    Ok(())
+}
+
+fn draw_audio<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    settings: &Settings,
+) -> Result<(), D::Error> {
+    use crate::lionel_ui::{ACCENT, DIM, draw_medium_text, volume_position};
+    let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    let (volume, volume_fill) = volume_position(settings);
+    let enabled = settings.squelch_is_enabled();
+    for (x, label) in [(AUDIO_VOLUME_X, "VOL"), (AUDIO_SQL_X, "SQL"), (AUDIO_METER_X, "SIG")] {
+        draw_medium_text(target, label, Point::new(x - 22, 78), Rgb565::WHITE)?;
+    }
+    for (x, value, color) in [(AUDIO_VOLUME_X, volume, Rgb565::WHITE),
+        (AUDIO_SQL_X, settings.squelch_level(), if enabled { Rgb565::WHITE } else { DIM })]
+    {
+        let mut label = String::<4>::new();
+        let _ = write!(label, "{value}%");
+        Text::new(&label, Point::new(x - label.len() as i32 * 5, 137),
+            MonoTextStyle::new(&FONT_10X20, color)).draw(target)?;
+    }
+    let bottom = i32::from(AUDIO_TRACK_BOTTOM);
+    let height = u32::from(AUDIO_TRACK_BOTTOM - AUDIO_TRACK_TOP);
+    for (x, width, value, key, active) in [
+        (AUDIO_VOLUME_X, 24, volume_fill, Some(14), true),
+        (AUDIO_SQL_X, 16, u32::from(settings.squelch_level()), Some(16), enabled),
+        (AUDIO_METER_X, 12, u32::from(panel.meter.min(100)), None, true),
+    ] {
+        let left = x - width as i32 / 2;
+        let top = i32::from(AUDIO_TRACK_TOP);
+        let fill = height * value / 100;
+        let thumb_y = bottom - fill as i32;
+        let track = Rectangle::new(Point::new(left, top), Size::new(width, height));
+        track.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10))).draw(target)?;
+        Rectangle::new(Point::new(left, thumb_y), Size::new(width, fill))
+            .into_styled(PrimitiveStyle::with_fill(if active { ACCENT } else { DIM }))
+            .draw(target)?;
+        if let Some(key) = key {
+            Rectangle::new(Point::new(left - 5, thumb_y - 5), Size::new(width + 10, 11))
+                .into_styled(PrimitiveStyle::with_fill(if active { Rgb565::WHITE } else { DIM }))
+                .draw(target)?;
+            if active {
+                press_outline(target, panel, key, Rectangle::new(
+                    Point::new(left - 9, top - 10), Size::new(width + 18, height + 21),
+                ))?;
+            }
+        }
+    }
+    AUDIO_SQL_TOGGLE.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10))).draw(target)?;
+    let label = if enabled { "SQL ON" } else { "SQL OFF" };
+    let center = AUDIO_SQL_TOGGLE.center();
+    Text::new(label, Point::new(center.x - label.len() as i32 * 5, center.y + 5), text)
+        .draw(target)?;
+    press_outline(target, panel, 15, AUDIO_SQL_TOGGLE)
+}
+
+pub fn draw_receive_status<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    settings: &Settings,
+    recording: bool,
+) -> Result<(), D::Error> {
+    Rectangle::new(Point::new(5, 209), Size::new(162, 36))
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(1, 6, 6)))
+        .draw(target)?;
+    crate::lionel_ui::draw_signal_meter(target, panel, settings,
+        Point::new(8, 226), Rectangle::new(Point::new(8,235), Size::new(156,8)))?;
+    crate::lionel_ui::draw_recording(target, Point::new(122, 226), recording)
 }
 
 pub fn draw<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
     s: &Settings,
-    level: u8,
+    _level: u8,
     recording: bool,
     ready: bool,
 ) -> Result<(), D::Error> {
@@ -98,89 +225,36 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         let mut clock: String<20> = String::new();
         if let Some(t) = panel.clock.filter(|t| t.valid) {
             let _ = write!(clock, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-        } else {
-            let _ = clock.push_str("--:--:--");
         }
-        Text::new(&clock, Point::new(8, 20), text).draw(target)?;
-        Rectangle::new(Point::new(110, 5), Size::new(30, 14))
+        Text::new(&clock, Point::new(18, 18), text).draw(target)?;
+        Rectangle::new(Point::new(134, 5), Size::new(30, 14))
             .into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 1))
             .draw(target)?;
-        Rectangle::new(Point::new(140, 9), Size::new(3, 6))
+        Rectangle::new(Point::new(164, 9), Size::new(3, 6))
             .into_styled(PrimitiveStyle::with_fill(Rgb565::WHITE))
             .draw(target)?;
         if let Some(mv) = panel.battery_mv {
-            let bars = crate::lionel::battery_bars(mv);
+            let bars = panel.battery_bars.unwrap_or_else(||crate::lionel::battery_bars(mv));
             for i in 0..bars {
-                Rectangle::new(Point::new(113 + i32::from(i) * 6, 8), Size::new(4, 8))
+                Rectangle::new(Point::new(137 + i32::from(i) * 6, 8), Size::new(4, 8))
                     .into_styled(PrimitiveStyle::with_fill(Rgb565::new(18, 60, 24)))
                     .draw(target)?;
             }
         }
-        crate::lionel_ui::draw_charge(target, 151, panel.charging)?;
-        Rectangle::new(Point::new(5, 38), Size::new(162, 84))
-            .into_styled(btn)
-            .draw(target)?;
-        let freq = crate::lionel::frequency_label(s.frequency);
-        let color = PrimitiveStyle::with_fill(Rgb565::new(18, 60, 24));
-        let mut x = 3;
-        for ch in freq.bytes() {
-            if ch == b'.' {
-                Rectangle::new(Point::new(x + 1, 83), Size::new(3, 3))
-                    .into_styled(color)
-                    .draw(target)?;
-                x += 6;
-                continue;
-            }
-            if ch == b' ' {
-                x += 7;
-                continue;
-            }
-            let seg = [
-                0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110, 0b1101101, 0b1111101,
-                0b0000111, 0b1111111, 0b1101111,
-            ][usize::from(ch - b'0')];
-            for (bit, dx, dy, w, h) in [
-                (0, 2, 0, 11, 3),
-                (1, 12, 3, 3, 12),
-                (2, 12, 17, 3, 12),
-                (3, 2, 29, 11, 3),
-                (4, 0, 17, 3, 12),
-                (5, 0, 3, 3, 12),
-                (6, 2, 14, 11, 3),
-            ] {
-                if seg & (1 << bit) != 0 {
-                    Rectangle::new(Point::new(x + dx, 55 + dy), Size::new(w, h))
-                        .into_styled(color)
-                        .draw(target)?;
-                }
-            }
-            x += 17;
-        }
-        Text::new("MHz", Point::new(125, 108), text).draw(target)?;
-        Text::new("SIGNAL", Point::new(8, 142), text).draw(target)?;
-        if recording {
-            Text::new("REC", Point::new(130, 142), text).draw(target)?;
-        }
-        Rectangle::new(Point::new(8, 150), Size::new(156, 8))
-            .into_styled(btn)
-            .draw(target)?;
-        Rectangle::new(
-            Point::new(8, 150),
-            Size::new(156 * u32::from(level.min(100)) / 100, 8),
-        )
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(18, 60, 24)))
-        .draw(target)?;
-        for (x, label) in [(7, "-"), (90, "+")] {
-            Rectangle::new(Point::new(x, 171), Size::new(75, 64))
-                .into_styled(btn)
-                .draw(target)?;
-            Text::new(label, Point::new(x + 33, 210), text).draw(target)?;
-        }
-        for (i, label) in ["MODE", "STEP", "RF/IF", "AUDIO", "MORE"]
+        crate::lionel_ui::draw_charge(target, 110, panel.charging)?;
+        Rectangle::new(Point::new(5,29),Size::new(162,105)).into_styled(btn).draw(target)?;
+        Text::new("Frequency:",Point::new(36,45),text).draw(target)?;
+        crate::lionel_ui::draw_frequency(target,s,true)?;
+        crate::lionel_ui::draw_medium_text(target,"MHz",Point::new(64,102),Rgb565::WHITE)?;
+        draw_receive_status(target, panel, s, recording)?;
+        let mut antenna=String::<16>::new();let _=write!(antenna,"Antenna: {}",s.antenna_label());
+        Text::new(&antenna,Point::new((172-antenna.len() as i32*10)/2,268),text).draw(target)?;
+        crate::lionel_ui::draw_home_arrows(target, true, None)?;
+        for (i, label) in ["MODE", "STEP", "RF/IF", "AUDIO", "MORE..."]
             .iter()
             .enumerate()
         {
-            let y = 249 + i as i32 * 52;
+            let y = 290 + i as i32 * 52;
             Rectangle::new(Point::new(7, y), Size::new(158, 45))
                 .into_styled(btn)
                 .draw(target)?;
@@ -190,40 +264,34 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             Mode::Lsb => "LSB",
             Mode::Usb => "USB",
             Mode::Cw => "CW",
-            Mode::Am => "AM",
+            Mode::Am => s.am_detector.mode_label(),
             Mode::Nfm => "NFM",
             Mode::Wfm => "WFM",
         };
-        Text::new(mode, Point::new(100, 276), accent).draw(target)?;
+        Text::new(mode, Point::new(93, 317), accent).draw(target)?;
         let mut step: String<16> = String::new();
-        let _ = write!(step, "{}Hz", s.tuning_step());
-        Text::new(&step, Point::new(88, 328), accent).draw(target)?;
+        if s.tuning_step()>=1000 {let _=write!(step,"{}kHz",s.tuning_step()/1000);} else {let _=write!(step,"{}Hz",s.tuning_step());}
+        Text::new(&step, Point::new(88, 369), accent).draw(target)?;
         let mut gain: String<12> = String::new();
-        if s.rf_auto {
+        if s.gain().rf_auto {
             let _ = gain.push_str("A/");
         } else {
             let v = if s.controls().input.actual(s.frequency) == crate::controls::RfInput::Lf {
-                s.lf_gain
+                s.gain_profiles[2].rf
             } else {
-                s.rf_gain
+                s.gain().rf
             };
             let _ = write!(gain, "{v}/");
         }
-        if s.if_auto {
+        if s.gain().if_auto {
             let _ = gain.push('A');
         } else {
-            let _ = write!(gain, "{}", s.if_gain);
+            let _ = write!(gain, "{}", s.gain().if_code);
         }
-        Text::new(&gain, Point::new(95, 380), accent).draw(target)?;
-        let mut volume: String<12> = String::new();
-        if s.muted {
-            let _ = volume.push_str("MUTE");
-        } else {
-            let _ = write!(volume, "{}%", s.volume);
-        }
-        Text::new(&volume, Point::new(95, 432), accent).draw(target)?;
+        Text::new(&gain, Point::new(95, 421), accent).draw(target)?;
+        Text::new(&crate::lionel_ui::audio_label(s,panel.quick_muted),Point::new(95,473),accent).draw(target)?;
         Text::new(
-            if ready { "READY" } else { "START / ERR" },
+            if panel.seeking { "SEARCH" } else if ready { "READY" } else { "START / ERR" },
             Point::new(8, 615),
             text,
         )
@@ -231,13 +299,13 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         if let Some(k) = panel.pressed_key() {
             use crate::lionel_ui::Action;
             let bounds = if k == Action::EnterFrequency as u8 {
-                Some((5, 38, 162, 84))
+                Some((5,29,162,105))
             } else if k == Action::TuneDown as u8 {
-                Some((7, 171, 75, 64))
+                Some((7,142,75,64))
             } else if k == Action::TuneUp as u8 {
-                Some((90, 171, 75, 64))
+                Some((90,142,75,64))
             } else if k >= Action::Mode as u8 && k <= Action::Settings as u8 {
-                Some((7, 249 + i32::from(k - Action::Mode as u8) * 52, 158, 45))
+                Some((7, 290 + i32::from(k - Action::Mode as u8) * 52, 158, 45))
             } else {
                 None
             };
@@ -249,32 +317,41 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if panel.screen == Screen::Splash {
-        Text::new("LIONEL", Point::new(13, 143), accent).draw(&mut Double(&mut *target))?;
-        Text::new(env!("CARGO_PKG_VERSION"), Point::new(20, 340), text).draw(target)?;
-        Text::new(env!("LIONEL_BUILD_DATE"), Point::new(20, 365), text).draw(target)?;
-        return Ok(());
+    BACK.into_styled(btn).draw(target)?;
+    let back_label = if panel.screen == Screen::Frequency { "CANCEL" } else { "BACK" };
+    crate::lionel_ui::draw_menu_label(target, back_label, BACK, Rgb565::WHITE)?;
+    press_outline(target, panel, 0, BACK)?;
+    if panel.screen == Screen::DeviceInfo {
+        return crate::lionel_ui::draw_device_info(target, panel.device_info, true);
     }
-    Rectangle::new(Point::new(5, 3), Size::new(162, 48))
-        .into_styled(btn)
-        .draw(target)?;
-    Text::new("BACK", Point::new(15, 32), text).draw(target)?;
+    if panel.screen == Screen::DecoderPresets {
+        return crate::lionel_ui::draw_decoder_presets(target, panel, s, true);
+    }
+    if matches!(
+        panel.screen,
+        Screen::Drm | Screen::DrmServices | Screen::DrmJournaline
+    ) {
+        return crate::lionel_drm::draw(target, panel, s.frequency, true);
+    }
+    if matches!(panel.screen,Screen::Gain|Screen::LfAntenna) {return crate::lionel_ui::draw_gain_screen(target,panel,s,true,panel.screen==Screen::LfAntenna);}
+    if matches!(panel.screen, Screen::Audio | Screen::Squelch) {
+        return draw_audio(target, panel, s);
+    }
     if panel.screen == Screen::Frequency {
-        Rectangle::new(Point::new(5, 54), Size::new(162, 48))
-            .into_styled(btn)
-            .draw(target)?;
-        Text::new("ENTER", Point::new(15, 84), text).draw(target)?;
-        Text::new(panel.entry(), Point::new(8, 605), accent).draw(target)?;
-        for (i, label) in ["1", "2", "3", "4", "5", "<", "6", "7", "8", "9", "0", "."]
-            .iter()
-            .enumerate()
-        {
-            let x = (i % 3) as i32 * 57;
-            let y = 110 + (i / 3) as i32 * 120;
-            Rectangle::new(Point::new(x + 1, y), Size::new(54, 112))
-                .into_styled(btn)
-                .draw(target)?;
-            Text::new(label, Point::new(x + 22, y + 62), text).draw(target)?;
+        let enabled=panel.entry_frequency().is_some();
+        Rectangle::new(Point::new(5,54),Size::new(162,76))
+            .into_styled(PrimitiveStyle::with_fill(if enabled { Rgb565::new(3,13,10) } else { Rgb565::new(6,12,6) })).draw(target)?;
+        Text::new("ENTER",Point::new(15,81),MonoTextStyle::new(&FONT_10X20,
+            if enabled { Rgb565::WHITE } else { Rgb565::new(16,32,16) })).draw(target)?;
+        Text::new(panel.entry(),Point::new(12,108),accent).draw(target)?;
+        Text::new("MHz",Point::new(125,128),text).draw(target)?;
+        press_outline(target, panel, 13, Rectangle::new(Point::new(5, 54), Size::new(162, 76)))?;
+        for (visual,index) in crate::lionel_ui::PORTRAIT_FREQUENCY_KEYS.into_iter().enumerate() {
+            let x=(visual%3) as i32*57; let y=140+(visual/3) as i32*120;
+            Rectangle::new(Point::new(x+1,y),Size::new(54,112)).into_styled(btn).draw(target)?;
+            crate::lionel_ui::draw_large_key(target,crate::lionel_ui::FREQUENCY_KEYS[index],Point::new(x+18,y+35))?;
+            press_outline(target, panel, index as u8 + 1,
+                Rectangle::new(Point::new(x + 1, y), Size::new(54, 112)))?;
         }
         return Ok(());
     }
@@ -282,20 +359,61 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
             crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
+            let presets = !panel.decoder_presets().is_empty();
+            if presets || kind == crate::lionel_decoder::DecoderKind::DrmVhfTest {
+                crate::lionel_ui::draw_decoder_frequency(
+                    target,
+                    s.frequency,
+                    Point::new(10, 118),
+                    text,
+                )?;
+            }
+            if presets {
+                Rectangle::new(Point::new(5, 548), Size::new(162, 72))
+                    .into_styled(btn)
+                    .draw(target)?;
+                Text::new("SETTINGS", Point::new(12, 590), text).draw(target)?;
+                press_outline(target, panel, 3, Rectangle::new(Point::new(5, 548), Size::new(162, 72)))?;
+            }
             if panel.decoder_page_count > 1 {
                 Rectangle::new(Point::new(5, 460), Size::new(162, 72))
                     .into_styled(btn)
                     .draw(target)?;
                 Text::new("MORE", Point::new(12, 502), text).draw(target)?;
+                press_outline(target, panel, 6, Rectangle::new(Point::new(5, 460), Size::new(162, 72)))?;
             }
         }
         return Ok(());
     }
     let labels: [&str; 6] = match panel.screen {
+        Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "", "", "", ""],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
-        Screen::DecodersMore => ["FT4", "WSPR", "", "", "", ""],
-        Screen::Mode => ["LSB", "USB", "CW", "AM", "NFM", "WFM"],
+        Screen::DecodersMore => [
+            "FT4",
+            "WSPR",
+            if panel.drm_available { "HF DRM" } else { "" },
+            "FST4W-120",
+            if panel.drm_available { "DRM+ TEST" } else { "" },
+            "MORE",
+        ],
+        Screen::DecodersExtra => [
+            "SITOR-B",
+            "JS8 NORMAL",
+            if cfg!(feature = "freedv") {
+                "FREEDV 700D"
+            } else {
+                ""
+            },
+            if cfg!(feature = "freedv") {
+                "FREEDV 1600"
+            } else {
+                ""
+            },
+            "",
+            "",
+        ],
+        Screen::Mode => ["LSB", "USB", "CW", s.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match s.mode {
             Mode::Lsb | Mode::Usb => ["1800 Hz", "2400 Hz", "3000 Hz", "", "", ""],
             Mode::Cw => ["250 Hz", "500 Hz", "800 Hz", "", "", ""],
@@ -304,28 +422,24 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             Mode::Wfm => ["8 kHz", "12 kHz", "15 kHz", "", "", ""],
         },
         Screen::Step => ["10 Hz", "100 Hz", "1 kHz", "10 kHz", "100 kHz", ""],
-        Screen::Gain => ["RF -", "RF AUTO", "RF +", "IF -", "IF AUTO", "IF +"],
-        Screen::Audio => [
-            "-5%",
-            "MUTE",
-            "+5%",
-            match s.mode {
-                Mode::Cw => "CW PITCH",
-                Mode::Nfm | Mode::Wfm => "SQUELCH",
-                _ => "",
-            },
-            "",
-            "",
-        ],
+        Screen::Gain | Screen::LfAntenna => unreachable!(),
+        Screen::Audio => unreachable!(),
         Screen::Settings => [
             "FILTER",
             "BRIGHTNESS",
-            "TIME UTC",
+            "TIME",
             "ROTATION",
             "COLOR",
             "MORE",
         ],
-        Screen::SettingsMore => ["DEEMPHASIS", "RF INPUT", "", "", "", ""],
+        Screen::SettingsMore => [
+            "DEEMPHASIS",
+            "RF INPUT",
+            "DEVICE INFO",
+            "CW PITCH",
+            "LF ANTENNA",
+            "",
+        ],
         Screen::RfInput => ["HF", "LF", "VHF", "AUTO", "", ""],
         Screen::Brightness => ["35%", "65%", "100%", "", "", ""],
         Screen::Deemphasis => ["50 us", "75 us", "", "", "", ""],
@@ -333,9 +447,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::Theme => ["AURORA", "AMBER NIGHT", "OCEAN", "RUBY", "DAYLIGHT", ""],
         Screen::Time => ["HOUR -", "HOUR +", "MIN -", "MIN +", "SEC = 0", ""],
         Screen::CwPitch => ["500 Hz", "700 Hz", "900 Hz", "", "", ""],
-        Screen::Squelch => ["OFF", "10%", "25%", "50%", "", ""],
+        Screen::Squelch => unreachable!(),
         _ => ["", "", "", "", "", ""],
     };
+    let highlighted = panel.highlighted_choice(s, &labels);
     for (i, label) in labels.iter().enumerate() {
         if label.is_empty() {
             continue;
@@ -344,44 +459,71 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Rectangle::new(Point::new(5, y), Size::new(162, 72))
             .into_styled(btn)
             .draw(target)?;
-        if crate::lionel_ui::selected_index(panel.screen, s) == Some(i)
-            || panel.pressed_key() == Some(i as u8 + 1)
+        if highlighted == Some(i)
+            || (!panel.is_choice_screen() && panel.pressed_key() == Some(i as u8 + 1))
         {
             Rectangle::new(Point::new(6, y + 1), Size::new(160, 70))
                 .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(18, 60, 24), 2))
                 .draw(target)?;
         }
-        Text::new(label, Point::new(12, y + 42), text).draw(target)?;
+        if panel.screen==Screen::Mode {crate::lionel_ui::draw_large_key(target,label,Point::new(5+(162-label.len() as i32*20)/2,y+16))?;}
+        else {crate::lionel_ui::draw_menu_label(target,label,Rectangle::new(Point::new(5,y),Size::new(162,72)),Rgb565::WHITE)?;}
     }
     if panel.screen == Screen::Time {
         let mut t: String<20> = String::new();
         if let Some(c) = panel.clock.filter(|v| v.valid) {
-            let _ = write!(t, "{:02}:{:02}:{:02} UTC", c.hour, c.minute, c.second);
+            let _ = write!(t, "{:02}:{:02}:{:02}", c.hour, c.minute, c.second);
         } else {
-            let _ = t.push_str("--:--:-- UTC");
+            let _ = t.push_str("--:--:--");
         }
-        Text::new(&t, Point::new(10, 600), text).draw(target)?;
+        crate::lionel_ui::draw_menu_label(target,&t,Rectangle::new(Point::new(5,555),Size::new(162,72)),Rgb565::WHITE)?;
     }
-    if panel.screen == Screen::Settings {
-        Text::new(panel.save_label(*s), Point::new(10, 600), text).draw(target)?;
-    }
-    if panel.screen == Screen::Gain {
-        let mut label: String<24> = String::new();
-        let _ = write!(
-            label,
-            "RF:{} IF:{}",
-            if s.rf_auto { "A" } else { "M" },
-            if s.if_auto { "A" } else { "M" }
-        );
-        Text::new(&label, Point::new(10, 570), text).draw(target)?;
-        let rf = if s.controls().input.actual(s.frequency) == crate::controls::RfInput::Lf {
-            s.lf_gain
-        } else {
-            s.rf_gain
-        };
-        let mut values: String<24> = String::new();
-        let _ = write!(values, "{} / {}", rf, s.if_gain);
-        Text::new(&values, Point::new(10, 600), accent).draw(target)?;
+    if matches!(panel.screen,Screen::Settings|Screen::SettingsMore) {
+        crate::lionel_ui::draw_menu_label(target,panel.save_label(*s),Rectangle::new(Point::new(5,555),Size::new(162,72)),Rgb565::WHITE)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn portrait_audio_sliders_run_bottom_to_top_with_separate_hit_areas() {
+        let screen = Screen::Audio;
+        let mut panel = Panel::default();
+        panel.screen = screen;
+        let mut settings = Settings::default();
+        let mut tap = |x, y, settings| {
+            let (x, y) = logical(screen, x, y).unwrap();
+            panel.down(x, y);
+            panel.up(x, y, settings).unwrap()
+        };
+        settings = tap(34, AUDIO_TRACK_TOP, settings);
+        assert_eq!(settings.volume, 100);
+        settings = tap(34, AUDIO_TRACK_BOTTOM, settings);
+        assert_eq!(settings.volume, 0);
+        settings = tap(96, AUDIO_TRACK_TOP, settings);
+        assert_eq!(settings.squelch_level(), 100);
+        settings = tap(96, AUDIO_TRACK_BOTTOM, settings);
+        assert_eq!(settings.squelch_level(), 0);
+        settings = tap(100, 580, settings);
+        assert!(!settings.squelch_is_enabled());
+        let (x, y) = logical(screen,96,AUDIO_TRACK_TOP).unwrap();
+        panel.down(x,y);
+        assert!(panel.up(x,y,settings).is_none());
+        assert_eq!(logical(screen,145,260), None);
+    }
+
+    #[test]
+    fn portrait_keypad_has_standard_rows_and_dot_backspace_at_bottom_corners() {
+        for (row, chars) in ["123", "456", "789", ".0<"].into_iter().enumerate() {
+            for (col,ch) in chars.chars().enumerate() {
+                let (x,y)=logical(Screen::Frequency,(col*57+20) as u16,(row*120+170) as u16).unwrap();
+                let visual=usize::from((x-128)/85+6*u16::from(y>=86));
+                let index=crate::lionel_ui::HORIZONTAL_FREQUENCY_KEYS[visual];
+                assert_eq!(crate::lionel_ui::FREQUENCY_KEYS[index].chars().next(),Some(ch));
+            }
+        }
+        assert_eq!(logical(Screen::Frequency,85,110),Some((50,100)));
+    }
 }

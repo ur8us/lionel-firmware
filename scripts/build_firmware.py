@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 FLASH_START = 0x10000000
@@ -39,7 +40,7 @@ def usb_identity(environ):
 def source_hash(root):
     """Hash paths and bytes of source, lockfile, build scripts and toolchain config."""
     files = [root / name for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")]
-    for name in (".cargo", "firmware", "host", "scripts"):
+    for name in (".cargo", "firmware", "host", "scripts", "third_party"):
         files.extend(path for path in (root / name).rglob("*")
                      if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
     digest = hashlib.sha256()
@@ -112,19 +113,34 @@ def validate_uf2(data):
 def main():
     root = Path(__file__).resolve().parents[1]
     vid, pid = usb_identity(os.environ)
+    drm = os.environ.get("LIONEL_DRM", "off")
+    drm_features = {"off": "", "receive": ",drm-hf", "audio": ",drm-hf-audio"}
+    if drm not in drm_features:
+        raise ValueError("LIONEL_DRM must be off, receive or audio")
     artifacts = root / "artifacts"
-    artifacts.mkdir(exist_ok=True)
+    if drm != "off":
+        artifacts /= "drm-" + drm
+    codec2 = bool(os.environ.get("LIONEL_CODEC2_LIB_DIR"))
+    js8_dictionary = bool(os.environ.get("LIONEL_JS8_SOURCE"))
+    basic = drm == "off" and not codec2 and not js8_dictionary
+    if codec2 or js8_dictionary:
+        suffix = ("-freedv" if codec2 else "") + ("-js8" if js8_dictionary else "")
+        artifacts = artifacts / ("lionel" + suffix) if drm == "off" else artifacts.with_name(artifacts.name + suffix)
+    artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "build.json").unlink(missing_ok=True)
     before = source_hash(root)
     linker_map = artifacts / "lionel.map"
+    build_env = os.environ.copy()
+    build_env.setdefault("SOURCE_DATE_EPOCH", str(int(time.time())))
     build = subprocess.run(
         [
             "cargo", "rustc", "--locked", "--release", "--message-format=json-render-diagnostics", "-p", "astra918-firmware",
             "--bin", "lionel", "--target", "thumbv8m.main-none-eabihf",
-            "--features", "device,board-lionel", "--",
+            "--features", "device,board-lionel" + (",basic-receiver" if basic else "") + drm_features[drm] + (",freedv" if codec2 else ""), "--",
             "-C", f"link-arg=-Map={linker_map}",
         ],
         cwd=root,
+        env=build_env,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -146,7 +162,11 @@ def main():
     )
     manifest = {
         "board": "lionel",
+        "drm": drm,
+        "codec2": codec2,
+        "js8_dictionary": js8_dictionary,
         "target": "thumbv8m.main-none-eabihf",
+        "basic_receiver": basic,
         "usb_vid": f"0x{vid:04x}",
         "usb_pid": f"0x{pid:04x}",
         "hardware_tested": False,

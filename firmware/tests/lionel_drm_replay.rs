@@ -1,0 +1,141 @@
+#![cfg(feature = "drm-hf-audio")]
+
+use astra918_firmware::{
+    lionel_drm::{Channel, Lock, Status, receiver::Decoder},
+    lionel_drm_audio::Audio,
+};
+use std::{
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+fn samples(file: &Path) -> BufReader<File> {
+    let mut input = BufReader::new(File::open(file).unwrap());
+    let mut riff = [0; 12];
+    input.read_exact(&mut riff).unwrap();
+    assert_eq!(&riff[..4], b"RIFF");
+    assert_eq!(&riff[8..], b"WAVE");
+    let mut format = false;
+    loop {
+        let mut header = [0; 8];
+        input.read_exact(&mut header).unwrap();
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap());
+        if &header[..4] == b"data" {
+            assert!(format);
+            return input;
+        }
+        if &header[..4] == b"fmt " {
+            assert!(size >= 16);
+            let mut body = [0; 16];
+            input.read_exact(&mut body).unwrap();
+            assert_eq!(&body[..4], &[1, 0, 2, 0]);
+            assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 48_000);
+            assert_eq!(&body[14..], &[16, 0]);
+            format = true;
+            input
+                .seek(SeekFrom::Current(i64::from((size + 1) & !1) - 16))
+                .unwrap();
+        } else {
+            input
+                .seek(SeekFrom::Current(i64::from((size + 1) & !1)))
+                .unwrap();
+        }
+    }
+}
+
+fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
+    let mut input = samples(file);
+    let mut decoder = Decoder::default();
+    let mut captured = [0; 256];
+    let mut normalized = [0.0; 128];
+    let mut key = None;
+    let mut codec = None;
+    let mut stats = [(0u32, 0u32, 0u32); 4];
+    let mut initial_journaline = None;
+    for block in 0..(seconds * 750) {
+        input.read_exact(&mut captured).unwrap();
+        for (bytes, sample) in captured.chunks_exact(2).zip(&mut normalized) {
+            *sample = f32::from(i16::from_le_bytes(bytes.try_into().unwrap())) / 32768.0;
+        }
+        if journaline && block == 12 * 750 {
+            let status = decoder.status(true);
+            assert_eq!(status.journaline_links[0].0, 1);
+            assert_eq!(&status.journaline_links[0].1, "Headlines");
+            initial_journaline = Some(stats[0].0);
+            decoder.page = 1;
+        } else if !journaline && block == (seconds / 2) * 750 {
+            decoder.select(Some(1));
+        }
+        decoder.push(&normalized, |id, params, bytes, crc| {
+            if key != Some(id) {
+                codec = Audio::new(&params.type9_bytes);
+                key = Some(id);
+            }
+            let mut frame = Vec::with_capacity(bytes.len() + 1);
+            frame.extend(crc);
+            frame.extend_from_slice(bytes);
+            let counter = &mut stats[usize::from(id)];
+            if codec
+                .as_mut()
+                .unwrap()
+                .decode(&mut frame, Channel::Mix, |pcm| {
+                    counter.0 += 1;
+                    counter.1 += u32::from(pcm != 0);
+                })
+            {
+                counter.2 += 1;
+            }
+        });
+    }
+    let status = decoder.status(stats.iter().any(|&(_, nonzero, _)| nonzero > 0));
+    println!(
+        "{:?}: {:?}, {} frames / {} access units, PCM tuples {stats:?}",
+        file.file_name(),
+        status,
+        decoder.frames,
+        decoder.access_units
+    );
+    assert_eq!(status.lock, Lock::Locked);
+    assert_eq!(status.mode, 'B');
+    assert_eq!(status.bandwidth_hz, 10_000);
+    assert!(decoder.frames >= (seconds as u32 - 5) * 2);
+    assert!(stats[0].1 > 12_000);
+    if status.services.len() > 1 {
+        assert!(stats[1].1 > 12_000);
+        assert_eq!(status.selected, Some(1));
+    }
+    if let Some(initial) = initial_journaline {
+        assert!(stats[0].0 > initial + 12_000);
+        assert!(status.journaline_text.contains("DecDRM transmits DRM30"));
+    }
+    status
+}
+
+#[test]
+#[ignore = "requires the owner's external I/Q recordings"]
+fn supplied_hf_iq_decodes_both_programmes() {
+    let root = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
+    let a = replay(&root.join("Magnifico-Pegica-ModeB-IQ.wav"), 24, false);
+    assert_eq!(a.services[0].codec, "AAC");
+    assert_eq!(a.services[0].rate_hz, 24_000);
+    let b = replay(
+        &root.join("ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav"),
+        24,
+        false,
+    );
+    assert_eq!(b.services[0].codec, "xHE-AAC");
+    assert_eq!(b.services[0].rate_hz, 32_000);
+    assert_eq!(b.services[1].codec, "AAC");
+    assert_eq!(b.services[1].rate_hz, 12_000);
+    assert!(!b.journaline);
+}
+
+#[test]
+#[ignore = "requires a generated Mode B recording with Journaline"]
+fn journaline_navigation_keeps_audio_decoding() {
+    let fixture = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
+    let status = replay(&fixture, 24, true);
+    assert!(status.journaline);
+    assert_eq!(status.journaline_view, (1, 0));
+}

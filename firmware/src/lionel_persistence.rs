@@ -1,6 +1,27 @@
 //! Two-page Lionel settings record, compatible with Astra's commit marker.
-use crate::lionel::{Mode, Receiver, Settings};
+use crate::lionel::{AmDetector, Mode, Receiver, Settings, GainProfile};
 use crate::persistence::{PAGE, commit_page, crc32};
+
+/// Eight committed two-page records in each of the two reserved sectors.
+pub const JOURNAL_RECORDS: u32 = 16;
+pub const RECORD_BYTES: u32 = (PAGE * 2) as u32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritePlan { pub index: u32, pub erase_sector: Option<u32> }
+
+/// Append without erasing when possible. Reclamation must never erase the
+/// sector containing the last validated record, including after a torn write.
+pub fn write_plan(newest: Option<u32>, blank: u16) -> WritePlan {
+    let sector = newest.map_or(0, |index| index / 8);
+    for candidate_sector in [sector, 1 - sector] {
+        for index in candidate_sector * 8..candidate_sector * 8 + 8 {
+            if blank & (1 << index) != 0 {
+                return WritePlan { index, erase_sector: None };
+            }
+        }
+    }
+    let reclaim = if newest.is_some() { 1 - sector } else { 0 };
+    WritePlan { index: reclaim * 8, erase_sector: Some(reclaim) }
+}
 
 pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
     let mut page = [0xff; PAGE];
@@ -11,7 +32,7 @@ pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
     page[13] = settings.volume;
     page[14] = settings.brightness;
     page[15] = u8::from(settings.muted);
-    page[16] = settings.squelch;
+    page[16] = settings.squelch_level();
     page[17] = settings.wfm_deemphasis_us;
     page[18..20].copy_from_slice(&settings.cw_pitch.to_le_bytes());
     page[20..24].copy_from_slice(&settings.steps[0].to_le_bytes());
@@ -25,12 +46,26 @@ pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
     page[49] = settings.theme;
     page[50..56].copy_from_slice(&[
         settings.rf_input,
-        u8::from(settings.rf_auto),
-        u8::from(settings.if_auto),
-        settings.rf_gain,
-        settings.if_gain,
-        settings.lf_gain,
+        u8::from(settings.gain().rf_auto),
+        u8::from(settings.gain().if_auto),
+        settings.gain().rf,
+        settings.gain().if_code,
+        settings.gain_profiles[2].rf,
     ]);
+    page[56] = settings.am_detector as u8;
+    // Backward-compatible LNV6 extension; 0xff means an older record.
+    page[57]=u8::from(settings.squelch_is_enabled());
+    page[58]=u8::from(settings.wfm_step==100_000);
+    page[59]=0xa7; // Per-mode squelch extension, still covered by CRC/commit.
+    page[60..66].copy_from_slice(&settings.squelch);
+    page[66]=settings.squelch_enabled.iter().enumerate().fold(0,|bits,(i,&on)|bits|(u8::from(on)<<i));
+    page[67]=0xb3;
+    for (index,gain) in settings.gain_profiles.iter().enumerate() {
+        let start=68+index*3;
+        page[start..start+3].copy_from_slice(&[gain.rf,gain.if_code,u8::from(gain.rf_auto)|(u8::from(gain.if_auto)<<1)]);
+    }
+    page[77]=settings.lf_attenuator;
+    page[78..80].copy_from_slice(&settings.lf_capacitor.to_le_bytes());
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -87,13 +122,40 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
     if is_v5 && (page[51] > 1 || page[52] > 1) {
         return None;
     }
+    let am_detector = if is_v6 && page[56] != 0xff {
+        *AmDetector::ALL.get(usize::from(page[56]))?
+    } else {
+        AmDetector::Envelope
+    };
+    if is_v6 && (page[57]>1 && page[57]!=0xff || page[58]>1 && page[58]!=0xff) {return None;}
+    let (squelch,squelch_enabled)=if is_v6 && page[59]==0xa7 {
+        if page[66]&0xc0!=0 {return None;}
+        let mut levels=[0;6];levels.copy_from_slice(&page[60..66]);
+        (levels,core::array::from_fn(|i|page[66]&(1<<i)!=0))
+    } else {
+        // Legacy squelch affected the two FM modes only.
+        ([0,0,0,0,page[16],page[16]],[false,false,false,false,!is_v6||page[57]!=0,!is_v6||page[57]!=0])
+    };
+    let mut gain_profiles=[GainProfile{rf:if is_v5 {page[53]} else {38},if_code:if is_v5 {page[54]} else {31},rf_auto:!is_v5 || page[51]!=0,if_auto:!is_v5 || page[52]!=0};3];
+    gain_profiles[2].rf=if is_v5 {page[55]} else {15};
+    let (lf_attenuator,lf_capacitor)=if is_v6 && page[67]==0xb3 {
+        for (index,gain) in gain_profiles.iter_mut().enumerate() {
+            let start=68+index*3;let flags=page[start+2];
+            if flags&!3!=0 {return None;}
+            *gain=GainProfile{rf:page[start],if_code:page[start+1],rf_auto:flags&1!=0,if_auto:flags&2!=0};
+        }
+        (page[77],u16::from_le_bytes(page[78..80].try_into().ok()?))
+    } else {(15,0)};
     let settings = Settings {
+        squelch_enabled,
+        wfm_step: if is_v6 && page[58] == 0 { 50_000 } else { crate::lionel::WFM_TUNING_STEP },
+        am_detector,
         frequency: u32::from_le_bytes(page[8..12].try_into().ok()?),
         mode,
         volume: page[13],
         brightness: page[14],
         muted: page[15] != 0,
-        squelch: page[16],
+        squelch,
         wfm_deemphasis_us: page[17],
         cw_pitch: u16::from_le_bytes(page[18..20].try_into().ok()?),
         rotation: if is_v6 {
@@ -109,11 +171,7 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
             0
         },
         rf_input: if is_v5 { page[50] } else { 2 },
-        rf_auto: !is_v5 || page[51] != 0,
-        if_auto: !is_v5 || page[52] != 0,
-        rf_gain: if is_v5 { page[53] } else { 38 },
-        if_gain: if is_v5 { page[54] } else { 31 },
-        lf_gain: if is_v5 { page[55] } else { 15 },
+        gain_profiles,lf_attenuator,lf_capacitor,
         steps,
         filter_hz: filters,
     };
@@ -164,6 +222,79 @@ pub fn consider_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_antenna_gain_banks_and_lf_matching_survive_flash() {
+        let mut settings=Settings::default();
+        for (i,gain) in settings.gain_profiles.iter_mut().enumerate() {*gain=GainProfile{rf:(4+i*3) as u8,if_code:(8+i*4) as u8,rf_auto:i==1,if_auto:i==2};}
+        settings.lf_attenuator=7;settings.lf_capacitor=4095;
+        let page=record(settings,77);let (mut loaded,_)=decode(&page,&commit_page(&page)).unwrap();
+        assert_eq!(loaded,settings);
+        for (input,index) in [(2,0),(3,1),(1,2)] {
+            loaded.rf_input=input;assert_eq!(loaded.gain(),&settings.gain_profiles[index]);
+            assert_eq!(loaded.controls().if_gain,settings.gain_profiles[index].if_code);
+        }
+        let mut legacy=page;legacy[67]=0xff;let crc=crc32(&legacy[..252]);legacy[252..].copy_from_slice(&crc.to_le_bytes());
+        let (migrated,_)=decode(&legacy,&commit_page(&legacy)).unwrap();
+        assert_eq!(migrated.gain_profiles[0],migrated.gain_profiles[1]);
+        assert_eq!(migrated.lf_attenuator,15);assert_eq!(migrated.lf_capacitor,0);
+        for (offset,value) in [(68,39),(74,16),(69,32),(70,4),(77,16),(79,0x10)] {
+            let mut invalid=page;invalid[offset]=value;let crc=crc32(&invalid[..252]);invalid[252..].copy_from_slice(&crc.to_le_bytes());
+            assert!(decode(&invalid,&commit_page(&invalid)).is_none(),"bad field {}",offset);
+        }
+    }
+
+    #[test]
+    fn journal_reclaims_only_the_other_sector_and_consumes_torn_pairs() {
+        assert_eq!(write_plan(Some(3),0xffff & !(1<<3)),WritePlan{index:0,erase_sector:None});
+        assert_eq!(write_plan(Some(7),0xff00),WritePlan{index:8,erase_sector:None});
+        assert_eq!(write_plan(Some(15),0),WritePlan{index:0,erase_sector:Some(0)});
+        assert_eq!(write_plan(Some(0),0),WritePlan{index:8,erase_sector:Some(1)});
+        // A torn pair is nonblank even when its commit marker is invalid.
+        let page=record(Settings::default(),1);let committed=commit_page(&page);
+        assert!(decode(&page,&[0xff;PAGE]).is_none());
+        assert!(decode(&page,&committed).is_some());
+        assert_eq!(write_plan(Some(0),0xfffc).index,2);
+    }
+
+    #[test]
+    fn journal_wrap_and_torn_newer_record_preserve_auto_rotation() {
+        let settings=Settings{rotation:4,..Settings::default()};
+        let old=record(settings,u32::MAX);
+        let newer=record(settings,0);
+        let latest=consider_slot(None,&old,&commit_page(&old),15);
+        assert_eq!(consider_slot(latest,&newer,&[0xff;PAGE],0),latest);
+        let final_record=consider_slot(latest,&newer,&commit_page(&newer),0).unwrap();
+        assert_eq!(final_record,(settings,0,0,true));
+        assert_eq!(final_record.0.rotation,4);
+    }
+
+    #[test]
+    fn wfm_step_and_disabled_squelch_roundtrip_with_legacy_defaults() {
+        let settings=Settings {wfm_step:100_000,squelch:[37;6],squelch_enabled:[false;6],..Settings::default()};
+        let mut page=record(settings,5);
+        assert_eq!(decode(&page,&commit_page(&page)),Some((settings,5)));
+        page[57]=0xff;page[58]=0xff;page[59]=0xff;
+        let crc=crc32(&page[..252]);page[252..].copy_from_slice(&crc.to_le_bytes());
+        let (old,_) = decode(&page,&commit_page(&page)).unwrap();
+        assert_eq!(old.wfm_step,100_000);assert!(old.squelch_is_enabled());assert_eq!(old.squelch_level(),37);
+    }
+
+    #[test]
+    fn each_mode_keeps_its_own_squelch_across_mode_changes_and_flash() {
+        let mut settings=Settings::default();
+        let modes=[Mode::Lsb,Mode::Usb,Mode::Cw,Mode::Am,Mode::Nfm,Mode::Wfm];
+        for (index,mode) in modes.into_iter().enumerate() {
+            settings.mode=mode;settings.set_squelch_level((index as u8+1)*10);
+            settings.set_squelch_enabled(index%2==0);
+        }
+        let page=record(settings,77);let (mut loaded,_) = decode(&page,&commit_page(&page)).unwrap();
+        for (index,mode) in modes.into_iter().enumerate() {
+            loaded.mode=mode;
+            assert_eq!(loaded.squelch_level(),(index as u8+1)*10);
+            assert_eq!(loaded.squelch_is_enabled(),index%2==0);
+        }
+    }
 
     #[test]
     fn record_rejects_interrupted_and_corrupt_writes() {
@@ -247,11 +378,7 @@ mod tests {
         let s = Settings {
             rotation: 3,
             rf_input: 3,
-            rf_auto: false,
-            if_auto: false,
-            rf_gain: 12,
-            if_gain: 8,
-            lf_gain: 4,
+            gain_profiles:[GainProfile{rf:12,if_code:8,rf_auto:false,if_auto:false},GainProfile{rf:12,if_code:8,rf_auto:false,if_auto:false},GainProfile{rf:4,if_code:8,rf_auto:false,if_auto:false}],
             ..Settings::default()
         };
         let page = record(s, 19);
@@ -264,7 +391,7 @@ mod tests {
         let migrated = decode(&old, &commit_page(&old)).unwrap().0;
         assert_eq!(migrated.rotation, 2);
         assert_eq!(migrated.rf_input, 3);
-        assert_eq!(migrated.rf_gain, 12);
+        assert_eq!(migrated.gain().rf, 12);
     }
 
     #[test]

@@ -1,0 +1,653 @@
+//! Bounded information exchanged between the DRM worker and the display.
+use heapless::String;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Lock {
+    #[default]
+    Searching,
+    Tracking,
+    Locked,
+    Fault,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Channel {
+    #[default]
+    Mix,
+    Left,
+    Right,
+}
+
+impl Channel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Mix => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Mix,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mix => "Stereo: Mix",
+            Self::Left => "Stereo: Left",
+            Self::Right => "Stereo: Right",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Service {
+    pub label: String<24>,
+    pub codec: &'static str,
+    pub rate_hz: u32,
+    pub channels: u8,
+    pub id: u8,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Status {
+    pub lock: Lock,
+    pub mode: char,
+    pub bandwidth_hz: u16,
+    pub mer_db: Option<i16>,
+    pub selected: Option<u8>,
+    pub services: heapless::Vec<Service, 4>,
+    pub journaline: bool,
+    pub journaline_text: String<96>,
+    pub journaline_title: String<24>,
+    pub journaline_links: heapless::Vec<(u16, String<24>), 4>,
+    pub journaline_next: Option<u16>,
+    pub journaline_view: (u16, u16),
+    pub audio: bool,
+    pub audio_backend: bool,
+}
+
+impl Status {
+    pub fn stereo(&self) -> bool {
+        self.services
+            .iter()
+            .any(|s| Some(s.id) == self.selected && s.channels > 1)
+    }
+}
+
+#[cfg(feature = "drm-hf")]
+pub mod receiver {
+    use super::{Lock, Service, Status};
+    use alloc::collections::BTreeMap;
+    use decdrm_embedded_core::{
+        drm_data::{
+            datagroup::{DataGroup, group_type},
+            nml::{NmlBody, NmlObject},
+            packet::PacketDemux,
+        },
+        mux::{LogicalFrame, sdc::ApplicationInfo},
+    };
+    use decdrm_embedded_core::{
+        mux::{AudioCodec, AudioDeframer, AudioMode, AudioParams, Ensemble, demultiplex},
+        rx::{InputFormat, MscConfig, Receiver, ReceiverConfig, ReceiverEvent, RxState},
+    };
+
+    #[derive(Default)]
+    pub struct Program {
+        key: Option<(u8, AudioParams, usize, usize)>,
+        deframer: Option<AudioDeframer>,
+    }
+
+    pub struct Decoder {
+        rx: Receiver,
+        ensemble: Ensemble,
+        config: Option<MscConfig>,
+        requested_service: Option<u8>,
+        program: Program,
+        pub frames: u32,
+        pub access_units: u32,
+        pub page: u16,
+        pub offset: u16,
+        journaline: Option<(ApplicationInfo, PacketDemux)>,
+        pages: BTreeMap<u16, NmlObject>,
+    }
+
+    impl Default for Decoder {
+        fn default() -> Self {
+            Self {
+                rx: Receiver::new(ReceiverConfig {
+                    input: InputFormat::Iq { swap: false },
+                    channels: 2,
+                    msc_iterations: 0,
+                    metric: decdrm_embedded_core::fec::qam::MetricKind::Euclidean,
+                    ..ReceiverConfig::default()
+                }),
+                ensemble: Ensemble::new(),
+                config: None,
+                requested_service: None,
+                program: Program::default(),
+                frames: 0,
+                access_units: 0,
+                page: 0,
+                offset: 0,
+                journaline: None,
+                pages: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl Decoder {
+        pub fn select(&mut self, short_id: Option<u8>) {
+            self.requested_service = short_id;
+        }
+
+        fn selected(&self) -> Option<u8> {
+            self.requested_service
+                .filter(|id| {
+                    self.ensemble
+                        .service(*id)
+                        .is_some_and(|s| s.audio.is_some())
+                })
+                .or_else(|| {
+                    self.ensemble
+                        .services()
+                        .find(|s| s.audio.is_some())
+                        .map(|s| s.short_id)
+                })
+        }
+
+        /// Feed 48 ksample/s interleaved I/Q, normalized to ±1. The callback
+        /// receives one checked audio access unit at a time in stream order.
+        pub fn push(
+            &mut self,
+            input: &[f32],
+            mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
+        ) {
+            for event in self.rx.push(input) {
+                match event {
+                    ReceiverEvent::Fac(fac) => {
+                        self.ensemble.update_fac(&fac);
+                    }
+                    ReceiverEvent::Sdc(sdc) if sdc.crc_ok => {
+                        self.ensemble.update_sdc(&sdc.data);
+                    }
+                    ReceiverEvent::Restarted => {
+                        self.ensemble.reset();
+                        self.program = Program::default();
+                        self.journaline = None;
+                        self.pages.clear();
+                    }
+                    ReceiverEvent::Resynchronising => self.program = Program::default(),
+                    ReceiverEvent::Msc(frame) if frame.complete => {
+                        self.frames = self.frames.saturating_add(1);
+                        let Some(multiplex) = self.ensemble.multiplex() else {
+                            continue;
+                        };
+                        let logical = demultiplex(&frame, multiplex);
+                        self.feed_data(&logical);
+                        let Some(id) = self.selected() else { continue };
+                        let Some(params) = self.ensemble.service(id).and_then(|s| s.audio.as_ref())
+                        else {
+                            continue;
+                        };
+                        let stream_id = usize::from(params.stream_id);
+                        let lengths = self.ensemble.stream_lengths();
+                        let Some(length) = lengths.get(stream_id).copied() else {
+                            continue;
+                        };
+                        if !self.program.key.as_ref().is_some_and(|(short, old, a, b)| {
+                            *short == id
+                                && old == params
+                                && *a == length.part_a
+                                && *b == length.part_b
+                        }) {
+                            self.program.key =
+                                Some((id, params.clone(), length.part_a, length.part_b));
+                            self.program.deframer = AudioDeframer::new(params, length).ok();
+                        }
+                        if let Some(deframer) = self.program.deframer.as_mut()
+                            && let Some(Some(logical)) = logical.get(stream_id)
+                        {
+                            for unit in deframer.push_frame(logical).frames {
+                                if unit.crc_ok != Some(false) && !unit.data.is_empty() {
+                                    self.access_units = self.access_units.saturating_add(1);
+                                    audio(id, params, &unit.data, unit.crc_byte);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let config = self.ensemble.msc_config();
+                if self.config != config {
+                    self.config = config;
+                    self.rx.set_msc_config(config);
+                }
+            }
+        }
+
+        fn feed_data(&mut self, logical: &[Option<LogicalFrame>]) {
+            let app = self
+                .ensemble
+                .services()
+                .flat_map(|s| s.applications.iter())
+                .find(|a| a.packet_mode && a.user_app_id() == Some(0x44a));
+            if self.journaline.as_ref().map(|(a, _)| a) != app {
+                self.pages.clear();
+                self.journaline = app.and_then(|a| {
+                    PacketDemux::new(usize::from(a.packet_length) + 3)
+                        .ok()
+                        .map(|p| (a.clone(), p))
+                });
+            }
+            if let Some((a, packets)) = self.journaline.as_mut()
+                && let Some(Some(frame)) = logical.get(a.stream_id as usize)
+            {
+                let ext = a.user_app_data().first().copied().unwrap_or(0) as usize;
+                for unit in packets.push_frame(&frame.data) {
+                    if unit.packet_id == a.packet_id
+                        && let Ok(group) = DataGroup::parse(&unit.data)
+                        && group.with_crc
+                        && group.segment.is_none()
+                        && group.group_type == group_type::GENERAL_DATA
+                        && let Ok(object) = NmlObject::parse(&group.data, ext)
+                    {
+                        if self.pages.len() >= 96 && !self.pages.contains_key(&object.object_id) {
+                            if let Some(old) = self
+                                .pages
+                                .keys()
+                                .copied()
+                                .find(|&k| k != 0 && k != self.page)
+                            {
+                                self.pages.remove(&old);
+                            }
+                        }
+                        self.pages.insert(object.object_id, object);
+                    }
+                }
+            }
+        }
+
+        pub fn status(&self, audio: bool) -> Status {
+            let status = self.rx.status();
+            let mut result = Status {
+                lock: match status.state {
+                    RxState::Acquisition => Lock::Searching,
+                    RxState::Tracking => Lock::Tracking,
+                    RxState::Locked => Lock::Locked,
+                },
+                mode: match status.mode {
+                    Some(mode) => ['A', 'B', 'C', 'D'][mode as usize],
+                    None => '-',
+                },
+                bandwidth_hz: status
+                    .occupancy
+                    .map_or(0, |v| (v.bandwidth_khz() * 1000.0) as u16),
+                mer_db: status.mer_db.map(|v| v as i16),
+                selected: self.selected(),
+                journaline_view: (self.page, self.offset),
+                audio,
+                audio_backend: cfg!(feature = "drm-hf-audio"),
+                ..Status::default()
+            };
+            for service in self.ensemble.services() {
+                result.journaline |= service
+                    .applications
+                    .iter()
+                    .any(|a| a.user_app_id() == Some(0x44a));
+                if let Some(params) = service.audio.as_ref() {
+                    let mut label = StringLabel::from_label(service.label.as_deref());
+                    if label.is_empty() {
+                        use core::fmt::Write;
+                        let _ = write!(label, "Service {}", service.short_id + 1);
+                    }
+                    let _ = result.services.push(Service {
+                        id: service.short_id,
+                        label,
+                        codec: match params.codec {
+                            AudioCodec::XheAac => "xHE-AAC",
+                            AudioCodec::Aac if params.mode == AudioMode::ParametricStereo => {
+                                "HE-AAC v2"
+                            }
+                            AudioCodec::Aac if params.sbr => "HE-AAC",
+                            AudioCodec::Aac => "AAC",
+                            _ => "Unknown",
+                        },
+                        rate_hz: if params.sbr {
+                            2 * params.sample_rate_hz
+                        } else {
+                            params.sample_rate_hz
+                        },
+                        channels: if params.mode == AudioMode::Mono { 1 } else { 2 },
+                    });
+                }
+            }
+            if let Some(page) = self.pages.get(&self.page) {
+                result.journaline_title = StringLabel::from_label(Some(&page.title));
+                match &page.body {
+                    NmlBody::Menu(entries) => {
+                        for item in entries.iter().skip(usize::from(self.offset)).take(4) {
+                            let _ = result
+                                .journaline_links
+                                .push((item.link, StringLabel::from_label(Some(&item.text))));
+                        }
+                        if entries.len() > usize::from(self.offset) + 4 {
+                            result.journaline_next = self.offset.checked_add(4);
+                        }
+                    }
+                    NmlBody::PlainText(text) => {
+                        self.text_page(text.chars(), &mut result);
+                    }
+                    NmlBody::List(items) => {
+                        self.text_page(
+                            items
+                                .iter()
+                                .flat_map(|item| item.text.chars().chain(core::iter::once(' '))),
+                            &mut result,
+                        );
+                    }
+                    NmlBody::TitleOnly => {
+                        let _ = result.journaline_text.push_str(" ");
+                    }
+                }
+            }
+            result
+        }
+
+        fn text_page(&self, text: impl Iterator<Item = char>, result: &mut Status) {
+            const PAGE_CHARS: u16 = 72;
+            let mut rest = text.skip(usize::from(self.offset));
+            result.journaline_text = rest
+                .by_ref()
+                .take(usize::from(PAGE_CHARS))
+                .map(|c| {
+                    if c.is_ascii_whitespace() {
+                        ' '
+                    } else if c.is_ascii() {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            if rest.next().is_some() {
+                let advance = result
+                    .journaline_text
+                    .rfind(' ')
+                    .filter(|position| *position >= usize::from(PAGE_CHARS) / 2)
+                    .map_or(PAGE_CHARS, |position| {
+                        result.journaline_text.truncate(position);
+                        position as u16 + 1
+                    });
+                result.journaline_next = self.offset.checked_add(advance);
+            }
+        }
+    }
+
+    type StringLabel = heapless::String<24>;
+
+    trait Label {
+        fn from_label(s: Option<&str>) -> Self;
+    }
+    impl Label for StringLabel {
+        fn from_label(s: Option<&str>) -> Self {
+            s.unwrap_or("")
+                .chars()
+                .take(24)
+                .map(|c| if c.is_ascii() { c } else { '?' })
+                .collect()
+        }
+    }
+}
+
+pub fn draw<
+    D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>,
+>(
+    target: &mut D,
+    panel: &crate::lionel_ui::Panel,
+    frequency: u32,
+    portrait: bool,
+) -> Result<(), D::Error> {
+    use crate::lionel_ui::{Screen, draw_decoder_text};
+    use core::fmt::Write;
+    use embedded_graphics::{
+        mono_font::{MonoTextStyle, ascii::FONT_10X20},
+        pixelcolor::Rgb565,
+        prelude::*,
+        primitives::{PrimitiveStyle, Rectangle},
+        text::Text,
+    };
+
+    let status = &panel.drm;
+    let accent = MonoTextStyle::new(&FONT_10X20, Rgb565::new(18, 60, 24));
+    let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
+    let x = if portrait { 8 } else { 146 };
+    let heading_y = if portrait { 90 } else { 25 };
+    let button = |index: usize, label: &str, second: &str, highlight: bool, target: &mut D| {
+        let (x, y, w, h, line) = if portrait {
+            (5, 105 + index as i32 * 80, 162, 70, 29)
+        } else {
+            (
+                129 + (index % 3) as i32 * 171,
+                29 + (index / 3) as i32 * 72,
+                169,
+                56,
+                22,
+            )
+        };
+        Rectangle::new(Point::new(x, y), Size::new(w, h))
+            .into_styled(fill)
+            .draw(target)?;
+        Text::new(
+            label,
+            Point::new(x + 7, y + line),
+            if highlight { accent } else { text },
+        )
+        .draw(target)?;
+        Text::new(second, Point::new(x + 7, y + line + 23), text).draw(target)
+    };
+
+    match panel.screen {
+        Screen::Drm => {
+            Text::new("HF DRM", Point::new(x, heading_y), accent).draw(target)?;
+            let lock = match status.lock {
+                Lock::Searching => "Searching",
+                Lock::Tracking => "Tracking",
+                Lock::Locked => "Locked",
+                Lock::Fault => "Receiver error",
+            };
+            let mut line = String::<48>::new();
+            let _ = write!(line, "{} MHz", crate::lionel::frequency_label(frequency));
+            Text::new(&line, Point::new(x, heading_y + 25), text).draw(target)?;
+            line.clear();
+            if status.bandwidth_hz == 0 {
+                let _ = line.push_str(lock);
+            } else {
+                let _ = write!(
+                    line,
+                    "{} {} {}k",
+                    lock,
+                    status.mode,
+                    f32::from(status.bandwidth_hz) / 1000.0
+                );
+            }
+            Text::new(&line, Point::new(x, heading_y + 50), accent).draw(target)?;
+            if let Some(mer) = status.mer_db {
+                line.clear();
+                let _ = write!(line, "MER {mer} dB");
+                Text::new(&line, Point::new(x, heading_y + 75), text).draw(target)?;
+            }
+            if let Some(service) = status
+                .services
+                .iter()
+                .find(|s| Some(s.id) == status.selected)
+            {
+                let (sx, sy) = if portrait { (x, 205) } else { (329, 39) };
+                draw_decoder_text(
+                    target,
+                    &service.label,
+                    sx,
+                    sy,
+                    if portrait { 15 } else { 28 },
+                    2,
+                )?;
+                line.clear();
+                let _ = write!(
+                    line,
+                    "{}\n{} Hz {}\n{}",
+                    service.codec,
+                    service.rate_hz,
+                    if service.channels == 1 {
+                        "Mono"
+                    } else {
+                        "Stereo"
+                    },
+                    if status.audio {
+                        "Audio playing"
+                    } else if !status.audio_backend {
+                        "Audio disabled"
+                    } else {
+                        "Audio waiting"
+                    }
+                );
+                draw_decoder_text(
+                    target,
+                    &line,
+                    sx,
+                    sy + if portrait { 47 } else { 26 },
+                    16,
+                    3,
+                )?;
+            }
+            for (index, label, visible) in [
+                (3, panel.drm_channel.label(), status.stereo()),
+                (4, "Services", status.services.len() > 1),
+                (5, "Journaline", status.journaline),
+            ] {
+                if visible {
+                    let (bx, by, w, h) = if portrait {
+                        if index == 3 {
+                            (5, 316, 162, 56)
+                        } else {
+                            (5, 60 + index * 80, 162, 72)
+                        }
+                    } else {
+                        (129 + (index - 3) * 171, 123, 169, 47)
+                    };
+                    Rectangle::new(Point::new(bx, by), Size::new(w, h))
+                        .into_styled(fill)
+                        .draw(target)?;
+                    Text::new(label, Point::new(bx + 8, by + (h as i32 / 2) + 5), accent)
+                        .draw(target)?;
+                }
+            }
+        }
+        Screen::DrmServices => {
+            Text::new("Audio services", Point::new(x, heading_y), accent).draw(target)?;
+            for (i, service) in status.services.iter().enumerate() {
+                let mut description = String::<24>::new();
+                let _ = write!(
+                    description,
+                    "{} {:.1}k",
+                    service.codec,
+                    service.rate_hz as f32 / 1000.0
+                );
+                let label = label_prefix(&service.label, 15);
+                button(
+                    i,
+                    label,
+                    &description,
+                    status.selected == Some(service.id),
+                    target,
+                )?;
+            }
+        }
+        Screen::DrmJournaline => {
+            let is_article = status.journaline_links.is_empty();
+            let title = if status.journaline_title.is_empty() || is_article {
+                "Journaline"
+            } else {
+                label_prefix(&status.journaline_title, if portrait { 16 } else { 24 })
+            };
+            Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
+            if !status.journaline_links.is_empty() {
+                for (i, (_, label)) in status.journaline_links.iter().enumerate() {
+                    button(i, label_prefix(label, 15), "", false, target)?;
+                }
+            } else if status.journaline_text.is_empty() {
+                draw_decoder_text(target, "Waiting for pages", x, heading_y + 33, 15, 2)?;
+            } else {
+                draw_decoder_text(
+                    target,
+                    &status.journaline_title,
+                    x,
+                    heading_y + 30,
+                    if portrait { 15 } else { 31 },
+                    2,
+                )?;
+                draw_article(
+                    target,
+                    &status.journaline_text,
+                    x,
+                    heading_y + if portrait { 75 } else { 58 },
+                    if portrait { 15 } else { 31 },
+                    if portrait { 8 } else { 4 },
+                    text,
+                )?;
+            }
+            for (index, name, visible) in [
+                (4, "Next", status.journaline_next.is_some()),
+                (5, "Root menu", panel.drm_page != 0 || panel.drm_offset != 0),
+            ] {
+                if visible && !portrait && is_article {
+                    let y = if index == 4 { 29 } else { 101 };
+                    Rectangle::new(Point::new(471, y), Size::new(168, 56))
+                        .into_styled(fill)
+                        .draw(target)?;
+                    Text::new(name, Point::new(479, y + 32), text).draw(target)?;
+                } else if visible {
+                    button(index, name, "", false, target)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn label_prefix(value: &str, columns: usize) -> &str {
+    &value[..value
+        .char_indices()
+        .nth(columns)
+        .map_or(value.len(), |(i, _)| i)]
+}
+
+fn draw_article<
+    D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>,
+>(
+    target: &mut D,
+    mut value: &str,
+    x: i32,
+    y: i32,
+    columns: usize,
+    rows: usize,
+    style: embedded_graphics::mono_font::MonoTextStyle<'_, embedded_graphics::pixelcolor::Rgb565>,
+) -> Result<(), D::Error> {
+    use embedded_graphics::{prelude::*, text::Text};
+    for row in 0..rows {
+        value = value.trim_start();
+        if value.is_empty() {
+            break;
+        }
+        let prefix = label_prefix(value, columns);
+        let count = if prefix.len() < value.len() && !value[prefix.len()..].starts_with(' ') {
+            prefix
+                .rfind(' ')
+                .filter(|&space| space > 0)
+                .unwrap_or(prefix.len())
+        } else {
+            prefix.len()
+        };
+        Text::new(&value[..count], Point::new(x, y + row as i32 * 22), style).draw(target)?;
+        value = &value[count..];
+    }
+    Ok(())
+}

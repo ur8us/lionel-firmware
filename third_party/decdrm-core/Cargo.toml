@@ -1,0 +1,13 @@
+[package]
+name = "decdrm-embedded-core"
+edition = "2024"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+[dependencies]
+num-complex = { version = "0.4.6", default-features = false, features=["libm"] }
+num-traits = { version = "0.2.19", default-features = false, features=["libm"] }
+thiserror = { version = "2", default-features = false }
+tracing = { version = "0.1", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[workspace]

@@ -1,12 +1,43 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    let dictionary = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("js8_dictionary.bin");
+    println!("cargo:rerun-if-env-changed=LIONEL_JS8_SOURCE");
+    if let Some(source) = env::var_os("LIONEL_JS8_SOURCE") {
+        let source = PathBuf::from(source).join("jsc_map.cpp");
+        let script = "../scripts/build_js8_dictionary.py";
+        println!("cargo:rerun-if-changed={script}");
+        println!("cargo:rerun-if-changed={}", source.display());
+        let status = std::process::Command::new("python3")
+            .arg(script)
+            .arg(source)
+            .arg(&dictionary)
+            .status()
+            .expect("run JS8 dictionary generator");
+        assert!(status.success(), "failed to generate JS8 dictionary");
+    } else {
+        fs::write(&dictionary, []).expect("write empty JS8 dictionary");
+    }
+
     let mut ft8 = cc::Build::new();
     ft8.include("vendor/ft8/ft8")
         .include("vendor/ft8/fft")
         .define("KISS_FFT_USE_ALLOCA", None)
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    // Keep the monitor's KISS FFT separate from Codec 2's implementation.
+    for symbol in [
+        "kiss_fft",
+        "kiss_fft_alloc",
+        "kiss_fft_cleanup",
+        "kiss_fft_next_fast_size",
+        "kiss_fft_stride",
+        "kiss_fftr",
+        "kiss_fftr_alloc",
+        "kiss_fftri",
+    ] {
+        ft8.define(symbol, Some(format!("lionel_ft8_{symbol}").as_str()));
+    }
     for name in ["decode", "ldpc", "constants", "crc", "message", "text"] {
         ft8.file(format!("vendor/ft8/ft8/{name}.c"));
     }
@@ -38,25 +69,77 @@ fn main() {
     } else {
         println!("cargo:rustc-link-lib=m");
     }
+    if env::var_os("CARGO_FEATURE_FREEDV").is_some() {
+        println!("cargo:rerun-if-env-changed=LIONEL_CODEC2_LIB_DIR");
+        let dir = PathBuf::from(
+            env::var_os("LIONEL_CODEC2_LIB_DIR")
+                .expect("set LIONEL_CODEC2_LIB_DIR to the directory containing libcodec2.a"),
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            dir.join("libcodec2.a").display()
+        );
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=codec2");
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+            println!("cargo:rerun-if-changed=src/lionel_codec2_platform.c");
+            cc::Build::new()
+                .file("src/lionel_codec2_platform.c")
+                .flag_if_supported("-ffunction-sections")
+                .compile("lionel_codec2_platform");
+            println!("cargo:rustc-link-lib=static=nosys");
+        }
+    }
+    if env::var_os("CARGO_FEATURE_DRM_HF_AUDIO").is_some() {
+        println!("cargo:rerun-if-env-changed=LIONEL_FDK_SOURCE");
+        println!("cargo:rerun-if-env-changed=LIONEL_FDK_LIB_DIR");
+        println!("cargo:rerun-if-changed=src/lionel_drm_fdk.c");
+        let source = PathBuf::from(
+            env::var_os("LIONEL_FDK_SOURCE")
+                .expect("set LIONEL_FDK_SOURCE to the FDK AAC source tree"),
+        );
+        let lib =
+            PathBuf::from(env::var_os("LIONEL_FDK_LIB_DIR").expect(
+                "set LIONEL_FDK_LIB_DIR to the target-specific build containing libfdk-aac.a",
+            ));
+        cc::Build::new()
+            .file("src/lionel_drm_fdk.c")
+            .include(source.join("libAACdec/include"))
+            .include(source.join("libSYS/include"))
+            .compile("lionel_drm_fdk");
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rustc-link-lib=static=fdk-aac");
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+            println!("cargo:rustc-link-lib=static=nosys");
+            for symbol in ["malloc", "calloc", "free", "realloc"] {
+                println!("cargo:rustc-link-arg-bin=lionel=--wrap={symbol}");
+            }
+        }
+    }
 
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-changed=src");
     let mut date = std::process::Command::new("date");
     date.arg("-u");
     if let Ok(epoch) = env::var("SOURCE_DATE_EPOCH") {
         date.arg("-d").arg(format!("@{epoch}"));
     }
-    let build_date = date
-        .arg("+%Y-%m-%d")
+    let timestamp = date
+        .arg("+%Y-%m-%d %H:%M:%S")
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=LIONEL_BUILD_DATE={}", build_date.trim());
+    let timestamp = timestamp.trim();
+    println!("cargo:rustc-env=LIONEL_BUILD_TIMESTAMP={timestamp}");
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rerun-if-env-changed=LIONEL_USB_VID");
     println!("cargo:rerun-if-env-changed=LIONEL_USB_PID");
     if env::var_os("CARGO_FEATURE_BOARD_LIONEL").is_some() {
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+            println!("cargo:rustc-link-arg-bin=lionel=--wrap=memcpy");
+        }
         let vid = env::var("LIONEL_USB_VID").ok();
         let pid = env::var("LIONEL_USB_PID").ok();
         let parse = |name: &str, value: &str| {

@@ -59,7 +59,7 @@ fn main() -> Result<()> {
         mode: args.mode.into(),
         cw_pitch: args.cw_pitch,
         wfm_deemphasis_us: args.deemphasis_us,
-        squelch: args.squelch,
+        squelch: [args.squelch;6],
         ..Settings::default()
     };
     if let Some(width) = args.filter {

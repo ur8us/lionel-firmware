@@ -6,7 +6,9 @@
 pub const NOMINAL_DIVIDER: f64 = 3125.0;
 const LIMIT_PPM: f64 = 275.0;
 
-pub const SPEAKER_CAPACITY: usize = 2048;
+pub const SPEAKER_CAPACITY: usize = 4096;
+/// Extra PCM reserve absorbs UI/control jitter without resetting the DAC.
+pub const SPEAKER_RESERVE_MS:u32=20;
 
 /// FIFO between receiver samples and the codec-clocked DMA task.
 pub struct SpeakerQueue {

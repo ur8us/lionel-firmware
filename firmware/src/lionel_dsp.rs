@@ -1,11 +1,15 @@
 //! Receiver demodulators and anti-aliasing audio filters.
 
 const INPUT_RATE: f32 = 480_000.0;
+const DISCRIMINATOR_RATE: f32 = INPUT_RATE / 2.0;
 const AUDIO_RATE: f32 = 48_000.0;
-const WIDE_TAPS: usize = 201;
-const USB_TAPS: usize = 129;
+// Blackman transition reaches its stopband before the 48/12 kHz Nyquist
+// limits, without spending cycles on a much longer redundant stopband.
+const WIDE_TAPS: usize = 81;
+const USB_TAPS: usize = 97;
 
 /// Fast phase angle with a bounded polynomial over the reduced interval.
+#[inline(always)]
 fn phase_angle(y: f32, x: f32) -> f32 {
     if x == 0.0 && y == 0.0 {
         return 0.0;
@@ -31,6 +35,10 @@ fn phase_angle(y: f32, x: f32) -> f32 {
 
 /// Construct Astra's sideband filter for the selected Lionel passband.
 pub fn sideband(settings: &crate::lionel::Settings) -> Option<crate::dsp::Demodulator> {
+    sideband_settings(settings).map(crate::dsp::Demodulator::new)
+}
+
+fn sideband_settings(settings: &crate::lionel::Settings) -> Option<crate::astra::Settings> {
     let mode = match settings.mode {
         crate::lionel::Mode::Lsb => crate::cat::Mode::Lsb,
         crate::lionel::Mode::Usb => crate::cat::Mode::Usb,
@@ -40,13 +48,13 @@ pub fn sideband(settings: &crate::lionel::Settings) -> Option<crate::dsp::Demodu
     if !settings.mode.filters().contains(&width) {
         return None;
     }
-    Some(crate::dsp::Demodulator::new(crate::astra::Settings {
+    Some(crate::astra::Settings {
         mode,
         low: 300,
         high: 300 + width,
         offset: 0,
         ..crate::astra::Settings::default()
-    }))
+    })
 }
 
 /// A single pair of audio samples generated from one input I/Q frame.
@@ -59,8 +67,26 @@ pub struct AudioFrame {
     pub decoder: Option<i16>,
 }
 
-pub enum ReceiveDsp {
-    Sideband(crate::dsp::Demodulator),
+#[derive(Default, Debug, PartialEq)]
+pub struct BlockAudio {
+    pub speaker: usize,
+    pub usb: usize,
+    pub power: u32,
+    pub speaker_full_scale: u32,
+    pub usb_full_scale: u32,
+}
+
+pub struct ReceiveDsp {
+    active: ActiveDsp,
+    sideband: crate::dsp::Sideband,
+    gate_threshold:f32,
+    gate_power:f32,
+    gate_gain:f32,
+    gate_open:bool,
+}
+
+enum ActiveDsp {
+    Sideband,
     Cw(Cw),
     Am(Am),
     Nfm(Nfm),
@@ -68,42 +94,152 @@ pub enum ReceiveDsp {
 }
 
 impl ReceiveDsp {
+    pub const fn idle() -> Self {
+        Self {
+            active: ActiveDsp::Sideband,
+            sideband: crate::dsp::Sideband::empty(),
+            gate_threshold:0.0,gate_power:0.0,gate_gain:1.0,gate_open:true,
+        }
+    }
+
     pub fn new(settings: &crate::lionel::Settings) -> Option<Self> {
+        let mut dsp = Self::idle();
+        dsp.configure(settings).then_some(dsp)
+    }
+
+    // Keep retune temporaries out of the async task's polling stack. SSB and
+    // synchronous AM share one channel filter and configure its state in place.
+    #[inline(never)]
+    pub fn configure(&mut self, settings: &crate::lionel::Settings) -> bool {
+        use crate::lionel::AmDetector;
         use crate::lionel::Mode;
-        match settings.mode {
-            Mode::Lsb | Mode::Usb => sideband(settings).map(Self::Sideband),
-            Mode::Cw => Cw::new(settings.filter(), settings.cw_pitch).map(Self::Cw),
-            Mode::Am => Am::new(settings.filter()).map(Self::Am),
+        let active = match settings.mode {
+            Mode::Lsb | Mode::Usb => sideband_settings(settings).map(|config| {
+                self.sideband
+                    .configure(config.mode, config.low, config.high);
+                ActiveDsp::Sideband
+            }),
+            Mode::Cw => Cw::new(settings.filter(), settings.cw_pitch).map(ActiveDsp::Cw),
+            Mode::Am => Am::with_detector(settings.filter(), settings.am_detector).map(|am| {
+                let side = match settings.am_detector {
+                    AmDetector::SyncUsb => Some(crate::cat::Mode::Usb),
+                    AmDetector::SyncLsb => Some(crate::cat::Mode::Lsb),
+                    AmDetector::Envelope | AmDetector::Sync => None,
+                };
+                if let Some(mode) = side {
+                    self.sideband.configure(mode, 300, settings.filter());
+                }
+                ActiveDsp::Am(am)
+            }),
             Mode::Nfm => {
-                Nfm::new(settings.filter(), f32::from(settings.squelch) / 100.0).map(Self::Nfm)
+                Nfm::new(settings.filter(), f32::from(settings.effective_squelch()) / 100.0).map(ActiveDsp::Nfm)
             }
             Mode::Wfm => Wfm::with_squelch(
                 settings.filter(),
                 settings.wfm_deemphasis_us,
-                f32::from(settings.squelch) / 100.0,
+                f32::from(settings.effective_squelch()) / 100.0,
             )
-            .map(Self::Wfm),
+            .map(ActiveDsp::Wfm),
+        };
+        if let Some(active) = active {
+            self.active = active;
+            self.gate_power=0.0;
+            self.set_squelch(settings.effective_squelch());
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn set_squelch(&mut self, percent:u8) {
+        let threshold=f32::from(percent.min(100))/100.0;
+        self.gate_threshold=threshold*threshold;
+        if threshold==0.0 {self.gate_open=true;self.gate_gain=1.0;}
+        match &mut self.active {
+            ActiveDsp::Wfm(w) => { w.squelch_threshold=threshold*threshold; if threshold==0.0 { w.squelch_open=true; } }
+            ActiveDsp::Nfm(n) => { n.threshold=threshold; if threshold==0.0 { n.open=true; } }
+            _=>{}
+        }
+    }
+
+    /// Actual gating decision, independent of the user's enabled flag.
+    pub fn squelch_closed(&self)->bool {
+        match &self.active {
+            ActiveDsp::Wfm(w)=>w.squelch_threshold>0.0 && !w.squelch_open,
+            ActiveDsp::Nfm(n)=>n.threshold>0.0 && !n.open,
+            _=>self.gate_threshold>0.0 && !self.gate_open,
+        }
+    }
+
+    pub fn fm_seek_measurement(&self) -> Option<(u32, i32)> {
+        if let ActiveDsp::Wfm(wfm) = &self.active {
+            Some(((wfm.seek_noise * 1000.0).max(0.0) as u32, (wfm.seek_dc * 1000.0) as i32))
+        } else { None }
+    }
+    pub fn set_fm_seek_enabled(&mut self, enabled: bool) {
+        if let ActiveDsp::Wfm(wfm) = &mut self.active { wfm.seek_enabled = enabled; }
+    }
+    pub fn reset_fm_seek_measurement(&mut self) {
+        if let ActiveDsp::Wfm(wfm) = &mut self.active {
+            wfm.seek_noise = 4.0;
+            wfm.seek_dc = 2.0;
+        }
+    }
+
+    /// Batch the high-rate WFM path without a mode dispatch and large
+    /// per-sample call frame for each of the 480,000 input frames per second.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+    pub fn process_audio_block(
+        &mut self,
+        input: &[(i16, i16)],
+        speaker: &mut [i16],
+        usb: &mut [i16],
+    ) -> BlockAudio {
+        assert!(speaker.len() >= input.len() && usb.len() >= input.len());
+        let mut result = BlockAudio::default();
+        if let ActiveDsp::Wfm(wfm) = &mut self.active {
+            for &(i, q) in input {
+                let (a, b) = wfm.process(i, q);
+                result.store(i, q, a.map(pcm), b.map(pcm), speaker, usb);
+            }
+        } else {
+            for &(i, q) in input {
+                let audio = self.process(i, q);
+                result.store(i, q, audio.speaker, audio.usb, speaker, usb);
+            }
+        }
+        result
     }
 
     pub fn process(&mut self, i: i16, q: i16) -> AudioFrame {
         self.process_for_decoder(i, q, false)
     }
     /// Selects an auxiliary signal without altering speaker or USB output.
+    // Keep the high-rate discriminator/filter loop in internal SRAM. Its
+    // execution time must not depend on LCD code evicting XIP cache lines.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
     pub fn process_for_decoder(&mut self, i: i16, q: i16, enabled: bool) -> AudioFrame {
-        fn pcm(value: f32) -> i16 {
-            (value * 32767.0).clamp(-32768.0, 32767.0) as i16
+        let gate_needed=self.gate_threshold>0.0 && !matches!(self.active,ActiveDsp::Wfm(_)|ActiveDsp::Nfm(_));
+        if gate_needed {
+            let i=f32::from(i)/32768.0;let q=f32::from(q)/32768.0;
+            self.gate_power+=0.001*((i*i+q*q)-self.gate_power);
+            let threshold=self.gate_threshold*if self.gate_open {0.64} else {1.0};
+            self.gate_open=self.gate_power>=threshold;
+            self.gate_gain+=0.01*((if self.gate_open {1.0} else {0.0})-self.gate_gain);
         }
-        match self {
-            Self::Am(decoder) => {
-                let (audio, envelope) = decoder.process_with_envelope(i, q);
+        let mut frame=match &mut self.active {
+            ActiveDsp::Am(decoder) => {
+                let (audio, envelope) =
+                    decoder.process_with_sideband(i, q, Some(&mut self.sideband));
                 AudioFrame {
                     speaker: audio.map(pcm),
                     usb: audio.map(pcm),
                     decoder: if enabled { envelope.map(pcm) } else { None },
                 }
             }
-            Self::Wfm(decoder) => {
+            ActiveDsp::Wfm(decoder) => {
                 let (speaker, usb, mpx) = decoder.process_with_multiplex(i, q, enabled);
                 AudioFrame {
                     speaker: speaker.map(pcm),
@@ -113,9 +249,12 @@ impl ReceiveDsp {
             }
             other => {
                 let audio = match other {
-                    Self::Sideband(d) => d.process_24k(f32::from(i), f32::from(q)),
-                    Self::Cw(d) => Some(pcm(d.process(i, q))),
-                    Self::Nfm(d) => d.process(i, q).map(pcm),
+                    ActiveDsp::Sideband => self
+                        .sideband
+                        .process(f32::from(i), f32::from(q))
+                        .map(|v| v.clamp(-32768., 32767.) as i16),
+                    ActiveDsp::Cw(d) => Some(pcm(d.process(i, q))),
+                    ActiveDsp::Nfm(d) => d.process(i, q).map(pcm),
                     _ => unreachable!(),
                 };
                 AudioFrame {
@@ -124,6 +263,41 @@ impl ReceiveDsp {
                     decoder: if enabled { audio } else { None },
                 }
             }
+        };
+        if gate_needed {
+            frame.speaker=frame.speaker.map(|v|(f32::from(v)*self.gate_gain) as i16);
+            frame.usb=frame.usb.map(|v|(f32::from(v)*self.gate_gain) as i16);
+        }
+        frame
+    }
+}
+
+fn pcm(value: f32) -> i16 {
+    (value * 32767.0).clamp(-32768.0, 32767.0) as i16
+}
+impl BlockAudio {
+    #[inline(always)]
+    fn store(
+        &mut self,
+        i: i16,
+        q: i16,
+        a: Option<i16>,
+        b: Option<i16>,
+        speaker: &mut [i16],
+        usb: &mut [i16],
+    ) {
+        let i = i32::from(i) >> 8;
+        let q = i32::from(q) >> 8;
+        self.power += (i * i + q * q) as u32;
+        if let Some(sample) = a {
+            self.speaker_full_scale += u32::from(sample == i16::MIN || sample == i16::MAX);
+            speaker[self.speaker] = sample;
+            self.speaker += 1;
+        }
+        if let Some(sample) = b {
+            self.usb_full_scale += u32::from(sample == i16::MIN || sample == i16::MAX);
+            usb[self.usb] = sample;
+            self.usb += 1;
         }
     }
 }
@@ -153,7 +327,9 @@ fn lowpass<const N: usize>(cutoff: f32, rate: f32) -> [f32; N] {
 
 struct Fir<const N: usize> {
     coefficients: [f32; N],
-    samples: [f32; N],
+    // Mirrored history makes each convolution contiguous across ring wrap.
+    // Keep boundary checks out of the per-tap loop at broadcast-FM rates.
+    samples: [[f32; N]; 2],
     next: usize,
 }
 
@@ -161,53 +337,51 @@ impl<const N: usize> Fir<N> {
     fn new(cutoff: f32, rate: f32) -> Self {
         Self {
             coefficients: lowpass(cutoff, rate),
-            samples: [0.0; N],
+            samples: [[0.0; N]; 2],
             next: 0,
         }
     }
 
     fn push(&mut self, value: f32) {
-        self.samples[self.next] = value;
-        self.next = (self.next + 1) % N;
+        self.samples[0][self.next] = value;
+        self.samples[1][self.next] = value;
+        self.next += 1;
+        if self.next == N {
+            self.next = 0;
+        }
     }
 
     fn output(&self) -> f32 {
-        let mut sum = 0.0;
-        let mut newest = if self.next == 0 { N - 1 } else { self.next - 1 };
-        let mut oldest = self.next;
-        let mut offset = 0;
-        while offset < N / 2 {
-            // Process contiguous spans on either side of the ring. This
-            // moves both wrap decisions out of the per-tap inner loop.
-            let count = (N / 2 - offset).min(N - oldest).min(newest + 1);
-            let older = &self.samples[oldest..oldest + count];
-            let newer = &self.samples[newest + 1 - count..=newest];
-            for ((old, new), coefficient) in older
-                .iter()
-                .zip(newer.iter().rev())
-                .zip(&self.coefficients[offset..offset + count])
-            {
-                sum += coefficient * (new + old);
-            }
-            offset += count;
-            oldest += count;
-            if oldest == N {
-                oldest = 0;
-            }
-            newest = if newest + 1 == count {
-                N - 1
-            } else {
-                newest - count
-            };
-        }
+        let samples = &self.samples.as_flattened()[self.next..self.next + N];
+        let mut sum = symmetric_dot(samples, &self.coefficients);
         if N % 2 != 0 {
-            sum += self.coefficients[N / 2] * self.samples[newest];
+            sum += self.coefficients[N / 2] * samples[N / 2];
         }
         sum
     }
 }
 
+/// A shared loop with a runtime length avoids LLVM's large constant-length
+/// unrolls, which spilled many history addresses to the Cortex-M33 stack.
+#[inline(never)]
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+fn symmetric_dot(samples: &[f32], coefficients: &[f32]) -> f32 {
+    let count = core::hint::black_box(samples.len() / 2);
+    let mut sum = 0.0;
+    for ((older, newer), coefficient) in samples[..count]
+        .iter()
+        .zip(samples[samples.len() - count..].iter().rev())
+        .zip(coefficients[..count].iter())
+    {
+        sum += coefficient * (newer + older);
+    }
+    sum
+}
+
 pub struct Wfm {
+    iq_first: (i16, i16),
+    iq_half: bool,
+    held_phase: f32,
     previous: Option<(f32, f32)>,
     wide: Fir<WIDE_TAPS>,
     usb: Fir<USB_TAPS>,
@@ -226,6 +400,10 @@ pub struct Wfm {
     squelch_power: f32,
     squelch_threshold: f32,
     squelch_open: bool,
+    seek_enabled: bool,
+    seek_previous: f32,
+    seek_noise: f32,
+    seek_dc: f32,
 }
 
 impl Wfm {
@@ -248,8 +426,11 @@ impl Wfm {
         let pilot_gain =
             (1.0 - 2.0 * RADIUS * pilot_cos + RADIUS * RADIUS) / (2.0 - 2.0 * pilot_cos);
         Some(Self {
+            iq_first: (0, 0),
+            iq_half: false,
+            held_phase: 0.0,
             previous: None,
-            wide: Fir::new(f32::from(cutoff), INPUT_RATE),
+            wide: Fir::new(f32::from(cutoff), DISCRIMINATOR_RATE),
             usb: Fir::new(4500.0, AUDIO_RATE),
             multiplex: Fir::new(68_000.0, INPUT_RATE),
             multiplex_phase: 0,
@@ -266,57 +447,78 @@ impl Wfm {
             squelch_power: 0.0,
             squelch_threshold: threshold * threshold,
             squelch_open: threshold == 0.0,
+            seek_enabled: false,
+            seek_previous: 0.0,
+            seek_noise: 4.0,
+            seek_dc: 2.0,
         })
     }
 
     /// Values are normalized to ±1 at ±75 kHz deviation.
+    #[inline(always)]
     pub fn process(&mut self, i: i16, q: i16) -> (Option<f32>, Option<f32>) {
         let (speaker, usb, _) = self.process_with_multiplex(i, q, false);
         (speaker, usb)
     }
     /// 160 ksample/s FM composite, before mono filtering and de-emphasis.
+    #[inline(always)]
     pub fn process_with_multiplex(
         &mut self,
         i: i16,
         q: i16,
         enabled: bool,
     ) -> (Option<f32>, Option<f32>, Option<f32>) {
-        let current = (f32::from(i), f32::from(q));
-        let phase = match self.previous.replace(current) {
+        self.iq_half = !self.iq_half;
+        if self.iq_half {
+            self.iq_first = (i, q);
+            let multiplex = if enabled { self.multiplex_sample() } else { None };
+            return (None, None, multiplex);
+        }
+
+        // The RF channel fits in 240 ksps complex I/Q. The discriminator
+        // already operates on pairs. Run the mono FIR at that actual rate
+        // instead of filtering duplicated phase samples at 480 ksps. The
+        // 81-tap kernel spans the same time as the former 161-tap kernel.
+        let averaged = (
+            (i32::from(self.iq_first.0) + i32::from(i)) as f32 * 0.5,
+            (i32::from(self.iq_first.1) + i32::from(q)) as f32 * 0.5,
+        );
+        let phase = match self.previous.replace(averaged) {
             Some((previous_i, previous_q)) => {
-                let real = previous_i * current.0 + previous_q * current.1;
-                let imaginary = previous_i * current.1 - previous_q * current.0;
-                phase_angle(imaginary, real) * INPUT_RATE / (2.0 * core::f32::consts::PI * 75_000.0)
+                let real = previous_i * averaged.0 + previous_q * averaged.1;
+                let imaginary = previous_i * averaged.1 - previous_q * averaged.0;
+                phase_angle(imaginary, real)
+                    * (DISCRIMINATOR_RATE / (2.0 * core::f32::consts::PI * 75_000.0))
             }
             None => 0.0,
         };
+        self.held_phase = phase;
         // Sample signal power at 48 kHz to avoid a square root at the 480 kHz
         // input rate. The squared closing threshold represents 80% amplitude.
         if self.wide_phase == 0 {
-            let power = (current.0 * current.0 + current.1 * current.1) / (32768.0 * 32768.0);
-            self.squelch_power += 0.001 * (power - self.squelch_power);
-            let threshold = if self.squelch_open {
-                self.squelch_threshold * 0.64
-            } else {
-                self.squelch_threshold
-            };
-            self.squelch_open = self.squelch_power >= threshold;
-        }
-        let mpx = if enabled {
-            self.multiplex.push(phase);
-            self.multiplex_phase += 1;
-            if self.multiplex_phase == 3 {
-                self.multiplex_phase = 0;
-                Some(self.multiplex.output())
-            } else {
-                None
+            if self.seek_enabled {
+                let difference = phase - self.seek_previous;
+                self.seek_previous = phase;
+                self.seek_noise += 0.002 * (difference * difference - self.seek_noise);
+                self.seek_dc += 0.001 * (phase - self.seek_dc);
             }
-        } else {
-            None
-        };
+            if self.squelch_threshold > 0.0 {
+                let i = f32::from(i);
+                let q = f32::from(q);
+                let power = (i * i + q * q) / (32768.0 * 32768.0);
+                self.squelch_power += 0.001 * (power - self.squelch_power);
+                let threshold = if self.squelch_open {
+                    self.squelch_threshold * 0.64
+                } else {
+                    self.squelch_threshold
+                };
+                self.squelch_open = self.squelch_power >= threshold;
+            }
+        }
+        let mpx = if enabled { self.multiplex_sample() } else { None };
         self.wide.push(if self.squelch_open { phase } else { 0.0 });
         self.wide_phase += 1;
-        if self.wide_phase < 10 {
+        if self.wide_phase < 5 {
             return (None, None, mpx);
         }
         self.wide_phase = 0;
@@ -336,12 +538,27 @@ impl Wfm {
         self.usb_phase += 1;
         let usb = if self.usb_phase == 4 {
             self.usb_phase = 0;
-            Some(self.usb.output())
+            let out = self.usb.output();
+            Some(out)
         } else {
             None
         };
         (Some(self.deemphasis), usb, mpx)
     }
+
+    // Preserve the optional RDS decoder's original 160 ksps cadence and
+    // filter, including the held phase on the first tick of each pair.
+    #[inline(always)]
+    fn multiplex_sample(&mut self) -> Option<f32> {
+        self.multiplex.push(self.held_phase);
+        self.multiplex_phase += 1;
+        if self.multiplex_phase != 3 {
+            return None;
+        }
+        self.multiplex_phase = 0;
+        Some(self.multiplex.output())
+    }
+
 }
 
 /// AM envelope demodulation from 24 ksps I/Q to 12 ksps audio.
@@ -351,10 +568,15 @@ pub struct Am {
     audio: Fir<81>,
     carrier: f32,
     phase: bool,
+    sync: Option<AmSync>,
 }
 
 impl Am {
     pub fn new(cutoff: u16) -> Option<Self> {
+        Self::with_detector(cutoff, crate::lionel::AmDetector::Envelope)
+    }
+
+    fn with_detector(cutoff: u16, mode: crate::lionel::AmDetector) -> Option<Self> {
         if ![2500, 3500, 4500].contains(&cutoff) {
             return None;
         }
@@ -364,24 +586,117 @@ impl Am {
             audio: Fir::new(f32::from(cutoff), 24_000.0),
             carrier: 0.0,
             phase: false,
+            sync: AmSync::new(mode, cutoff),
         })
     }
 
     pub fn process(&mut self, i: i16, q: i16) -> Option<f32> {
         self.process_with_envelope(i, q).0
     }
+
     pub fn process_with_envelope(&mut self, i: i16, q: i16) -> (Option<f32>, Option<f32>) {
+        self.process_with_sideband(i, q, None)
+    }
+
+    fn process_with_sideband(
+        &mut self,
+        i: i16,
+        q: i16,
+        sideband: Option<&mut crate::dsp::Sideband>,
+    ) -> (Option<f32>, Option<f32>) {
         self.i.push(f32::from(i) / 32768.0);
         self.q.push(f32::from(q) / 32768.0);
         let (i, q) = (self.i.output(), self.q.output());
         let envelope = libm::sqrtf(i * i + q * q);
         self.carrier += 0.001 * (envelope - self.carrier);
         self.audio.push(envelope - self.carrier);
+        let coherent = self
+            .sync
+            .as_mut()
+            .and_then(|sync| sync.push(i, q, sideband));
         self.phase = !self.phase;
         if self.phase {
             (None, None)
         } else {
-            (Some(self.audio.output()), Some(envelope))
+            let envelope_audio = self.audio.output();
+            let audio = if let Some((sample, mix)) = coherent {
+                envelope_audio + mix * (sample - envelope_audio)
+            } else {
+                envelope_audio
+            };
+            (Some(audio), Some(envelope))
+        }
+    }
+}
+
+struct AmSync {
+    osc_i: f32,
+    osc_q: f32,
+    frequency: f32,
+    quality: f32,
+    mix: f32,
+    carrier: f32,
+    phase: bool,
+    audio: Fir<61>,
+    use_sideband: bool,
+}
+
+impl AmSync {
+    fn new(mode: crate::lionel::AmDetector, cutoff: u16) -> Option<Self> {
+        use crate::lionel::AmDetector;
+        if mode == AmDetector::Envelope {
+            return None;
+        }
+        Some(Self {
+            osc_i: 1.0,
+            osc_q: 0.0,
+            frequency: 0.0,
+            quality: 0.0,
+            mix: 0.0,
+            carrier: 0.0,
+            phase: false,
+            audio: Fir::new(f32::from(cutoff), 24_000.0),
+            use_sideband: matches!(mode, AmDetector::SyncUsb | AmDetector::SyncLsb),
+        })
+    }
+
+    fn push(
+        &mut self,
+        i: f32,
+        q: f32,
+        sideband: Option<&mut crate::dsp::Sideband>,
+    ) -> Option<(f32, f32)> {
+        let re = i * self.osc_i + q * self.osc_q;
+        let im = q * self.osc_i - i * self.osc_q;
+        let error = phase_angle(im, re);
+        if re * re + im * im > 1e-8 {
+            self.frequency = (self.frequency + 0.000_012 * error).clamp(-0.11, 0.11);
+        }
+        let step = (self.frequency + 0.009 * error).clamp(-0.14, 0.14);
+        let cosine = 1.0 - 0.5 * step * step;
+        let sine = step * (1.0 - step * step / 6.0);
+        let next_i = self.osc_i * cosine - self.osc_q * sine;
+        let next_q = self.osc_i * sine + self.osc_q * cosine;
+        let norm = 1.5 - 0.5 * (next_i * next_i + next_q * next_q);
+        self.osc_i = next_i * norm;
+        self.osc_q = next_q * norm;
+
+        let good = re * re + im * im > 1e-8 && error.abs() < 0.8;
+        self.quality += 0.0008 * (f32::from(u8::from(good)) - self.quality);
+        let locked = self.quality > 0.72;
+        self.mix += 0.001 * (f32::from(u8::from(locked)) - self.mix);
+        self.carrier += 0.001 * (re - self.carrier);
+        let ac = re - self.carrier;
+        if self.use_sideband {
+            let sample = sideband?.process(ac * 65536.0, im * 65536.0)?;
+            Some((
+                f32::from(sample.clamp(-32768., 32767.) as i16) / 32768.0,
+                self.mix,
+            ))
+        } else {
+            self.audio.push(ac);
+            self.phase = !self.phase;
+            (!self.phase).then(|| (self.audio.output(), self.mix))
         }
     }
 }
@@ -489,6 +804,196 @@ impl Cw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wfm_search_distinguishes_centered_fm_offset_and_noise() {
+        fn measure(offset: f32, noise: bool) -> (u32, i32) {
+            let mut w = Wfm::new(12000, 50).unwrap();
+            w.seek_enabled = true;
+            let mut phase = 0.0f32;
+            let mut random = 12345u32;
+            for n in 0..120_000 {
+                random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+                let (i, q) = if noise { (random as i16, (random >> 16) as i16) } else {
+                    let modulation = 50_000.0 * libm::sinf(2.0 * core::f32::consts::PI * 1000.0 * n as f32 / INPUT_RATE);
+                    phase += 2.0 * core::f32::consts::PI * (offset + modulation) / INPUT_RATE;
+                    ((16000.0 * libm::cosf(phase)) as i16, (16000.0 * libm::sinf(phase)) as i16)
+                };
+                w.process(i, q);
+            }
+            ((w.seek_noise * 1000.0) as u32, (w.seek_dc * 1000.0) as i32)
+        }
+        let (noise, dc) = measure(0.0, false);
+        assert!(noise < 150 && dc.abs() < 320, "{noise} {dc}");
+        assert!(measure(50_000.0, false).1.abs() > 320);
+        assert!(measure(0.0, true).0 >= 150);
+    }
+
+    #[test]
+    fn wfm_discriminator_does_not_wrap_at_broadcast_deviation() {
+        for hz in [-90_000.0, -75_000.0, 75_000.0, 90_000.0] {
+            let mut fm = Wfm::new(15_000, 50).unwrap();
+            let (mut phase, mut sum, mut count) = (0.0_f64, 0.0_f64, 0);
+            for n in 0..48_000 {
+                phase += 2.0 * core::f64::consts::PI * hz / 480_000.0;
+                let (audio, _) = fm.process(
+                    (16_000.0 * libm::cos(phase)) as i16,
+                    (16_000.0 * libm::sin(phase)) as i16,
+                );
+                if n >= 24_000
+                    && let Some(audio) = audio
+                {
+                    sum += f64::from(audio);
+                    count += 1;
+                }
+            }
+            assert!((sum / f64::from(count) - hz / 75_000.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn fm_audio_filters_reject_alias_bands_by_seventy_db() {
+        fn response<const N: usize>(rate: f32, cutoff: f32, first: u32, step: u32) {
+            let taps = lowpass::<N>(cutoff, rate);
+            for hz in (first..=(rate as u32 / 2)).step_by(step as usize) {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, &tap) in taps.iter().enumerate() {
+                    let angle = 2.0 * core::f32::consts::PI * hz as f32 * n as f32 / rate;
+                    re += tap * libm::cosf(angle);
+                    im += tap * libm::sinf(angle);
+                }
+                assert!(re * re + im * im < 1e-7, "{rate} Hz, {hz} Hz alias");
+            }
+        }
+        for cutoff in [8_000.0, 12_000.0, 15_000.0] {
+            response::<WIDE_TAPS>(DISCRIMINATOR_RATE, cutoff, 33_000, 250);
+        }
+        response::<USB_TAPS>(AUDIO_RATE, 4500.0, 6000, 50);
+    }
+
+    #[test]
+    fn audio_blocks_match_scalar_processing_in_every_mode() {
+        use crate::lionel::{Mode, Settings};
+        for mode in [
+            Mode::Lsb,
+            Mode::Usb,
+            Mode::Cw,
+            Mode::Am,
+            Mode::Nfm,
+            Mode::Wfm,
+        ] {
+            let settings = Settings {
+                mode,
+                squelch: [0;6],
+                ..Settings::default()
+            };
+            let mut batch = ReceiveDsp::new(&settings).unwrap();
+            let mut scalar = ReceiveDsp::new(&settings).unwrap();
+            let mut sample_index = 0;
+            for n in 0..32 {
+                let count = [31, 64, 256, 17][n % 4];
+                let mut iq = [(0i16, 0i16); 256];
+                for sample in &mut iq[..count] {
+                    let phase = 0.13 * sample_index as f64;
+                    *sample = (
+                        (10000.0 * libm::cos(phase)) as i16,
+                        (10000.0 * libm::sin(phase)) as i16,
+                    );
+                    sample_index += 1;
+                }
+                let (mut a, mut b) = ([0; 256], [0; 256]);
+                let result = batch.process_audio_block(&iq[..count], &mut a, &mut b);
+                let (mut na, mut nb, mut power) = (0, 0, 0);
+                for &(i, q) in &iq[..count] {
+                    let frame = scalar.process(i, q);
+                    if let Some(sample) = frame.speaker {
+                        assert!(
+                            (i32::from(sample) - i32::from(a[na])).abs() <= 1,
+                            "{mode:?}"
+                        );
+                        na += 1;
+                    }
+                    if let Some(sample) = frame.usb {
+                        assert!(
+                            (i32::from(sample) - i32::from(b[nb])).abs() <= 1,
+                            "{mode:?}"
+                        );
+                        nb += 1;
+                    }
+                    let i = i32::from(i) >> 8;
+                    let q = i32::from(q) >> 8;
+                    power += (i * i + q * q) as u32;
+                }
+                assert_eq!((result.speaker, result.usb, result.power), (na, nb, power));
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_fir_matches_convolution_across_ring_wrap() {
+        fn check<const N: usize>() {
+            let mut fir = Fir::<N>::new(4_500.0, 48_000.0);
+            let mut history = [0.0f32; N];
+            for n in 0..N * 5 {
+                let sample = ((n * 37 % 257) as f32 - 128.0) / 128.0;
+                history.rotate_left(1);
+                history[N - 1] = sample;
+                fir.push(sample);
+                let expected: f32 = history
+                    .iter()
+                    .rev()
+                    .zip(fir.coefficients.iter())
+                    .map(|(sample, coefficient)| sample * coefficient)
+                    .sum();
+                assert!((fir.output() - expected).abs() < 2e-6, "N={N}, n={n}");
+            }
+        }
+        check::<3>();
+        check::<8>();
+        check::<65>();
+        check::<129>();
+        check::<201>();
+    }
+
+    #[test]
+    fn synchronous_am_tracks_carrier_and_selects_either_sideband() {
+        use crate::lionel::{AmDetector, Mode, Settings};
+        for mode in [AmDetector::Sync, AmDetector::SyncUsb, AmDetector::SyncLsb] {
+            let mut decoder = ReceiveDsp::new(&Settings {
+                am_detector: mode,
+                mode: Mode::Am,
+                ..Settings::default()
+            })
+            .unwrap();
+            let mut result = [0.0f64; 2];
+            let tones = [900.0, 1300.0];
+            let tau = core::f64::consts::TAU;
+            for index in 0..30_000 {
+                let t = index as f64 / 24_000.0;
+                let mut i = 0.0;
+                let mut q = 0.0;
+                for (amplitude, hz) in [(8500.0, 67.0), (2400.0, 967.0), (2400.0, -1233.0)] {
+                    let phase = tau * hz * t;
+                    i += amplitude * libm::cos(phase);
+                    q += amplitude * libm::sin(phase);
+                }
+                if let Some(y) = decoder.process(i as i16, q as i16).speaker
+                    && index >= 18_000
+                {
+                    for (sum, tone) in result.iter_mut().zip(tones) {
+                        *sum += f64::from(y) * libm::cos(tau * tone * t);
+                    }
+                }
+            }
+            let [usb, lsb] = result.map(f64::abs);
+            match mode {
+                AmDetector::Sync => assert!(usb.min(lsb) > 300_000.0, "{result:?}"),
+                AmDetector::SyncUsb => assert!(usb > 300_000.0 && usb > lsb * 10.0, "{result:?}"),
+                AmDetector::SyncLsb => assert!(lsb > 300_000.0 && lsb > usb * 10.0, "{result:?}"),
+                AmDetector::Envelope => unreachable!(),
+            }
+        }
+    }
 
     #[test]
     fn phase_approximation_matches_reference_in_all_quadrants() {
@@ -654,7 +1159,7 @@ mod tests {
     fn nfm_squelch_hysteresis_is_repeatable_on_both_audio_paths() {
         let settings = crate::lionel::Settings {
             mode: crate::lionel::Mode::Nfm,
-            squelch: 25,
+            squelch: [25;6],
             ..crate::lionel::Settings::default()
         };
         let mut decoder = ReceiveDsp::new(&settings).unwrap();
@@ -696,7 +1201,7 @@ mod tests {
     fn wfm_squelch_hysteresis_gates_both_audio_outputs() {
         let settings = crate::lionel::Settings {
             mode: crate::lionel::Mode::Wfm,
-            squelch: 25,
+            squelch: [25;6],
             ..crate::lionel::Settings::default()
         };
         let mut decoder = ReceiveDsp::new(&settings).unwrap();
@@ -731,6 +1236,68 @@ mod tests {
                     "{amplitude}: {speaker_energy}, {usb_energy}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn live_squelch_changes_keep_both_audio_clocks_running() {
+        for (mode, rate, deviation) in [
+            (crate::lionel::Mode::Nfm,48_000_u32,1_000.0),
+            (crate::lionel::Mode::Wfm,480_000_u32,30_000.0),
+        ] {
+            let settings=crate::lionel::Settings { mode, squelch: [100;6], ..crate::lionel::Settings::default() };
+            let mut decoder=ReceiveDsp::new(&settings).unwrap();
+            let mut reference=ReceiveDsp::new(&settings).unwrap();
+            let mut phase=0.0_f64;
+            let mut energies=[0.0_f64;2];
+            for n in 0..rate/2 {
+                if n==rate/4 { decoder.set_squelch(0); }
+                let modulation=libm::sin(2.0*core::f64::consts::PI*1000.0*f64::from(n)/f64::from(rate));
+                phase+=2.0*core::f64::consts::PI*deviation*modulation/f64::from(rate);
+                let (i,q)=((10_000.0*libm::cos(phase)) as i16,(10_000.0*libm::sin(phase)) as i16);
+                let frame=decoder.process(i,q); let unchanged=reference.process(i,q);
+                assert_eq!(frame.speaker.is_some(),unchanged.speaker.is_some());
+                assert_eq!(frame.usb.is_some(),unchanged.usb.is_some());
+                if n% (rate/4)>rate/8 { energies[usize::from(n>=rate/4)]+=f64::from(frame.speaker.unwrap_or(0)).powi(2); }
+            }
+            assert!(energies[0]<1e5,"closed {mode:?}: {energies:?}");
+            assert!(energies[1]>1e7,"open {mode:?}: {energies:?}");
+        }
+    }
+
+    #[test]
+    fn narrowband_squelch_gates_audio_without_resetting_demodulator_or_cadence() {
+        use crate::lionel::{Mode,Settings};
+        for mode in [Mode::Lsb,Mode::Usb,Mode::Cw,Mode::Am] {
+            let settings=Settings {mode,squelch:[90;6],..Settings::default()};
+            let mut gated=ReceiveDsp::new(&settings).unwrap();
+            let mut open_settings=settings;open_settings.set_squelch_enabled(false);
+            let mut reference=ReceiveDsp::new(&open_settings).unwrap();
+            let rate=mode.profile().iq_rate;
+            let mut closed_energy=0.0_f64;let mut open_energy=0.0_f64;
+            for n in 0..rate/2 {
+                if n==rate/4 {gated.set_squelch(0);}
+                let amplitude=0.2+0.08*libm::sin(2.0*core::f64::consts::PI*1000.0*f64::from(n)/f64::from(rate));
+                let i=(amplitude*32767.0) as i16;
+                let actual=gated.process(i,0);let expected=reference.process(i,0);
+                assert_eq!(actual.speaker.is_some(),expected.speaker.is_some());
+                assert_eq!(actual.usb.is_some(),expected.usb.is_some());
+                if n>=rate/4 {assert_eq!(actual,expected);open_energy+=f64::from(actual.speaker.unwrap_or(0)).powi(2);}
+                else if n>=rate/8 {closed_energy+=f64::from(actual.speaker.unwrap_or(0)).powi(2);}
+            }
+            assert!(closed_energy<1e4,"closed {mode:?}: {closed_energy}");
+            assert!(open_energy>1e5,"open {mode:?}: {open_energy}");
+        }
+    }
+
+    #[test]
+    fn squelch_telemetry_follows_actual_gate_and_unmutes_without_filter_reset() {
+        for mode in [crate::lionel::Mode::Lsb,crate::lionel::Mode::Usb,crate::lionel::Mode::Cw,crate::lionel::Mode::Am,crate::lionel::Mode::Nfm,crate::lionel::Mode::Wfm] {
+            let settings=crate::lionel::Settings {mode,squelch:[80;6],..crate::lionel::Settings::default()};
+            let mut dsp=ReceiveDsp::new(&settings).unwrap();
+            for _ in 0..5000 {dsp.process(0,0);}
+            assert!(dsp.squelch_closed(),"{mode:?}");
+            dsp.set_squelch(0);assert!(!dsp.squelch_closed(),"{mode:?}");
         }
     }
 

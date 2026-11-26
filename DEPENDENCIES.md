@@ -124,6 +124,7 @@ This inventory lists all registry packages in the locked workspace, including ta
 | [libc 0.2.189](https://crates.io/crates/libc/0.2.189) | `MIT OR Apache-2.0` |
 | [libm 0.2.16](https://crates.io/crates/libm/0.2.16) | `MIT` |
 | [libusb1-sys 0.7.0](https://crates.io/crates/libusb1-sys/0.7.0) | `MIT` |
+| [linked_list_allocator 0.10.6](https://crates.io/crates/linked_list_allocator/0.10.6) | `Apache-2.0/MIT` |
 | [litrs 1.0.0](https://crates.io/crates/litrs/1.0.0) | `MIT OR Apache-2.0` |
 | [lock_api 0.4.14](https://crates.io/crates/lock_api/0.4.14) | `MIT OR Apache-2.0` |
 | [log 0.4.34](https://crates.io/crates/log/0.4.34) | `MIT OR Apache-2.0` |
@@ -138,6 +139,7 @@ This inventory lists all registry packages in the locked workspace, including ta
 | [nb 1.1.0](https://crates.io/crates/nb/1.1.0) | `MIT OR Apache-2.0` |
 | [new_debug_unreachable 1.0.6](https://crates.io/crates/new_debug_unreachable/1.0.6) | `MIT` |
 | [nu-ansi-term 0.50.3](https://crates.io/crates/nu-ansi-term/0.50.3) | `MIT` |
+| [num-complex 0.4.6](https://crates.io/crates/num-complex/0.4.6) | `MIT OR Apache-2.0` |
 | [num-traits 0.2.19](https://crates.io/crates/num-traits/0.2.19) | `MIT OR Apache-2.0` |
 | [num_enum 0.7.6](https://crates.io/crates/num_enum/0.7.6) | `BSD-3-Clause OR MIT OR Apache-2.0` |
 | [num_enum_derive 0.7.6](https://crates.io/crates/num_enum_derive/0.7.6) | `BSD-3-Clause OR MIT OR Apache-2.0` |

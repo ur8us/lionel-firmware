@@ -17,7 +17,9 @@ use fixed::{FixedU32, types::extra::U8};
 const DATA: usize = 2;
 const CONTROL: usize = 3;
 const CHANNELS: u32 = (1 << DATA) | (1 << CONTROL);
-const BANK_WORDS: usize = 192;
+// Two 16 ms banks isolate codec timing from normal task scheduling.
+pub const BANK_MS: u32 = 16;
+const BANK_WORDS: usize = (48 * BANK_MS) as usize;
 #[repr(C)]
 struct Bank {
     words: [u32; BANK_WORDS],

@@ -1,4 +1,8 @@
 //! Landscape-to-portrait RGB565 strip buffer for the AXS15231B panel.
+use crate::{
+    lionel::Settings,
+    lionel_ui::{self, Panel, Screen},
+};
 use core::convert::Infallible;
 use embedded_graphics::{
     pixelcolor::{Rgb565, raw::RawU16},
@@ -9,6 +13,106 @@ use embedded_graphics::{
 pub const NATIVE_WIDTH: usize = 172;
 pub const STRIP_ROWS: usize = 8;
 pub const STRIP_BYTES: usize = NATIVE_WIDTH * STRIP_ROWS * 2;
+pub const FRAME_BYTES: usize = NATIVE_WIDTH * 640 * 2;
+
+/// Complete RGB565 image in the LCD's native row order, ready for DMA.
+pub struct Frame {
+    pixels: [u8; FRAME_BYTES],
+    orientation: u8,
+    clip: Option<Rectangle>,
+}
+
+impl Frame {
+    pub const fn new() -> Self {
+        Self { pixels: [0; FRAME_BYTES], orientation: 0, clip: None }
+    }
+
+    pub fn set_orientation(&mut self, orientation: u8) {
+        self.orientation = orientation.min(3);
+    }
+
+    /// Restrict painting to a native row interval while retaining full logical
+    /// dimensions, so layouts and text positions remain unchanged.
+    pub fn set_native_rows(&mut self, rows: core::ops::Range<usize>) {
+        let start = rows.start.min(640) as i32;
+        let end = rows.end.min(640).max(rows.start.min(640)) as i32;
+        let (origin, size) = match self.orientation {
+            1 => (Point::new(0, start), Size::new(172, (end - start) as u32)),
+            2 => (Point::new(start, 0), Size::new((end - start) as u32, 172)),
+            3 => (Point::new(0, 640 - end), Size::new(172, (end - start) as u32)),
+            _ => (Point::new(640 - end, 0), Size::new((end - start) as u32, 172)),
+        };
+        self.clip = Some(Rectangle::new(origin, size));
+    }
+
+    fn paint_bounds(&self) -> Rectangle {
+        self.clip.map_or(self.bounding_box(), |clip| self.bounding_box().intersection(&clip))
+    }
+
+    pub fn pixels(&self) -> &[u8; FRAME_BYTES] {
+        &self.pixels
+    }
+
+    fn native_position(&self, point: Point) -> (usize, usize) {
+        let (x, y) = (point.x as usize, point.y as usize);
+        match self.orientation {
+            1 => (y, x),
+            2 => (x, 171 - y),
+            3 => (639 - y, 171 - x),
+            _ => (639 - x, y),
+        }
+    }
+}
+
+impl OriginDimensions for Frame {
+    fn size(&self) -> Size {
+        if self.orientation % 2 == 1 { Size::new(172, 640) }
+        else { Size::new(640, 172) }
+    }
+}
+
+impl DrawTarget for Frame {
+    type Color = Rgb565;
+    type Error = Infallible;
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
+        let bounds = self.paint_bounds();
+        for Pixel(point, color) in pixels {
+            if bounds.contains(point) {
+                let (row, column) = self.native_position(point);
+                let offset = (row * NATIVE_WIDTH + column) * 2;
+                self.pixels[offset..offset + 2]
+                    .copy_from_slice(&RawU16::from(color).into_inner().to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+    fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Self::Error> {
+        let clipped = area.intersection(&self.paint_bounds());
+        let Some(last) = clipped.bottom_right() else { return Ok(()); };
+        let (row_a, col_a) = self.native_position(clipped.top_left);
+        let (row_b, col_b) = self.native_position(last);
+        let pixel = RawU16::from(color).into_inner().to_be_bytes();
+        for row in row_a.min(row_b)..=row_a.max(row_b) {
+            let start = (row * NATIVE_WIDTH + col_a.min(col_b)) * 2;
+            let end = (row * NATIVE_WIDTH + col_a.max(col_b) + 1) * 2;
+            let bytes = &mut self.pixels[start..end];
+            if pixel[0] == pixel[1] {
+                bytes.fill(pixel[0]);
+            } else {
+                for output in bytes.chunks_exact_mut(2) {
+                    output.copy_from_slice(&pixel);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// AXS15231B address-window bytes. Public coordinates are half-open; the
 /// controller receives an inclusive end address for each axis.
@@ -34,9 +138,24 @@ pub fn rows_for_landscape_bounds(bounds: &Rectangle) -> core::ops::Range<usize> 
     first..last.min(640)
 }
 
+/// Include both the erased and newly drawn outlines, including intervening
+/// moves batched by the panel before the next display transfer.
+pub fn press_damage(
+    pending: Option<core::ops::Range<usize>>,
+    old: Option<Rectangle>,
+    new: Option<Rectangle>,
+) -> Option<core::ops::Range<usize>> {
+    [old, new].into_iter().flatten().fold(pending, |pending, bounds| {
+        let rows = rows_for_landscape_bounds(&bounds);
+        Some(match pending {
+            Some(pending) => pending.start.min(rows.start)..pending.end.max(rows.end),
+            None => rows,
+        })
+    })
+}
+
 pub struct Strip<'a> {
     first_row: usize,
-    rotated: bool,
     orientation: u8,
     pixels: &'a mut [u8; STRIP_BYTES],
 }
@@ -49,7 +168,6 @@ impl<'a> Strip<'a> {
         Some(Self {
             first_row,
             pixels,
-            rotated: false,
             orientation: 0,
         })
     }
@@ -59,10 +177,7 @@ impl<'a> Strip<'a> {
         pixels: &'a mut [u8; STRIP_BYTES],
         rotated: bool,
     ) -> Option<Self> {
-        let mut strip = Self::new(first_row, pixels)?;
-        strip.rotated = rotated;
-        strip.orientation = if rotated { 2 } else { 0 };
-        Some(strip)
+        Self::oriented(first_row, pixels, if rotated { 2 } else { 0 })
     }
     pub fn oriented(
         first_row: usize,
@@ -70,9 +185,38 @@ impl<'a> Strip<'a> {
         orientation: u8,
     ) -> Option<Self> {
         let mut strip = Self::new(first_row, pixels)?;
-        strip.rotated = orientation == 2;
         strip.orientation = orientation.min(3);
         Some(strip)
+    }
+
+    fn logical_bounds(&self) -> Rectangle {
+        let start = self.first_row as i32;
+        let end = 640 - start - STRIP_ROWS as i32;
+        match self.orientation {
+            1 => Rectangle::new(Point::new(0, start), Size::new(172, STRIP_ROWS as u32)),
+            2 => Rectangle::new(Point::new(start, 0), Size::new(STRIP_ROWS as u32, 172)),
+            3 => Rectangle::new(Point::new(0, end), Size::new(172, STRIP_ROWS as u32)),
+            _ => Rectangle::new(Point::new(end, 0), Size::new(STRIP_ROWS as u32, 172)),
+        }
+    }
+
+    fn native_position(&self, point: Point) -> (usize, usize) {
+        let (x, y) = (point.x as usize, point.y as usize);
+        match self.orientation {
+            1 => (y, x),
+            2 => (x, 171 - y),
+            3 => (639 - y, 171 - x),
+            _ => (639 - x, y),
+        }
+    }
+
+    pub fn draw_panel(&mut self, panel: &Panel, settings: &Settings) {
+        if panel.screen == Screen::Splash {
+            let clip = self.logical_bounds();
+            let _ = lionel_ui::draw_splash(self, &clip);
+        } else {
+            let _ = lionel_ui::draw(self, panel, settings);
+        }
     }
 }
 
@@ -94,8 +238,8 @@ impl DrawTarget for Strip<'_> {
     where
         I: IntoIterator<Item = Pixel<Self::Color>>,
     {
+        let size = self.size();
         for Pixel(point, color) in pixels {
-            let size = self.size();
             if point.x < 0
                 || point.y < 0
                 || point.x >= size.width as i32
@@ -103,12 +247,7 @@ impl DrawTarget for Strip<'_> {
             {
                 continue;
             }
-            let (row, column) = match self.orientation {
-                1 => (point.y as usize, point.x as usize),
-                2 => (point.x as usize, 171 - point.y as usize),
-                3 => (639 - point.y as usize, 171 - point.x as usize),
-                _ => (639 - point.x as usize, point.y as usize),
-            };
+            let (row, column) = self.native_position(point);
             if row < self.first_row || row >= self.first_row + STRIP_ROWS {
                 continue;
             }
@@ -120,31 +259,27 @@ impl DrawTarget for Strip<'_> {
     }
 
     fn fill_solid(&mut self, area: &Rectangle, color: Self::Color) -> Result<(), Self::Error> {
-        if self.orientation % 2 == 1 {
-            let y = if self.orientation == 1 {
-                self.first_row
+        let clipped = area.intersection(&self.logical_bounds());
+        let Some(bottom_right) = clipped.bottom_right() else {
+            return Ok(());
+        };
+        let (row_a, col_a) = self.native_position(clipped.top_left);
+        let (row_b, col_b) = self.native_position(bottom_right);
+        let start = col_a.min(col_b) * 2;
+        let end = (col_a.max(col_b) + 1) * 2;
+        let pixel = RawU16::from(color).into_inner().to_be_bytes();
+        for row in row_a.min(row_b)..=row_a.max(row_b) {
+            let offset = (row - self.first_row) * NATIVE_WIDTH * 2;
+            let bytes = &mut self.pixels[offset + start..offset + end];
+            if pixel[0] == pixel[1] {
+                bytes.fill(pixel[0]);
             } else {
-                640 - self.first_row - STRIP_ROWS
-            };
-            let strip = Rectangle::new(Point::new(0, y as i32), Size::new(172, STRIP_ROWS as u32));
-            return self.draw_iter(area.intersection(&strip).points().map(|p| Pixel(p, color)));
+                for output in bytes.chunks_exact_mut(2) {
+                    output.copy_from_slice(&pixel);
+                }
+            }
         }
-        let strip = Rectangle::new(
-            Point::new(
-                if self.rotated {
-                    self.first_row as i32
-                } else {
-                    (640 - self.first_row - STRIP_ROWS) as i32
-                },
-                0,
-            ),
-            Size::new(STRIP_ROWS as u32, 172),
-        );
-        self.draw_iter(
-            area.intersection(&strip)
-                .points()
-                .map(|point| Pixel(point, color)),
-        )
+        Ok(())
     }
 }
 
@@ -152,11 +287,107 @@ impl DrawTarget for Strip<'_> {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::{
-        lionel::Settings,
-        lionel_ui::{self, Panel, Screen},
-    };
     use std::vec;
+
+    #[test]
+    fn framebuffer_matches_strip_pixels_in_every_orientation() {
+        let settings = Settings::default();
+        for orientation in 0..4 {
+            for screen in [Screen::Home, Screen::Splash, Screen::Settings] {
+                let mut panel = Panel::default();
+                panel.screen = screen;
+                panel.orientation = orientation;
+                let orientation = panel.display_orientation();
+                let mut full = super::Frame::new();
+                full.set_orientation(orientation);
+                lionel_ui::draw(&mut full, &panel, &settings).unwrap();
+                for row in (0..640).step_by(STRIP_ROWS) {
+                    let mut bytes = [0; STRIP_BYTES];
+                    Strip::oriented(row, &mut bytes, orientation).unwrap()
+                        .draw_panel(&panel, &settings);
+                    let offset = row * NATIVE_WIDTH * 2;
+                    assert_eq!(&full.pixels()[offset..offset + STRIP_BYTES], &bytes,
+                        "{screen:?}, orientation {orientation}, row {row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_frame_preserves_other_rows_and_matches_full_redraw() {
+        for orientation in 0..4 {
+            for screen in [Screen::Home, Screen::Settings] {
+                let mut panel = Panel::default();
+                panel.screen = screen;
+                panel.orientation = orientation;
+                let old = Settings::default();
+                let new = Settings { theme: 2, frequency: 101_500_000, ..old };
+                let mut partial = super::Frame::new();
+                partial.set_orientation(orientation);
+                lionel_ui::draw(&mut partial, &panel, &old).unwrap();
+                let before = partial.pixels().to_vec();
+                let mut full = super::Frame::new();
+                full.set_orientation(orientation);
+                lionel_ui::draw(&mut full, &panel, &new).unwrap();
+                partial.set_native_rows(80..240);
+                lionel_ui::draw(&mut partial, &panel, &new).unwrap();
+                for row in 0..640 {
+                    let range = row * NATIVE_WIDTH * 2..(row + 1) * NATIVE_WIDTH * 2;
+                    let expected = if (80..240).contains(&row) { full.pixels().as_slice() } else { &before };
+                    assert_eq!(&partial.pixels()[range.clone()], &expected[range],
+                        "{screen:?} orientation {orientation} row {row}");
+                }
+                partial.set_native_rows(0..640);
+                lionel_ui::draw(&mut partial, &panel, &new).unwrap();
+                assert_eq!(partial.pixels(), full.pixels());
+            }
+        }
+    }
+
+    #[test]
+    fn meter_only_update_clears_old_labels_and_matches_full_home() {
+        use lionel_ui::{ReceiverStatus, ThemeTarget, draw_status_state};
+        for orientation in [0, 2] {
+            for theme in 0..5 {
+                let settings = Settings { theme, ..Settings::default() };
+                let mut panel = Panel::default();
+                panel.orientation = orientation;
+                let mut partial = super::Frame::new();
+                partial.set_orientation(orientation);
+                lionel_ui::draw(&mut partial, &panel, &settings).unwrap();
+                draw_status_state(&mut ThemeTarget::new(&mut partial, theme), 95, true, ReceiverStatus::Fault).unwrap();
+                for status in [ReceiverStatus::Starting, ReceiverStatus::Ready, ReceiverStatus::Fault] {
+                    let mut expected = super::Frame::new();
+                    expected.set_orientation(orientation);
+                    lionel_ui::draw(&mut expected, &panel, &settings).unwrap();
+                    draw_status_state(&mut ThemeTarget::new(&mut expected, theme), 12, false, status).unwrap();
+                    partial.set_native_rows(if orientation == 0 { 224..560 } else { 80..416 });
+                    draw_status_state(&mut ThemeTarget::new(&mut partial, theme), 12, false, status).unwrap();
+                    assert_eq!(partial.pixels(), expected.pixels(), "theme {theme} view {orientation}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_referred_s_meter_partial_update_erases_overrange_and_unknown_labels() {
+        use lionel_ui::{ReceiverStatus, ThemeTarget, draw_receive_status};
+        for orientation in [0,2] {
+            let settings=Settings { mode:crate::lionel::Mode::Usb,frequency:14_200_000,..Settings::default() };
+            let mut panel=Panel::default(); panel.orientation=orientation;
+            let mut partial=super::Frame::new(); partial.set_orientation(orientation);
+            lionel_ui::draw(&mut partial,&panel,&settings).unwrap();
+            for (value,closed) in [(Some(-53*16),false),(Some(-121*16),true),(None,true),(Some(-85*16),false)] {
+                panel.rssi_q4=value;panel.squelched=closed;
+                let mut full=super::Frame::new(); full.set_orientation(orientation);
+                lionel_ui::draw(&mut full,&panel,&settings).unwrap();
+                draw_receive_status(&mut ThemeTarget::new(&mut full,settings.theme),&panel,&settings,12,false,ReceiverStatus::Ready).unwrap();
+                partial.set_native_rows(if orientation==0 {224..640} else {0..416});
+                draw_receive_status(&mut ThemeTarget::new(&mut partial,settings.theme),&panel,&settings,12,false,ReceiverStatus::Ready).unwrap();
+                assert_eq!(partial.pixels(),full.pixels(),"{orientation} {value:?}");
+            }
+        }
+    }
 
     struct Frame(std::vec::Vec<u16>);
     impl OriginDimensions for Frame {
@@ -268,6 +499,10 @@ mod tests {
             Screen::More,
             Screen::Decoders,
             Screen::Decoder,
+            Screen::DecoderPresets,
+            Screen::Drm,
+            Screen::DrmServices,
+            Screen::DrmJournaline,
             Screen::Frequency,
             Screen::Filter,
             Screen::Step,
@@ -275,6 +510,7 @@ mod tests {
             Screen::Audio,
             Screen::Settings,
             Screen::SettingsMore,
+            Screen::DeviceInfo,
             Screen::RfInput,
             Screen::Brightness,
             Screen::Deemphasis,
@@ -283,11 +519,21 @@ mod tests {
             Screen::Time,
             Screen::CwPitch,
             Screen::Squelch,
-            Screen::Splash,
+            Screen::LfAntenna,
         ] {
             let mut panel = Panel::default();
             panel.screen = screen;
-            panel.decoder = Some(crate::lionel_decoder::DecoderKind::Rds);
+            panel.drm_available = true;
+            panel.device_info = crate::lionel_ui::DeviceInfo {
+                cpu_serial: Some("0123456789ABCDEF"),
+                flash_bytes: Some(16 * 1024 * 1024),
+                psram_bytes: Some(8 * 1024 * 1024),
+            };
+            panel.decoder = Some(if screen == Screen::DecoderPresets {
+                crate::lionel_decoder::DecoderKind::Ft8
+            } else {
+                crate::lionel_decoder::DecoderKind::Rds
+            });
             let _ = panel.decoder_text.push_str("TEST RESULT\nSECOND LINE");
             panel.orientation = 1;
             let mut full = Portrait(vec![0; 172 * 640]);
@@ -296,7 +542,7 @@ mod tests {
                 for row in (0..640).step_by(STRIP_ROWS) {
                     let mut bytes = [0; STRIP_BYTES];
                     let mut strip = Strip::oriented(row, &mut bytes, orientation).unwrap();
-                    lionel_ui::draw(&mut strip, &panel, &settings).unwrap();
+                    strip.draw_panel(&panel, &settings);
                     for r in 0..STRIP_ROWS {
                         for col in 0..172 {
                             let actual = u16::from_be_bytes([
@@ -325,7 +571,6 @@ mod tests {
         let settings = Settings::default();
         for screen in [
             Screen::Home,
-            Screen::Mode,
             Screen::More,
             Screen::Decoders,
             Screen::Decoder,
@@ -373,6 +618,90 @@ mod tests {
     }
 
     #[test]
+    fn a_held_choice_temporarily_replaces_the_committed_outline() {
+        use crate::lionel::Mode;
+
+        for orientation in [0, 1, 2, 3] {
+            let mut panel = Panel::default();
+            panel.orientation = orientation;
+            panel.screen = Screen::Mode;
+            let current = Settings { mode: Mode::Lsb, ..Settings::default() };
+            let preview = Settings { mode: Mode::Usb, ..current };
+            let mut actual = super::Frame::new();
+            let mut expected = super::Frame::new();
+            actual.set_orientation(orientation);
+            expected.set_orientation(orientation);
+            lionel_ui::draw(&mut expected, &panel, &preview).unwrap();
+
+            panel.down(350, 40); // USB in the shared logical grid
+            lionel_ui::draw(&mut actual, &panel, &current).unwrap();
+            assert_eq!(actual.pixels(), expected.pixels());
+
+            panel.move_to(550, 40); // CW, outside the captured USB button
+            lionel_ui::draw(&mut actual, &panel, &current).unwrap();
+            panel.cancel();
+            lionel_ui::draw(&mut expected, &panel, &current).unwrap();
+            assert_eq!(actual.pixels(), expected.pixels());
+        }
+    }
+
+    #[test]
+    fn home_tuning_patch_matches_a_complete_frame_in_all_orientations() {
+        for orientation in [0, 1, 2, 3] {
+            let mut panel = Panel::default();
+            panel.orientation = orientation;
+            let current = Settings { frequency: 99_950_000, ..Settings::default() };
+            let mut actual = super::Frame::new();
+            let mut expected = super::Frame::new();
+            actual.set_orientation(orientation);
+            expected.set_orientation(orientation);
+            lionel_ui::draw(&mut actual, &panel, &current).unwrap();
+
+            panel.down(580, 66);
+            lionel_ui::redraw_home_tuning(&mut actual, &panel, &current, false).unwrap();
+            lionel_ui::draw(&mut expected, &panel, &current).unwrap();
+            assert_eq!(actual.pixels(), expected.pixels(), "held arrow {orientation}");
+
+            // Cross the 100 MHz boundary to exercise leading-digit emphasis.
+            let next = panel.up(580, 66, current).unwrap();
+            lionel_ui::redraw_home_tuning(&mut actual, &panel, &next, true).unwrap();
+            lionel_ui::draw(&mut expected, &panel, &next).unwrap();
+            assert_eq!(actual.pixels(), expected.pixels(), "updated dial {orientation}");
+        }
+    }
+
+    #[test]
+    fn keypad_move_repaints_old_and_new_outline_in_both_landscape_views() {
+        let settings = Settings::default();
+        for orientation in [0, 2] {
+            let mut panel = Panel::default();
+            panel.screen = Screen::Frequency;
+            panel.orientation = orientation;
+            let mut incremental = super::Frame::new();
+            incremental.set_orientation(orientation);
+
+            panel.down(160, 130);
+            lionel_ui::draw(&mut incremental, &panel, &settings).unwrap();
+            let old = panel.pressed_bounds();
+            panel.down(245, 130);
+            let pending = press_damage(None, old, panel.pressed_bounds());
+            let old = panel.pressed_bounds();
+            panel.down(515, 40);
+            let mut rows = press_damage(pending, old, panel.pressed_bounds()).unwrap();
+            if orientation == 2 {
+                rows = 640 - rows.end..640 - rows.start;
+            }
+            incremental.set_native_rows(rows);
+            lionel_ui::draw(&mut incremental, &panel, &settings).unwrap();
+
+            let mut full = super::Frame::new();
+            full.set_orientation(orientation);
+            lionel_ui::draw(&mut full, &panel, &settings).unwrap();
+            assert_eq!(incremental.pixels(), full.pixels());
+        }
+    }
+
+    #[test]
     fn touch_press_is_visible_until_cancelled() {
         let mut panel = Panel::default();
         let settings = Settings::default();
@@ -406,24 +735,35 @@ mod tests {
             Screen::Frequency,
             Screen::CwPitch,
             Screen::Squelch,
+            Screen::LfAntenna,
+            Screen::Splash,
         ] {
             let mut full = Frame(vec![0; 640 * 172]);
             let mut panel = Panel::default();
             panel.screen = screen;
+            if screen == Screen::Splash {
+                for orientation in 0..4 {
+                    panel.orientation = orientation;
+                    assert_eq!(panel.display_orientation(), 2);
+                }
+            }
             panel.decoder = Some(crate::lionel_decoder::DecoderKind::Rds);
             let _ = panel.decoder_text.push_str("TEST RESULT\nSECOND LINE");
             lionel_ui::draw(&mut full, &panel, &settings).unwrap();
             let mut reconstructed = vec![0u16; 640 * 172];
             for first_row in (0..640).step_by(STRIP_ROWS) {
                 let mut pixels = [0; STRIP_BYTES];
-                let mut strip = Strip::new(first_row, &mut pixels).unwrap();
-                lionel_ui::draw(&mut strip, &panel, &settings).unwrap();
+                let mut strip =
+                    Strip::oriented(first_row, &mut pixels, panel.display_orientation()).unwrap();
+                strip.draw_panel(&panel, &settings);
                 for row in 0..STRIP_ROWS {
                     for column in 0..NATIVE_WIDTH {
                         let index = (row * NATIVE_WIDTH + column) * 2;
                         let color = u16::from_be_bytes([pixels[index], pixels[index + 1]]);
-                        let x = 639 - first_row - row;
-                        reconstructed[column * 640 + x] = color;
+                        let (x, y) = if panel.display_orientation() == 2 {
+                            (first_row + row, 171 - column)
+                        } else { (639 - first_row - row, column) };
+                        reconstructed[y * 640 + x] = color;
                     }
                 }
             }

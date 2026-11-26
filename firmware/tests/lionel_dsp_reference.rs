@@ -5,15 +5,15 @@ use std::f64::consts::PI;
 fn reference_wfm_gain(audio_hz: f64, tau_us: f64, cutoff_hz: f64) -> f64 {
     // Direct frequency response of the specified windowed-sinc low-pass,
     // followed by the 19 kHz notch and the one-pole de-emphasis filter.
-    let mut taps = [0.0; 201];
+    let mut taps = [0.0; 161];
     for (n, tap) in taps.iter_mut().enumerate() {
-        let x = n as f64 - 100.0;
+        let x = n as f64 - 80.0;
         let sinc = if x == 0.0 {
             2.0 * cutoff_hz / 480_000.0
         } else {
             (2.0 * PI * cutoff_hz * x / 480_000.0).sin() / (PI * x)
         };
-        let w = 2.0 * PI * n as f64 / 200.0;
+        let w = 2.0 * PI * n as f64 / 160.0;
         *tap = sinc * (0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos());
     }
     let sum: f64 = taps.iter().sum();

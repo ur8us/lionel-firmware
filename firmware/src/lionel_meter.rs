@@ -1,4 +1,15 @@
-//! Relative (uncalibrated) signal indicator based on averaged I/Q power.
+//! Relative I/Q level for FM and squelch, and input-referred CMX918 RSSI to S units.
+
+/// IARU scale: S9 = -73 dBm below 30 MHz, -93 dBm above; 6 dB per S point.
+/// The CMX918 RSSI already includes its band reference offsets (UM918/2.0 p.78).
+/// Board insertion loss still requires a known-level RF calibration.
+pub fn s_reading(dbm_q4: i16, frequency: u32) -> (u8, u8) {
+    let s9 = if frequency < 30_000_000 { -73*16 } else { -93*16 };
+    let delta=i32::from(dbm_q4)-s9;
+    if delta>=0 { (9, (delta/16).min(255) as u8) }
+    else { ((9+(delta.div_euclid(6*16))).clamp(0,8) as u8,0) }
+}
+
 
 #[derive(Default)]
 pub struct SignalMeter {
@@ -60,5 +71,17 @@ mod tests {
         assert_eq!(meter.update(), 60); // I/Q full scale saturates the bar
         meter.reset();
         assert_eq!(meter.update(), 0);
+    }
+}
+
+#[cfg(test)]
+mod s_tests {
+    #[test]
+    fn standard_hf_vhf_points_and_overrange() {
+        for (hz,s9) in [(7_100_000,-73),(50_100_000,-93)] {
+            for s in 1..=9 { assert_eq!(super::s_reading((s9-(9-s)*6)*16,hz),(s as u8,0)); }
+            assert_eq!(super::s_reading((s9-54)*16,hz),(0,0));
+            assert_eq!(super::s_reading((s9+20)*16,hz),(9,20));
+        }
     }
 }
