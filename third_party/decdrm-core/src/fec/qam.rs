@@ -196,58 +196,67 @@ impl Mapping {
         out: &mut Vec<BitMetric>,
     ) {
         let nl = self.levels();
+        let axis = self.level_axis(level);
         let target_bit = self.level_bit(level);
         out.clear();
         out.reserve(self.coded_bits_per_level(cells.len()));
 
-        // For a coded-bit position k, collect (mask, value) of PAM index bits that
-        // are already known from other levels.
+        let mut known_levels = [(0, &[][..]); 6];
+        let mut known_count = 0;
+        for j in 0..nl {
+            if j == level || (j > level && !iteration) {
+                continue;
+            }
+            // HMmix levels on the other axis don't constrain this axis.
+            if axis.is_some() && axis != self.level_axis(j) {
+                continue;
+            }
+            if let Some(bits) = decided.get(j).filter(|bits| !bits.is_empty()) {
+                known_levels[known_count] = (1 << self.level_bit(j), bits.as_slice());
+                known_count += 1;
+            }
+        }
+        // Per coded position, only the values within the selected levels vary.
         let known = |k: usize| -> (usize, usize) {
             let mut mask = 0usize;
             let mut val = 0usize;
-            for j in 0..nl {
-                if j == level || (j > level && !iteration) {
-                    continue;
+            for &(place, bits) in &known_levels[..known_count] {
+                if let Some(&bit) = bits.get(k) {
+                    mask |= place;
+                    val |= usize::from(bit & 1) * place;
                 }
-                // HMmix levels on the other axis don't constrain this axis.
-                if let (Some(a), Some(aj)) = (self.level_axis(level), self.level_axis(j))
-                    && a != aj
-                {
-                    continue;
-                }
-                let Some(bits) = decided.get(j) else { continue };
-                let Some(&bit) = bits.get(k) else { continue };
-                let b = self.level_bit(j);
-                mask |= 1 << b;
-                val |= usize::from(bit & 1) << b;
             }
             (mask, val)
         };
 
         // Huber threshold at this level's scale (see `MetricKind::Huber`).
         let huber_scale = crate::real(1u32 << target_bit);
-        let mut push = |a: f32, w: f32, table: &[f32], k: usize| {
+        let threshold = |table: &[f32]| match kind {
+            MetricKind::Huber(c) | MetricKind::HuberAmplitude(c) => {
+                c * huber_scale * half_spacing(table)
+            }
+            _ => 0.0,
+        };
+        let weight = |power: f32| match kind {
+            MetricKind::DreamLinear | MetricKind::HuberAmplitude(_) => power.sqrt(),
+            _ => power,
+        };
+        let mut push = |a: f32, weight: f32, table: &[f32], delta: f32, k: usize| {
             let (mask, val) = known(k);
-            let delta = match kind {
-                MetricKind::Huber(c) | MetricKind::HuberAmplitude(c) => {
-                    c * huber_scale * half_spacing(table)
-                }
-                _ => 0.0,
-            };
             let mut best = [f32::INFINITY; 2];
             for (idx, &s) in table.iter().enumerate() {
                 if idx & mask != val {
                     continue;
                 }
                 let d = (a - s).abs();
-                let m = match kind {
-                    MetricKind::DreamLinear => d * w.sqrt(),
-                    MetricKind::Euclidean => d * d * w,
-                    MetricKind::Huber(_) if d <= delta => d * d * w,
-                    MetricKind::Huber(_) => (2.0 * delta * d - delta * delta) * w,
-                    MetricKind::HuberAmplitude(_) if d <= delta => d * d * w.sqrt(),
-                    MetricKind::HuberAmplitude(_) => (2.0 * delta * d - delta * delta) * w.sqrt(),
+                let cost = match kind {
+                    MetricKind::DreamLinear => d,
+                    MetricKind::Euclidean => d * d,
+                    MetricKind::Huber(_) | MetricKind::HuberAmplitude(_) => {
+                        if d <= delta { d * d } else { 2.0 * delta * d - delta * delta }
+                    }
                 };
+                let m = cost * weight;
                 let bit = (idx >> target_bit) & 1;
                 if m < best[bit] {
                     best[bit] = m;
@@ -259,19 +268,22 @@ impl Mapping {
             });
         };
 
-        match self.level_axis(level) {
+        match axis {
             Some(axis) => {
                 let table = self.pam(axis);
+                let delta = threshold(table);
                 for (i, c) in cells.iter().enumerate() {
                     let a = if axis == 0 { c.sig.re } else { c.sig.im };
-                    push(a, c.chan, table, i);
+                    push(a, weight(c.chan), table, delta, i);
                 }
             }
             None => {
                 let (t_re, t_im) = (self.pam(0), self.pam(1));
+                let (delta_re, delta_im) = (threshold(t_re), threshold(t_im));
                 for (i, c) in cells.iter().enumerate() {
-                    push(c.sig.re, c.chan, t_re, 2 * i);
-                    push(c.sig.im, c.chan, t_im, 2 * i + 1);
+                    let w = weight(c.chan);
+                    push(c.sig.re, w, t_re, delta_re, 2 * i);
+                    push(c.sig.im, w, t_im, delta_im, 2 * i + 1);
                 }
             }
         }
