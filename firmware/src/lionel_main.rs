@@ -2152,6 +2152,10 @@ async fn engine_task(mut capture: capture::Capture) {
     let mut decoder_len = 0usize;
     let mut input_pending = false;
     let mut seek_enabled = false;
+    #[cfg(feature = "drm-hf")]
+    let mut parked_scan = false;
+    #[cfg(feature = "drm-hf")]
+    let mut input_rate_limit = 0;
     loop {
         // Wait only after reaching the DMA write cursor. A mandatory sleep
         // while backlogged wastes the narrow timing margin at 480 ksps.
@@ -2168,6 +2172,8 @@ async fn engine_task(mut capture: capture::Capture) {
                 decoder_stream_boundary();
                 let result = match command {
                     Engine::Stop => {
+                        #[cfg(feature = "drm-hf")]
+                        { parked_scan = false; }
                         stream_settings = None;
                         READY.store(false, Ordering::Release);
                         SPEAKER_PRIMED.store(false, Ordering::Release);
@@ -2193,11 +2199,17 @@ async fn engine_task(mut capture: capture::Capture) {
                         } else { Err(Error::Capture) }
                     }
                     Engine::Start { settings, iq_rate } => {
+                        let rate_limit = iq_rate + iq_rate / 4;
+                        #[cfg(feature = "drm-hf")]
+                        {
+                            parked_scan = false;
+                            input_rate_limit = rate_limit;
+                        }
                         if decoder.configure(&settings) {
                             // The DMA write cursor can only wrap as fast as the
                             // configured stream, including generous clock margin.
                             capture
-                                .start_with_limit(iq_rate + iq_rate / 4)
+                                .start_with_limit(rate_limit)
                                 .map(|()| stream_settings = Some(settings))
                         } else {
                             Err(Error::Profile)
@@ -2219,7 +2231,27 @@ async fn engine_task(mut capture: capture::Capture) {
         }
         let mut capture_failed = false;
         input_pending = false;
-        if let Some(settings) = stream_settings {
+        #[cfg(feature = "drm-hf")]
+        if stream_settings.is_some() && let Some(capture_mode) = drm_capture() {
+            let generation = DECODER_COMMAND.load(Ordering::Acquire);
+            if !lionel_drm_runtime::accepting_iq(generation) {
+                // Core 1 already owns the snapshot in PSRAM. Until a user
+                // requests another scan, let the DMA overwrite its scratch
+                // ring without polling the stale cursor or flagging an overrun.
+                parked_scan = true;
+                continue;
+            }
+            if parked_scan {
+                if DecoderKind::from_code(generation & DECODER_MASK) != Some(capture_mode) {
+                    // The panel is changing modes. Engine::Stop/Start owns
+                    // this transition and will arm the new stream.
+                    continue;
+                }
+                parked_scan = false;
+                capture_failed = capture.start_with_limit(input_rate_limit).is_err();
+            }
+        }
+        if !capture_failed && let Some(settings) = stream_settings {
             #[cfg(feature = "basic-receiver")]
             let _ = settings;
             input_pending = true;
@@ -2230,9 +2262,12 @@ async fn engine_task(mut capture: capture::Capture) {
                         #[cfg(feature = "drm-hf")]
                         if let Some(capture_mode) = drm_capture() {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
-                            if DecoderKind::from_code(generation & DECODER_MASK) == Some(capture_mode)
-                                && lionel_drm_runtime::accepting_iq(generation)
-                            {
+                            if !lionel_drm_runtime::accepting_iq(generation) {
+                                parked_scan = true;
+                                input_pending = false;
+                                break;
+                            }
+                            if DecoderKind::from_code(generation & DECODER_MASK) == Some(capture_mode) {
                                 if !lionel_drm_runtime::enqueue_iq(lionel_drm_runtime::Iq {
                                     generation,
                                     index: _index,
@@ -2401,12 +2436,13 @@ async fn engine_task(mut capture: capture::Capture) {
                     }
                     Err(_) => {
                         input_pending = false;
-                        IQ_FAULTS.fetch_add(1, Ordering::Relaxed);
-                        READY.store(false, Ordering::Release);
-                        SPEAKER_PRIMED.store(false, Ordering::Release);
-                        RX_FAULT.store(true, Ordering::Release);
-                        CAPTURE_RUNNING.store(false, Ordering::Release);
-                        let _ = capture.stop();
+                        #[cfg(feature = "drm-hf")]
+                        if drm_capture().is_some()
+                            && !lionel_drm_runtime::accepting_iq(DECODER_COMMAND.load(Ordering::Acquire))
+                        {
+                            parked_scan = true;
+                            break;
+                        }
                         capture_failed = true;
                         break;
                     }
@@ -2414,6 +2450,13 @@ async fn engine_task(mut capture: capture::Capture) {
             }
         }
         if capture_failed {
+            input_pending = false;
+            IQ_FAULTS.fetch_add(1, Ordering::Relaxed);
+            READY.store(false, Ordering::Release);
+            SPEAKER_PRIMED.store(false, Ordering::Release);
+            RX_FAULT.store(true, Ordering::Release);
+            CAPTURE_RUNNING.store(false, Ordering::Release);
+            let _ = capture.stop();
             decoder_stream_boundary();
             stream_settings = None;
             // An interrupted input is a stream boundary: stop and flush the
