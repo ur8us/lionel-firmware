@@ -360,7 +360,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
             crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
             let presets = !panel.decoder_presets().is_empty();
-            if presets || kind == crate::lionel_decoder::DecoderKind::DrmVhfTest {
+            if presets {
                 crate::lionel_ui::draw_decoder_frequency(
                     target,
                     s.frequency,
@@ -394,7 +394,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             "WSPR",
             if panel.drm_available { "HF DRM" } else { "" },
             "FST4W-120",
-            if panel.drm_available { "DRM+ TEST" } else { "" },
+            if panel.drm_available { "VHF DRM" } else { "" },
             "MORE",
         ],
         Screen::DecodersExtra => [

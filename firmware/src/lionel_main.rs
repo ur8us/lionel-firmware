@@ -504,12 +504,7 @@ fn decoder_core() -> ! {
             timed = None;
             match kind {
                 DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
-                DecoderKind::DrmVhfTest => lionel_drm_runtime::probe_mode_e(
-                    command,
-                    &DECODER_COMMAND,
-                    &DECODER_RESULTS,
-                    &DECODER_DROPPED,
-                ),
+                DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(command, &DECODER_COMMAND, &DECODER_DROPPED),
                 _ => unreachable!(),
             }
             continue;
@@ -1426,7 +1421,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         PANEL_STAGE.store(1, Ordering::Relaxed);
         let desired_decoder = panel.active_decoder();
         #[cfg(feature = "drm-hf")]
-        if desired_decoder == Some(DecoderKind::DrmHf) {
+        if desired_decoder.is_some_and(DecoderKind::uses_drm_iq) {
             lionel_drm_runtime::SELECT.store(
                 panel.drm_service.map_or(u32::MAX, u32::from),
                 Ordering::Relaxed,
@@ -1453,13 +1448,13 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 decoder_command(desired_decoder);
             } else if desired_decoder.is_none() && selected_decoder.is_some() {
                 // Keep autosave suspended until restoration can be retried.
-                panel.screen = if selected_decoder == Some(DecoderKind::DrmHf) {
+                panel.screen = if selected_decoder.is_some_and(DecoderKind::uses_drm_iq) {
                     astra918_firmware::lionel_ui::Screen::Drm
                 } else {
                     astra918_firmware::lionel_ui::Screen::Decoder
                 };
                 panel.decoder = selected_decoder;
-                if selected_decoder == Some(DecoderKind::DrmHf) {
+                if selected_decoder.is_some_and(DecoderKind::uses_drm_iq) {
                     panel.drm.lock = astra918_firmware::lionel_drm::Lock::Fault;
                 }
                 panel.decoder_text.clear();
@@ -1469,12 +1464,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 dirty = true;
             } else {
                 selected_decoder = desired_decoder;
-                if desired_decoder == Some(DecoderKind::DrmHf) {
+                if desired_decoder.is_some_and(DecoderKind::uses_drm_iq) {
                     panel.drm.lock = astra918_firmware::lionel_drm::Lock::Fault;
                 }
                 panel.decoder_text.clear();
                 let _ = panel.decoder_text.push_str(
-                    if desired_decoder == Some(DecoderKind::DrmVhfTest)
+                    if desired_decoder == Some(DecoderKind::DrmVhf)
                         && UI_SETTINGS.lock(|settings| {
                             settings
                                 .borrow()
@@ -2411,7 +2406,7 @@ async fn apply(
             return Err(Error::Readback);
         }
         let capture_settings = match drm {
-            Some(DecoderKind::DrmVhfTest) => Settings {
+            Some(DecoderKind::DrmVhf) => Settings {
                 mode: Mode::Wfm,
                 ..next
             },
@@ -2422,7 +2417,7 @@ async fn apply(
             _ => next,
         };
         let mut config = capture_settings.radio_config()?;
-        if drm == Some(DecoderKind::DrmVhfTest) {
+        if drm == Some(DecoderKind::DrmVhf) {
             config.bandwidth = 100_000;
             config.rate = 240_000;
             config = config.validate()?;
@@ -3050,7 +3045,7 @@ async fn control_task(
             if drm_capture().is_some() || requested.is_some() {
                 let supported = cfg!(feature = "drm-hf")
                     && psram_bytes.is_some_and(|n| n >= 8 * 1024 * 1024)
-                    && (requested != Some(DecoderKind::DrmVhfTest)
+                    && (requested != Some(DecoderKind::DrmVhf)
                         || current.frequency >= 40_000_000);
                 if requested.is_some() && !supported {
                     UI_REPLY.signal(false);

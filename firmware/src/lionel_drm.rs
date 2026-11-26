@@ -50,7 +50,7 @@ pub struct Service {
 pub struct Status {
     pub lock: Lock,
     pub mode: char,
-    pub bandwidth_hz: u16,
+    pub bandwidth_hz: u32,
     pub mer_db: Option<i16>,
     pub selected: Option<u8>,
     pub services: heapless::Vec<Service, 4>,
@@ -90,23 +90,15 @@ pub mod receiver {
     };
 
     #[derive(Default)]
-    pub struct Program {
+    struct Program {
         key: Option<(u8, AudioParams, usize, usize)>,
         deframer: Option<AudioDeframer>,
     }
 
     pub struct Decoder {
         rx: Receiver,
-        ensemble: Ensemble,
         config: Option<MscConfig>,
-        requested_service: Option<u8>,
-        program: Program,
-        pub frames: u32,
-        pub access_units: u32,
-        pub page: u16,
-        pub offset: u16,
-        journaline: Option<(ApplicationInfo, PacketDemux)>,
-        pages: BTreeMap<u16, NmlObject>,
+        pub services: Services,
     }
 
     impl Default for Decoder {
@@ -119,21 +111,47 @@ pub mod receiver {
                     metric: decdrm_embedded_core::fec::qam::MetricKind::Euclidean,
                     ..ReceiverConfig::default()
                 }),
-                ensemble: Ensemble::new(),
                 config: None,
-                requested_service: None,
-                program: Program::default(),
-                frames: 0,
-                access_units: 0,
-                page: 0,
-                offset: 0,
-                journaline: None,
-                pages: BTreeMap::new(),
+                services: Services::default(),
             }
         }
     }
 
-    impl Decoder {
+    /// The service layer shared by DRM30 and DRM+.
+    #[derive(Default)]
+    pub struct Services {
+        ensemble: Ensemble,
+        requested_service: Option<u8>,
+        program: Program,
+        pub frames: u32,
+        pub access_units: u32,
+        pub page: u16,
+        pub offset: u16,
+        journaline: Option<(ApplicationInfo, PacketDemux)>,
+        pages: BTreeMap<u16, NmlObject>,
+    }
+
+    impl Services {
+        pub fn update_mode_e_fac(&mut self, fac: crate::lionel_drm_mode_e::ModeEFac) {
+            if let Some((audio, data)) =
+                decdrm_embedded_core::fac::decode_num_services(u32::from(fac.service_count_code))
+            {
+                self.ensemble
+                    .update_mode_e_fac(&fac.services, audio + data, fac.reconfiguration);
+            }
+        }
+
+        pub fn update_sdc(&mut self, data: &[u8]) {
+            self.ensemble.update_sdc(data);
+        }
+
+        pub fn reset(&mut self) {
+            self.ensemble.reset();
+            self.program = Program::default();
+            self.journaline = None;
+            self.pages.clear();
+        }
+
         pub fn select(&mut self, short_id: Option<u8>) {
             self.requested_service = short_id;
         }
@@ -153,72 +171,40 @@ pub mod receiver {
                 })
         }
 
-        /// Feed 48 ksample/s interleaved I/Q, normalized to ±1. The callback
-        /// receives one checked audio access unit at a time in stream order.
-        pub fn push(
+        fn push_msc(
             &mut self,
-            input: &[f32],
-            mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
+            frame: &decdrm_embedded_core::rx::MscFrame,
+            audio: &mut impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
-            for event in self.rx.push(input) {
-                match event {
-                    ReceiverEvent::Fac(fac) => {
-                        self.ensemble.update_fac(&fac);
+            self.frames = self.frames.saturating_add(1);
+            let Some(multiplex) = self.ensemble.multiplex() else {
+                return;
+            };
+            let logical = demultiplex(frame, multiplex);
+            self.feed_data(&logical);
+            let Some(id) = self.selected() else { return };
+            let Some(params) = self.ensemble.service(id).and_then(|s| s.audio.as_ref()) else {
+                return;
+            };
+            let stream_id = usize::from(params.stream_id);
+            let lengths = self.ensemble.stream_lengths();
+            let Some(length) = lengths.get(stream_id).copied() else {
+                return;
+            };
+            if !self.program.key.as_ref().is_some_and(|(short, old, a, b)| {
+                *short == id && old == params && *a == length.part_a && *b == length.part_b
+            }) {
+                self.program.key = Some((id, params.clone(), length.part_a, length.part_b));
+                self.program.deframer = AudioDeframer::new(params, length).ok();
+            }
+            if let Some(deframer) = self.program.deframer.as_mut()
+                && let Some(Some(logical)) = logical.get(stream_id)
+            {
+                for unit in deframer.push_frame(logical).frames {
+                    if unit.crc_ok != Some(false) && !unit.data.is_empty() {
+                        self.access_units = self.access_units.saturating_add(1);
+                        audio(id, params, &unit.data, unit.crc_byte);
                     }
-                    ReceiverEvent::Sdc(sdc) if sdc.crc_ok => {
-                        self.ensemble.update_sdc(&sdc.data);
-                    }
-                    ReceiverEvent::Restarted => {
-                        self.ensemble.reset();
-                        self.program = Program::default();
-                        self.journaline = None;
-                        self.pages.clear();
-                    }
-                    ReceiverEvent::Resynchronising => self.program = Program::default(),
-                    ReceiverEvent::Msc(frame) if frame.complete => {
-                        self.frames = self.frames.saturating_add(1);
-                        let Some(multiplex) = self.ensemble.multiplex() else {
-                            continue;
-                        };
-                        let logical = demultiplex(&frame, multiplex);
-                        self.feed_data(&logical);
-                        let Some(id) = self.selected() else { continue };
-                        let Some(params) = self.ensemble.service(id).and_then(|s| s.audio.as_ref())
-                        else {
-                            continue;
-                        };
-                        let stream_id = usize::from(params.stream_id);
-                        let lengths = self.ensemble.stream_lengths();
-                        let Some(length) = lengths.get(stream_id).copied() else {
-                            continue;
-                        };
-                        if !self.program.key.as_ref().is_some_and(|(short, old, a, b)| {
-                            *short == id
-                                && old == params
-                                && *a == length.part_a
-                                && *b == length.part_b
-                        }) {
-                            self.program.key =
-                                Some((id, params.clone(), length.part_a, length.part_b));
-                            self.program.deframer = AudioDeframer::new(params, length).ok();
-                        }
-                        if let Some(deframer) = self.program.deframer.as_mut()
-                            && let Some(Some(logical)) = logical.get(stream_id)
-                        {
-                            for unit in deframer.push_frame(logical).frames {
-                                if unit.crc_ok != Some(false) && !unit.data.is_empty() {
-                                    self.access_units = self.access_units.saturating_add(1);
-                                    audio(id, params, &unit.data, unit.crc_byte);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                let config = self.ensemble.msc_config();
-                if self.config != config {
-                    self.config = config;
-                    self.rx.set_msc_config(config);
                 }
             }
         }
@@ -265,28 +251,9 @@ pub mod receiver {
             }
         }
 
-        pub fn status(&self, audio: bool) -> Status {
-            let status = self.rx.status();
-            let mut result = Status {
-                lock: match status.state {
-                    RxState::Acquisition => Lock::Searching,
-                    RxState::Tracking => Lock::Tracking,
-                    RxState::Locked => Lock::Locked,
-                },
-                mode: match status.mode {
-                    Some(mode) => ['A', 'B', 'C', 'D'][mode as usize],
-                    None => '-',
-                },
-                bandwidth_hz: status
-                    .occupancy
-                    .map_or(0, |v| (v.bandwidth_khz() * 1000.0) as u16),
-                mer_db: status.mer_db.map(|v| v as i16),
-                selected: self.selected(),
-                journaline_view: (self.page, self.offset),
-                audio,
-                audio_backend: cfg!(feature = "drm-hf-audio"),
-                ..Status::default()
-            };
+        pub fn status(&self, mut result: Status) -> Status {
+            result.selected = self.selected();
+            result.journaline_view = (self.page, self.offset);
             for service in self.ensemble.services() {
                 result.journaline |= service
                     .applications
@@ -381,6 +348,57 @@ pub mod receiver {
         }
     }
 
+    impl Decoder {
+        /// Feed 48 ksample/s interleaved I/Q, normalized to ±1.
+        pub fn push(
+            &mut self,
+            input: &[f32],
+            mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
+        ) {
+            for event in self.rx.push(input) {
+                match event {
+                    ReceiverEvent::Fac(fac) => {
+                        self.services.ensemble.update_fac(&fac);
+                    }
+                    ReceiverEvent::Sdc(sdc) if sdc.crc_ok => self.services.update_sdc(&sdc.data),
+                    ReceiverEvent::Restarted => self.services.reset(),
+                    ReceiverEvent::Resynchronising => self.services.program = Program::default(),
+                    ReceiverEvent::Msc(frame) if frame.complete => {
+                        self.services.push_msc(&frame, &mut audio)
+                    }
+                    _ => {}
+                }
+                let config = self.services.ensemble.msc_config();
+                if self.config != config {
+                    self.config = config;
+                    self.rx.set_msc_config(config);
+                }
+            }
+        }
+
+        pub fn status(&self, audio: bool) -> Status {
+            let status = self.rx.status();
+            self.services.status(Status {
+                lock: match status.state {
+                    RxState::Acquisition => Lock::Searching,
+                    RxState::Tracking => Lock::Tracking,
+                    RxState::Locked => Lock::Locked,
+                },
+                mode: match status.mode {
+                    Some(mode) => ['A', 'B', 'C', 'D'][mode as usize],
+                    None => '-',
+                },
+                bandwidth_hz: status
+                    .occupancy
+                    .map_or(0, |v| (v.bandwidth_khz() * 1000.0) as u32),
+                mer_db: status.mer_db.map(|v| v as i16),
+                audio,
+                audio_backend: cfg!(feature = "drm-hf-audio"),
+                ..Status::default()
+            })
+        }
+    }
+
     type StringLabel = heapless::String<24>;
 
     trait Label {
@@ -447,7 +465,8 @@ pub fn draw<
 
     match panel.screen {
         Screen::Drm => {
-            Text::new("HF DRM", Point::new(x, heading_y), accent).draw(target)?;
+            let title = panel.active_decoder().map_or("HF DRM", |kind| kind.name());
+            Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
             let lock = match status.lock {
                 Lock::Searching => "Searching",
                 Lock::Tracking => "Tracking",
@@ -457,6 +476,11 @@ pub fn draw<
             let mut line = String::<48>::new();
             let _ = write!(line, "{} MHz", crate::lionel::frequency_label(frequency));
             Text::new(&line, Point::new(x, heading_y + 25), text).draw(target)?;
+            if status.lock == Lock::Fault && !panel.decoder_text.is_empty() {
+                return draw_decoder_text(
+                    target, &panel.decoder_text, x, heading_y + 53, if portrait { 15 } else { 39 }, 4,
+                );
+            }
             line.clear();
             if status.bandwidth_hz == 0 {
                 let _ = line.push_str(lock);
@@ -466,7 +490,7 @@ pub fn draw<
                     "{} {} {}k",
                     lock,
                     status.mode,
-                    f32::from(status.bandwidth_hz) / 1000.0
+                    status.bandwidth_hz as f32 / 1000.0
                 );
             }
             Text::new(&line, Point::new(x, heading_y + 50), accent).draw(target)?;

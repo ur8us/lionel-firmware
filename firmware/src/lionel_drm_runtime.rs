@@ -182,12 +182,12 @@ pub fn receive(command: u32, current: &AtomicU32) {
             let request = SELECT.load(Ordering::Relaxed);
             if request != service {
                 service = request;
-                decoder.select(u8::try_from(request).ok());
+                decoder.services.select(u8::try_from(request).ok());
                 AUDIO_GENERATION.store(0, Ordering::Release);
             }
             let page = PAGE.load(Ordering::Relaxed);
-            decoder.page = page as u16;
-            decoder.offset = (page >> 16) as u16;
+            decoder.services.page = page as u16;
+            decoder.services.offset = (page >> 16) as u16;
             decoder.push(&input, |_id, _params, _bytes, _crc| {
                 #[cfg(feature = "drm-hf-audio")]
                 {
@@ -400,21 +400,13 @@ pub async fn audio_task() {
     }
 }
 
-/// Exercise the actual CMX, DMA and external I/Q queue at the Mode E rate.
-/// Count verified control blocks and recovered multiplex frames within the
-/// same queue and CPU budget used for live reception.
+/// Recover DRM+ control and multiplex blocks on core 1.
 #[inline(never)]
-pub fn probe_mode_e(
-    command: u32,
-    current: &AtomicU32,
-    results: &Channel<CriticalSectionRawMutex, astra918_firmware::lionel_decoder::DecoderResult, 8>,
-    dropped: &AtomicU32,
-) {
+pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
     use astra918_firmware::{
-        lionel_decoder::{DecoderKind, DecoderResult},
+        lionel_drm::{Lock, receiver::Services},
         lionel_drm_mode_e::{FrameDecoder, Frontend},
     };
-    use core::fmt::Write;
     use embassy_time::Instant;
 
     const SYMBOL_SAMPLES: u64 = 600;
@@ -423,13 +415,16 @@ pub fn probe_mode_e(
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
     let mut decoder = FrameDecoder::default();
+    let mut services = Services::default();
+    let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
+    let mut last_fac = None;
     let mut next = None;
     let mut report_blocks = 0;
+    let mut power_sum = 0u64;
     let mut bucket = 0;
     let mut bucket_us = 0;
     let mut peak_us = 0;
-    let mut edge_db = None;
     while command == current.load(Ordering::Acquire) {
         let Some(iq) = dequeue_iq() else {
             cortex_m::asm::wfe();
@@ -441,34 +436,30 @@ pub fn probe_mode_e(
         if next.is_some_and(|n| n != iq.index) {
             frontend.reset();
             decoder.reset();
-            edge_db = None;
+            services.reset();
+            last_fac = None;
         }
         next = Some(iq.index + iq.samples.len() as u64);
         let started = Instant::now();
+        let (i, q) = iq.samples[0];
+        power_sum += u64::from(i32::from(i).unsigned_abs().pow(2))
+            + u64::from(i32::from(q).unsigned_abs().pow(2));
         for (i, q) in iq.samples {
             if frontend.push(i, q) {
-                let bins = frontend.carriers();
-                if decoder.push_symbol(bins).is_some() {
+                if let Some(frame) = decoder.push_symbol(frontend.carriers()) {
                     fac = fac.saturating_add(1);
+                    services.update_mode_e_fac(frame);
+                    last_fac = Some(iq.index);
                 }
-                if decoder.take_sdc().is_some() {
+                if let Some(block) = decoder.take_sdc() {
                     sdc = sdc.saturating_add(1);
+                    services.update_sdc(&block.data);
                 }
                 if decoder.take_msc().is_some() {
                     msc = msc.saturating_add(1);
                 }
-                let outer = (99..=106).fold(0.0, |power, bin| {
-                    power + bins[bin].norm_sqr() + bins[bins.len() - bin].norm_sqr()
-                });
-                let inner = (20..=27).fold(0.0, |power, bin| {
-                    power + bins[bin].norm_sqr() + bins[bins.len() - bin].norm_sqr()
-                });
-                edge_db = Some((10.0 * libm::log10f((outer + 1e-10) / (inner + 1e-10))) as i32);
             }
         }
-
-        // Charge entire 64-sample batches to the bucket in which they
-        // arrive. A bucket may cover nine or ten batches.
         let current_bucket = iq.index / SYMBOL_SAMPLES;
         if current_bucket != bucket {
             peak_us = peak_us.max(bucket_us);
@@ -478,30 +469,40 @@ pub fn probe_mode_e(
         bucket_us += started.elapsed().as_micros();
         report_blocks += 1;
         if report_blocks == REPORT_BLOCKS {
-            let mut result = DecoderResult::placeholder(command, DecoderKind::DrmVhfTest);
-            result.text.clear();
-            if let Some(timing) = frontend.timing() {
-                let _ = writeln!(
-                    result.text,
-                    "CP {:.0}% {:+.0} HZ",
-                    timing.confidence * 100.0,
-                    timing.offset_hz
-                );
-                if let Some(db) = edge_db {
-                    let _ = writeln!(result.text, "EDGE {db:+} DB");
-                }
+            let page = PAGE.load(Ordering::Relaxed);
+            services.page = page as u16;
+            services.offset = (page >> 16) as u16;
+            services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
+            let timing = frontend.timing();
+            let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < 60_000) {
+                Lock::Locked
+            } else if timing.is_some() {
+                Lock::Tracking
             } else {
-                let _ = writeln!(result.text, "SEARCHING CP");
+                Lock::Searching
+            };
+            let mut status = Status {
+                lock,
+                mode: 'E',
+                bandwidth_hz: 100_000,
+                ..Status::default()
+            };
+            if lock == Lock::Locked {
+                status = services.status(status);
+            }
+            if status != previous {
+                previous = status.clone();
+                REPORT.signal((command, status));
             }
             let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
+            let power = (power_sum / REPORT_BLOCKS as u64) as u32;
+            let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);
             defmt::info!(
-                "DRM Mode E: fac={} sdc={} msc={} peak_us={} iq_lost={}",
-                fac, sdc, msc, peak_us, drops
+                "DRM Mode E: fac={} sdc={} msc={} peak_us={} iq_lost={} power={} cp={}",
+                fac, sdc, msc, peak_us, drops, power, cp
             );
-            let _ = writeln!(result.text, "FAC {fac} SDC {sdc} MSC {msc}");
-            let _ = write!(result.text, "PEAK {peak_us} US\nIQ LOST {drops}");
-            let _ = results.try_send(result);
             report_blocks = 0;
+            power_sum = 0;
             peak_us = 0;
         }
     }

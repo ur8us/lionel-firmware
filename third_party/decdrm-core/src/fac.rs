@@ -130,7 +130,7 @@ const NUM_SERVICES: [[i8; 5]; 5] = [
     [0, -1, -1, -1, -1],
 ];
 
-fn decode_num_services(code: u32) -> Option<(u8, u8)> {
+pub fn decode_num_services(code: u32) -> Option<(u8, u8)> {
     for (a, row) in NUM_SERVICES.iter().enumerate() {
         for (d, &v) in row.iter().enumerate() {
             if v as i32 == code as i32 {

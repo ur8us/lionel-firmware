@@ -163,8 +163,8 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
 
     panel.drm_available = true;
     tap(&mut panel, &mut receiver, 350, 140);
-    assert_eq!(panel.screen, Screen::Decoder);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmVhfTest));
+    assert_eq!(panel.screen, Screen::Drm);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmVhf));
     tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::DecodersMore);
     assert_eq!(panel.active_decoder(), None);

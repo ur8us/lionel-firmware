@@ -63,9 +63,9 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
             assert_eq!(status.journaline_links[0].0, 1);
             assert_eq!(&status.journaline_links[0].1, "Headlines");
             initial_journaline = Some(stats[0].0);
-            decoder.page = 1;
+            decoder.services.page = 1;
         } else if !journaline && block == (seconds / 2) * 750 {
-            decoder.select(Some(1));
+            decoder.services.select(Some(1));
         }
         decoder.push(&normalized, |id, params, bytes, crc| {
             if key != Some(id) {
@@ -93,13 +93,13 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
         "{:?}: {:?}, {} frames / {} access units, PCM tuples {stats:?}",
         file.file_name(),
         status,
-        decoder.frames,
-        decoder.access_units
+        decoder.services.frames,
+        decoder.services.access_units
     );
     assert_eq!(status.lock, Lock::Locked);
     assert_eq!(status.mode, 'B');
     assert_eq!(status.bandwidth_hz, 10_000);
-    assert!(decoder.frames >= (seconds as u32 - 5) * 2);
+    assert!(decoder.services.frames >= (seconds as u32 - 5) * 2);
     assert!(stats[0].1 > 12_000);
     if status.services.len() > 1 {
         assert!(stats[1].1 > 12_000);

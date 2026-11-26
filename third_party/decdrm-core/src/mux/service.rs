@@ -874,7 +874,6 @@ impl Ensemble {
     /// Process a FAC block with a good CRC.
     pub fn update_fac(&mut self, fac: &Fac) -> Changes {
         let mut ch = Changes::default();
-        self.fac_count += 1;
         let c = fac.channel;
         if let Some(old) = self.channel {
             ch.channel = old.occupancy != c.occupancy
@@ -887,33 +886,52 @@ impl Ensemble {
         } else {
             ch.channel = true;
         }
-        let ri = c.reconfiguration_index;
+        self.channel = Some(c);
+        ch.merge(self.note_reconfiguration(c.reconfiguration_index));
+        ch.merge(self.update_fac_services(core::slice::from_ref(&fac.service), c.num_audio + c.num_data));
+        ch
+    }
+
+    /// Both service descriptors in a CRC-checked Mode E FAC share one frame.
+    pub fn update_mode_e_fac(&mut self, services: &[crate::fac::ServiceParams; 2], count: u8, reconfiguration: u8) -> Changes {
+        let mut ch = self.note_reconfiguration(reconfiguration);
+        ch.merge(self.update_fac_services(services, count));
+        ch
+    }
+
+    fn note_reconfiguration(&mut self, ri: u8) -> Changes {
+        let mut ch = Changes::default();
         if self.last_reconfiguration_index != 0 && ri == 0 {
             ch.merge(self.apply_next_configuration());
         }
         self.last_reconfiguration_index = ri;
-        self.channel = Some(c);
+        ch
+    }
 
-        let s = fac.service;
-        let i = usize::from(s.short_id & 3);
-        let svc = &mut self.services[i];
-        if svc.fac.map(|f| f.service_id) != Some(s.service_id) && svc.fac.is_some() {
-            // A different service now uses this Short Id: its SDC data is stale.
-            svc.clear_sdc();
-            ch.labels |= 1 << i;
-            ch.audio |= 1 << i;
-            ch.data |= 1 << i;
+    fn update_fac_services(&mut self, services: &[crate::fac::ServiceParams], count: u8) -> Changes {
+        let mut ch = Changes::default();
+        self.fac_count += 1;
+        for &s in services {
+            let i = usize::from(s.short_id & 3);
+            let svc = &mut self.services[i];
+            if svc.fac.map(|f| f.service_id) != Some(s.service_id) && svc.fac.is_some() {
+                // A different service now uses this Short Id: its SDC data is stale.
+                svc.clear_sdc();
+                ch.labels |= 1 << i;
+                ch.audio |= 1 << i;
+                ch.data |= 1 << i;
+            }
+            if svc.fac != Some(s) {
+                svc.fac = Some(s);
+                ch.services |= 1 << i;
+            }
+            self.fac_seen[i] = Some(self.fac_count);
         }
-        if svc.fac != Some(s) {
-            svc.fac = Some(s);
-            ch.services |= 1 << i;
-        }
-        self.fac_seen[i] = Some(self.fac_count);
 
         // More services known than the FAC announces (a false FAC CRC match, or services
         // removed by a reconfiguration): forget the least recently signalled ones. Dream
         // (`CParameter::SetNumOfServices`) resets all services in this case.
-        let total = usize::from(c.num_audio + c.num_data).clamp(1, MAX_SERVICES);
+        let total = usize::from(count).clamp(1, MAX_SERVICES);
         loop {
             let known: Vec<usize> = (0..MAX_SERVICES)
                 .filter(|&k| self.fac_seen[k].is_some())

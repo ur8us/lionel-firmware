@@ -16,7 +16,7 @@ pub enum DecoderKind {
     Wspr = 7,
     DrmHf = 8,
     Fst4w = 9,
-    DrmVhfTest = 10,
+    DrmVhf = 10,
     Sitor = 11,
     Js8 = 12,
     FreeDv700d = 13,
@@ -34,7 +34,7 @@ impl DecoderKind {
             7 => Some(Self::Wspr),
             8 => Some(Self::DrmHf),
             9 => Some(Self::Fst4w),
-            10 => Some(Self::DrmVhfTest),
+            10 => Some(Self::DrmVhf),
             11 => Some(Self::Sitor),
             12 => Some(Self::Js8),
             13 => Some(Self::FreeDv700d),
@@ -53,7 +53,7 @@ impl DecoderKind {
             Self::Wspr => "WSPR",
             Self::DrmHf => "HF DRM",
             Self::Fst4w => "FST4W-120",
-            Self::DrmVhfTest => "DRM+ TEST",
+            Self::DrmVhf => "VHF DRM",
             Self::Sitor => "SITOR-B",
             Self::Js8 => "JS8 NORMAL",
             Self::FreeDv700d => "FREEDV 700D",
@@ -66,7 +66,7 @@ impl DecoderKind {
     }
 
     pub const fn uses_drm_iq(self) -> bool {
-        matches!(self, Self::DrmHf | Self::DrmVhfTest)
+        matches!(self, Self::DrmHf | Self::DrmVhf)
     }
 
     pub fn slot_period_us(self) -> Option<u64> {
@@ -176,7 +176,7 @@ impl DecoderResult {
             }
             DecoderKind::Cw => "LISTENING FOR CW",
             DecoderKind::DrmHf => "SEARCHING DRM",
-            DecoderKind::DrmVhfTest => "SEARCHING MODE E",
+            DecoderKind::DrmVhf => "SEARCHING MODE E",
             DecoderKind::Sitor => "SEARCHING SITOR-B",
             DecoderKind::Js8 => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",

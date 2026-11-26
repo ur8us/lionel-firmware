@@ -198,7 +198,7 @@ impl Panel {
         match self.screen {
             Screen::Decoder | Screen::DecoderPresets => self.decoder,
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
-                Some(crate::lionel_decoder::DecoderKind::DrmHf)
+                self.decoder.or(Some(crate::lionel_decoder::DecoderKind::DrmHf))
             }
             _ => None,
         }
@@ -473,7 +473,10 @@ impl Panel {
                 Screen::DecodersMore => Screen::Decoders,
                 Screen::DecodersExtra => Screen::DecodersMore,
                 Screen::DecoderPresets => Screen::Decoder,
-                Screen::Drm => Screen::DecodersMore,
+                Screen::Drm => {
+                    self.decoder = None;
+                    Screen::DecodersMore
+                }
                 Screen::DrmServices | Screen::DrmJournaline => Screen::Drm,
                 Screen::Decoder => {
                     let from_more = matches!(
@@ -482,7 +485,6 @@ impl Panel {
                             crate::lionel_decoder::DecoderKind::Ft4
                                 | crate::lionel_decoder::DecoderKind::Wspr
                                 | crate::lionel_decoder::DecoderKind::Fst4w
-                                | crate::lionel_decoder::DecoderKind::DrmVhfTest
                         )
                     );
                     let from_extra = matches!(
@@ -549,18 +551,21 @@ impl Panel {
                 },
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
                 Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
-                Screen::DecodersMore if index == 2 && self.drm_available => {
+                Screen::DecodersMore if matches!(index, 2 | 4) && self.drm_available => {
+                    use crate::lionel_decoder::DecoderKind;
+                    self.decoder = Some(if index == 2 { DecoderKind::DrmHf } else { DecoderKind::DrmVhf });
                     self.drm = crate::lionel_drm::Status::default();
                     self.drm_service = None;
                     self.drm_channel = crate::lionel_drm::Channel::Mix;
                     self.drm_page = 0;
                     self.drm_offset = 0;
+                    self.decoder_text.clear();
                     self.screen = Screen::Drm;
                 }
                 Screen::Decoders | Screen::DecodersMore | Screen::DecodersExtra
                     if (screen == Screen::Decoders && index < 5)
                         || (screen == Screen::DecodersMore
-                            && (index < 2 || index == 3 || index == 4 && self.drm_available))
+                            && (index < 2 || index == 3))
                         || (screen == Screen::DecodersExtra
                             && (index < 2 || cfg!(feature = "freedv") && index < 4)) =>
                 {
@@ -1560,7 +1565,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             Text::new(kind.name(), Point::new(145, 40), text).draw(target)?;
             draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
             let presets = !panel.decoder_presets().is_empty();
-            if presets || kind == crate::lionel_decoder::DecoderKind::DrmVhfTest {
+            if presets {
                 draw_decoder_frequency(target, settings.frequency, Point::new(300, 40), text)?;
             }
             if presets {
@@ -1587,7 +1592,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             "WSPR",
             if panel.drm_available { "HF DRM" } else { "" },
             "FST4W-120",
-            if panel.drm_available { "DRM+ TEST" } else { "" },
+            if panel.drm_available { "VHF DRM" } else { "" },
             "MORE",
         ],
         Screen::DecodersExtra => [

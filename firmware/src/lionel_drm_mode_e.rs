@@ -278,6 +278,7 @@ mod tests {
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
         let mut fac = FrameDecoder::default();
+        let mut services = crate::lionel_drm::receiver::Services::default();
         let mut crc_good = 0;
         let mut sdc_good = 0;
         let mut msc_frames = 0;
@@ -293,12 +294,14 @@ mod tests {
             ) {
                 locked += 1;
                 if let Some(frame) = fac.push_symbol(frontend.carriers()) {
+                    services.update_mode_e_fac(frame);
                     if crc_good == 0 {
                         std::println!("First CRC-valid Mode E FAC {frame:?}");
                     }
                     crc_good += 1;
                 }
                 if let Some(sdc) = fac.take_sdc() {
+                    services.update_sdc(&sdc.data);
                     if sdc_good < 2 {
                         std::println!("Mode E SDC entities {:?}", decdrm_embedded_core::mux::parse_sdc(&sdc.data));
                     }
@@ -341,5 +344,12 @@ mod tests {
         assert!(msc_frames >= 10);
         assert!(access_units >= 10);
         assert!(messages >= 1);
+        let info = services.status(crate::lionel_drm::Status::default());
+        let service = &info.services[0];
+        assert_eq!(info.selected, Some(0));
+        assert_eq!(service.label, "Magnifico -");
+        assert_eq!(service.codec, "AAC");
+        assert_eq!(service.rate_hz, 24_000);
+        assert_eq!(service.channels, 1);
     }
 }
