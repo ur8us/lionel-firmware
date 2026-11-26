@@ -3,7 +3,11 @@ use embedded_hal_async::i2c::I2c;
 use crate::lionel_ui::Screen;
 
 pub const ADDRESS: u8 = 0x3b;
-const READ_COMMAND: [u8; 11] = [0xb5, 0xab, 0xa5, 0x5a, 0, 0, 0, 0x0e, 0, 0, 0];
+const MAX_POINTS: usize = 2;
+const REPORT_BYTES: usize = 2 + 6 * MAX_POINTS;
+const READ_COMMAND: [u8; 11] = [
+    0xb5, 0xab, 0xa5, 0x5a, 0, 0, 0, REPORT_BYTES as u8, 0, 0, 0,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point {
@@ -40,13 +44,13 @@ struct Slot {
     point: Option<Point>,
 }
 
-fn slots(data: &[u8; 32]) -> Option<heapless::Vec<Slot, 5>> {
-    let count = usize::from(data[1]);
-    if data[0] != 0 || count > 5 {
+fn slots(data: &[u8]) -> Option<heapless::Vec<Slot, MAX_POINTS>> {
+    let count = usize::from(*data.get(1)?);
+    if data[0] != 0 || count > MAX_POINTS {
         return None;
     }
     let mut slots = heapless::Vec::new();
-    for bytes in data[2..2 + 6 * count].chunks_exact(6) {
+    for bytes in data.get(2..2 + 6 * count)?.chunks_exact(6) {
         let event = match bytes[0] >> 6 {
             0 => Event::Down,
             1 => Event::Up,
@@ -69,7 +73,7 @@ fn slots(data: &[u8; 32]) -> Option<heapless::Vec<Slot, 5>> {
 }
 
 /// Decode the active points in a single report, without tracking a gesture.
-pub fn decode(data: &[u8; 32]) -> Contact {
+pub fn decode(data: &[u8]) -> Contact {
     let Some(slots) = slots(data) else { return Contact::Invalid; };
     let mut active = slots.iter().filter(|slot| slot.event != Event::Up);
     match (active.next(), active.next()) {
@@ -81,8 +85,10 @@ pub fn decode(data: &[u8; 32]) -> Contact {
 }
 
 /// Observed AXS busy and idle replies contain no coordinates or lift event.
-pub fn no_new_report(data: &[u8; 32]) -> bool {
-    matches!(data[0], 0x16 | 0x36 | 0x76) && data.iter().all(|&byte| byte == data[0])
+pub fn no_new_report(data: &[u8]) -> bool {
+    data.first().is_some_and(|&status| {
+        matches!(status, 0x16 | 0x36 | 0x76) && data.iter().all(|&byte| byte == status)
+    })
 }
 
 /// Track the controller's primary finger from a report interrupt through lift.
@@ -95,7 +101,7 @@ pub struct SingleTouch {
 impl SingleTouch {
     pub fn active(&self) -> bool { self.primary.is_some() }
 
-    pub fn read(&mut self, data: &[u8; 32], irq: bool, now: u64) -> Option<Contact> {
+    pub fn read(&mut self, data: &[u8], irq: bool, now: u64) -> Option<Contact> {
         let Some(slots) = slots(data) else { return None; };
         if slots.is_empty() {
             if irq {
@@ -163,9 +169,9 @@ impl SingleTouch {
     }
 }
 
-/// Issue the same combined write/read transaction used in the vendor driver.
-pub async fn read_report<I: I2c>(bus: &mut I) -> Result<[u8; 32], I::Error> {
-    let mut data = [0; 32];
+/// Use the vendor's repeated start and clock exactly the requested report.
+pub async fn read_report<I: I2c>(bus: &mut I) -> Result<[u8; REPORT_BYTES], I::Error> {
+    let mut data = [0; REPORT_BYTES];
     bus.write_read(ADDRESS, &READ_COMMAND, &mut data).await?;
     Ok(data)
 }
@@ -313,6 +319,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embedded_hal::i2c::{ErrorKind, ErrorType, Operation};
 
     fn report(slots:&[(u8,u8,u16,u16)])->[u8;32] {
         let mut raw=[0;32];raw[1]=slots.len() as u8;
@@ -322,6 +329,64 @@ mod tests {
             raw[offset+2]=(id<<4)|(y>>8) as u8;raw[offset+3]=y as u8;
         }
         raw
+    }
+
+    #[test]
+    fn emulated_i2c_reports_reject_bad_taps_and_select_am_repeatedly() {
+        use crate::lionel::{Mode, Settings};
+        use crate::lionel_ui::Panel;
+        use futures::executor::block_on;
+
+        struct Controller(core::array::IntoIter<Result<[u8; 32], ErrorKind>, 9>);
+        impl ErrorType for Controller {
+            type Error = ErrorKind;
+        }
+        impl I2c for Controller {
+            async fn transaction(&mut self, address: u8, ops: &mut [Operation<'_>])
+                -> Result<(), Self::Error>
+            {
+                assert_eq!(address, 0x3b);
+                let [Operation::Write(command), Operation::Read(report)] = ops else {
+                    panic!("a report requires one combined I2C transaction");
+                };
+                assert_eq!(*command, [0xb5, 0xab, 0xa5, 0x5a, 0, 0, 0, 14, 0, 0, 0]);
+                assert_eq!(report.len(), 14);
+                report.copy_from_slice(&self.0.next().unwrap()?[..14]);
+                Ok(())
+            }
+        }
+
+        for _ in 0..20 {
+            let mut controller = Controller([
+                Ok(report(&[(0, 0, 63, 149)])),
+                Ok([0x76; 32]),
+                Ok(report(&[(0, 1, 62, 153)])),
+                Ok(report(&[(1, 2, 556, 59)])), // orphan contact in CW
+                Ok(report(&[(1, 0, 556, 59)])),
+                Err(ErrorKind::Bus),
+                Ok(report(&[(1, 1, 604, 49)])), // recorded jump within CW
+                Ok(report(&[(0, 0, 242, 147)])),
+                Ok(report(&[(0, 1, 240, 135), (1, 2, 604, 49)])),
+            ].into_iter());
+            let mut sensor = SingleTouch::default();
+            let mut panel = Panel::default();
+            let mut tracker = Tracker::default();
+            let mut settings = Settings { mode: Mode::Usb, ..Settings::default() };
+            let mut applied = 0;
+            for n in 0..9 {
+                let Ok(packet) = block_on(read_report(&mut controller)) else { continue; };
+                if let Some(event) = sensor.read(&packet, true, n * 24_000)
+                    && let Some(next) = tracker.update(&mut panel, event, settings)
+                {
+                    settings = next;
+                    applied += 1;
+                }
+            }
+            assert!(controller.0.next().is_none());
+            assert_eq!(applied, 1);
+            assert_eq!(settings.mode, Mode::Am);
+            assert_eq!(panel.screen, Screen::Home);
+        }
     }
 
     #[test]

@@ -1266,8 +1266,10 @@ async fn touch_task(mut bus: touch_bus::Bus) {
         let now = Instant::now().as_micros();
         let contact = match report {
             Ok(Ok(report)) => {
-                for (word, bytes) in TOUCH_REPORT.iter().zip(report.chunks_exact(4)) {
-                    word.store(u32::from_le_bytes(bytes.try_into().unwrap()), Ordering::Relaxed);
+                for (word, bytes) in TOUCH_REPORT.iter().zip(report.chunks(4)) {
+                    let mut padded = [0; 4];
+                    padded[..bytes.len()].copy_from_slice(bytes);
+                    word.store(u32::from_le_bytes(padded), Ordering::Relaxed);
                 }
                 TOUCH_POLLS.fetch_add(1, Ordering::Relaxed);
                 if lionel_touch::no_new_report(&report) {
