@@ -164,6 +164,23 @@ The default image retains the original dependency set. Use `LIONEL_DRM=receive` 
 
 The host replay tests use the same decoder and codec bridge with a native FDK library. Set `LIONEL_DRM_IQ_DIR` to the external recording directory and `LIONEL_DRM_JOURNALINE_WAV` to a 48 kHz, 16-bit I/Q fixture containing Journaline. Run the two ignored integration tests with `cargo test --release -p astra918-firmware --features drm-hf-audio --test lionel_drm_replay -- --ignored --nocapture`. The KTWG fixture exercises the xHE-AAC and AAC programmes. A separate compressed Journaline fixture exercises page navigation with continuous programme decoding.
 
+### Pluto cable replay
+
+Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output connected through the 40 dB attenuator to Lionel. It uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
+
+```sh
+# Start by checking the carrier on the receiver's HF input.
+python3 scripts/pluto_drm.py carrier 29500000 --lo-hz 46900000 --seconds 8
+
+# Play a stereo I/Q recording as a digital RF signal.
+python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeE-IQ.wav' 99125000 --seconds 15
+
+# Translate to HF using a Pluto LO within its configured range.
+python3 scripts/pluto_drm.py replay '/media/dn/HDD500/Music/Magnifico-Pegica-ModeB-IQ.wav' 29500000 --lo-hz 46900000 --segment 0.25 --seconds 15
+```
+
+`--start` selects the position in the WAV. `--segment` controls how much is uploaded and repeated, and `--seconds` controls transmit time. A wider frequency offset requires a larger sample rate and leaves room for a shorter recording in Pluto's cyclic buffer. The short translated example checks RF playback. A continuous DRM lock also requires an uninterrupted waveform through acquisition and deinterleaving. The sender powers TX down and restores its settings on exit.
+
 ### DRM+ hardware test
 
 In the optional receive or audio image, tune the receiver within 40–130 MHz and open **More → Decoders → More → DRM+ Test**. The button requires the same 8 MiB startup PSRAM check as HF DRM. The probe uses the selected antenna and the CMX918 100 kHz / 240 ksps capture profile. Auto selects the VHF antenna in this range. Back restores the previous receiver configuration.
