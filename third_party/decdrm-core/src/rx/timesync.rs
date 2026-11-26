@@ -118,6 +118,7 @@ pub struct TimeSync {
     /// evaluations.
     rm_acc: [Cplx; 4],
     rm_acc_long: [Cplx; 4],
+    rm_phasors: [Vec<Cplx>; 4],
     /// Evaluations since mode detection (re)started (phase reference of the DFT).
     rm_count: usize,
     rm_len: usize,
@@ -172,6 +173,14 @@ impl TimeSync {
             rm_buf: Default::default(),
             rm_acc: [Cplx::new(0.0, 0.0); 4],
             rm_acc_long: [Cplx::new(0.0, 0.0); 4],
+            rm_phasors: RobustnessMode::ALL.map(|mode| {
+                let period = geom(mode).ts / STEP;
+                (0..period)
+                    .map(|n| {
+                        Cplx::from_polar(1.0, -2.0 * core::f32::consts::PI * n as Real / period as Real)
+                    })
+                    .collect()
+            }),
             rm_count: 0,
             rm_len: 0,
             rm_len_long: 0,
@@ -314,29 +323,51 @@ impl TimeSync {
         if self.next_eval < self.dec_base {
             self.next_eval = self.dec_base;
         }
+        let mut previous = None;
+        let mut correlation = [Cplx::new(0.0, 0.0); 4];
+        let mut power = [0.0; 4];
         while self.next_eval + span as i64 <= dec_end {
             let t = (self.next_eval - self.dec_base) as usize;
             let mut metric = [0.0; 4];
             let mut rho = [0.0; 4];
             for (m, g) in geoms.iter().enumerate() {
-                let mut c = Cplx::new(0.0, 0.0);
-                let mut p = 0.0;
-                for i in 0..g.g {
-                    let a = self.dec[t + i];
-                    let b = self.dec[t + i + g.nu];
-                    c += a * b.conj();
-                    p += a.norm_sqr() + b.norm_sqr();
+                if !self.mode_acq && m != sel {
+                    continue;
                 }
+                let sample = |index: usize| {
+                    let a = self.dec[index];
+                    let b = self.dec[index + g.nu];
+                    (a * b.conj(), a.norm_sqr() + b.norm_sqr())
+                };
+                if let Some(old) = previous {
+                    for i in old..t {
+                        let (leaving, leaving_power) = sample(i);
+                        let (entering, entering_power) = sample(i + g.g);
+                        correlation[m] += entering - leaving;
+                        power[m] += entering_power - leaving_power;
+                    }
+                } else {
+                    // Recompute the first window of each input batch to keep
+                    // numerical error from accumulating across a long stream.
+                    for i in t..t + g.g {
+                        let (c, p) = sample(i);
+                        correlation[m] += c;
+                        power[m] += p;
+                    }
+                }
+                let p = power[m].max(0.0);
+                let magnitude = correlation[m].norm();
                 // ML timing metric (Dream) and the normalised correlation coefficient.
-                metric[m] = c.norm() - 0.5 * p;
-                rho[m] = if p > 0.0 { 2.0 * c.norm() / p } else { 0.0 };
+                metric[m] = magnitude - 0.5 * p;
+                rho[m] = if p > 0.0 { 2.0 * magnitude / p } else { 0.0 };
             }
+            previous = Some(t);
 
             if self.mode_acq {
                 // Mode detection uses the normalised coefficient: the ML metric also
                 // carries the symbol-periodic power fluctuation of the pilots, which
                 // makes modes A and B (same 37.5 Hz symbol rate) hard to tell apart.
-                self.push_mode_values(&geoms, &rho);
+                self.push_mode_values(&rho);
                 self.rm_init += 1;
                 if self.rm_init >= self.rm_len + RM_BLOCKS {
                     // Unlike Dream (first reliable result wins) require the same mode
@@ -380,28 +411,24 @@ impl TimeSync {
     }
 
     /// Add one normalised guard correlation per mode to the sliding DFTs.
-    fn push_mode_values(&mut self, geoms: &[Geom; 4], rho: &[Real; 4]) {
-        // exp(-j2π·f·n) at each mode's symbol rate f = STEP/ts cycles per evaluation,
-        // with the phase computed exactly from n mod ts.
-        let phasor = |g: &Geom, n: usize| {
-            let k = (n * STEP) % g.ts;
-            Cplx::from_polar(1.0, -2.0 * core::f32::consts::PI * k as Real / g.ts as Real)
-        };
+    fn push_mode_values(&mut self, rho: &[Real; 4]) {
         let n = self.rm_count;
-        for (m, g) in geoms.iter().enumerate() {
-            let v = rho[m];
+        for (m, &v) in rho.iter().enumerate() {
+            let table = &self.rm_phasors[m];
+            let phasor = |index| table[index % table.len()];
             let b = &mut self.rm_buf[m];
             b.push_back(v);
-            self.rm_acc[m] += v * phasor(g, n);
-            self.rm_acc_long[m] += v * phasor(g, n);
+            let contribution = v * phasor(n);
+            self.rm_acc[m] += contribution;
+            self.rm_acc_long[m] += contribution;
             if b.len() > self.rm_len {
                 // The value leaving the short window.
                 let old = b[b.len() - 1 - self.rm_len];
-                self.rm_acc[m] -= old * phasor(g, n - self.rm_len);
+                self.rm_acc[m] -= old * phasor(n - self.rm_len);
             }
             if b.len() > self.rm_len_long {
                 let old = b.pop_front().unwrap_or(0.0);
-                self.rm_acc_long[m] -= old * phasor(g, n - self.rm_len_long);
+                self.rm_acc_long[m] -= old * phasor(n - self.rm_len_long);
             }
         }
         self.rm_count += 1;
@@ -564,6 +591,13 @@ impl TimeSync {
     fn guard_correlation(&self, rel: usize) -> Option<Real> {
         let g = self.sym_len - self.fft_len;
         let mut best: Option<Real> = None;
+        let mut previous = None;
+        let (mut correlation, mut power) = (Cplx::new(0.0, 0.0), 0.0);
+        let sample = |index: usize| {
+            let a: Cplx = self.buf[index];
+            let b = self.buf[index + self.fft_len];
+            (a * b.conj(), a.norm_sqr() + b.norm_sqr())
+        };
         for step in -4isize..=4 {
             let d = step * g as isize / 8;
             let first = rel as isize - g as isize + d;
@@ -572,13 +606,22 @@ impl TimeSync {
                 continue;
             }
             let first = first as usize;
-            let (mut c, mut p) = (Cplx::new(0.0, 0.0), 0.0);
-            for i in 0..g {
-                let (a, b) = (self.buf[first + i], self.buf[first + self.fft_len + i]);
-                c += a * b.conj();
-                p += a.norm_sqr() + b.norm_sqr();
+            if let Some(old) = previous {
+                for i in old..first {
+                    let (leaving, leaving_power) = sample(i);
+                    let (entering, entering_power) = sample(i + g);
+                    correlation += entering - leaving;
+                    power += entering_power - leaving_power;
+                }
+            } else {
+                for i in first..first + g {
+                    let (c, p) = sample(i);
+                    correlation += c;
+                    power += p;
+                }
             }
-            let rho = if p > 0.0 { 2.0 * c.norm() / p } else { 0.0 };
+            previous = Some(first);
+            let rho = if power > 0.0 { 2.0 * correlation.norm() / power } else { 0.0 };
             best = Some(best.map_or(rho, |b: Real| b.max(rho)));
         }
         best

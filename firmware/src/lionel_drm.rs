@@ -476,6 +476,58 @@ pub mod receiver {
         };
 
         #[test]
+        fn hf_timing_acquires_all_four_robustness_modes() {
+            use decdrm_embedded_core::{
+                fac::{ChannelParams, Fac},
+                params::RobustnessMode,
+                tx::{Transmitter, TxConfig},
+            };
+            for mode in RobustnessMode::ALL {
+                let config = TxConfig {
+                    mode,
+                    ..TxConfig::default()
+                };
+                let mut tx = Transmitter::new(config).unwrap();
+                let mut rx = Decoder::default();
+                let bits = vec![0; tx.msc_capacity().total_bits()];
+                let fac = Fac {
+                    channel: ChannelParams {
+                        enhancement: false,
+                        frame_index: 0,
+                        afs_valid: true,
+                        occupancy: config.occupancy,
+                        interleaving: config.interleaving,
+                        msc_mode: config.msc_mode,
+                        sdc_mode: config.sdc_mode,
+                        num_audio: 1,
+                        num_data: 0,
+                        reconfiguration_index: 0,
+                        toggle: false,
+                    },
+                    service: ServiceParams {
+                        service_id: 1,
+                        short_id: 0,
+                        audio_ca: false,
+                        language: 0,
+                        is_data: false,
+                        descriptor: 0,
+                        data_ca: false,
+                    },
+                };
+                for _ in 0..12 {
+                    let wave = tx.transmit_frame(&fac, &bits, None).unwrap();
+                    let iq: Vec<_> = wave.iter().flat_map(|iq| [iq.re, iq.im]).collect();
+                    for block in iq.chunks(512) {
+                        rx.push(block, |_, _, _, _| {});
+                    }
+                }
+                let status = rx.status(false);
+                assert_eq!(status.lock, Lock::Locked, "{mode:?}");
+                assert_eq!(status.mode, ['A', 'B', 'C', 'D'][mode.index()]);
+            }
+        }
+
+        #[test]
         fn mode_e_journaline_navigation_keeps_generating_audio_frames() {
             let mut services = Services::default();
             let audio = ServiceParams {
