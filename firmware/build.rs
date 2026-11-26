@@ -1,6 +1,32 @@
 use std::{env, fs, path::PathBuf};
 
+fn write_ui_font_rows() {
+    use embedded_graphics::{image::GetPixel, mono_font::ascii::FONT_10X20, pixelcolor::BinaryColor, prelude::*};
+    let font = FONT_10X20;
+    let width = font.character_size.width;
+    let height = font.character_size.height;
+    let columns = font.image.size().width / width;
+    let mut rows = Vec::new();
+    for glyph in 0..96 {
+        let left = glyph % columns * width;
+        let top = glyph / columns * height;
+        for y in 0..height {
+            let mut ink = 0u16;
+            for x in 0..width {
+                let point = Point::new((left + x) as i32, (top + y) as i32);
+                if font.image.pixel(point) == Some(BinaryColor::On) {
+                    ink |= 1 << x;
+                }
+            }
+            rows.extend(ink.to_le_bytes());
+        }
+    }
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lionel_font_rows.bin");
+    fs::write(output, rows).expect("write the Lionel UI font rows");
+}
+
 fn main() {
+    write_ui_font_rows();
     let dictionary = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("js8_dictionary.bin");
     println!("cargo:rerun-if-env-changed=LIONEL_JS8_SOURCE");
     if let Some(source) = env::var_os("LIONEL_JS8_SOURCE") {

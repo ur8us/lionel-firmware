@@ -14,6 +14,32 @@ pub const NATIVE_WIDTH: usize = 172;
 pub const STRIP_ROWS: usize = 32;
 pub const STRIP_BYTES: usize = NATIVE_WIDTH * STRIP_ROWS * 2;
 pub const FRAME_BYTES: usize = NATIVE_WIDTH * 640 * 2;
+const NATIVE_ROW_BYTES: usize = NATIVE_WIDTH * 2;
+
+#[inline]
+fn fill_pixels(bytes: &mut [u8], pixel: [u8; 2]) {
+    if bytes.len() == 2 {
+        bytes.copy_from_slice(&pixel);
+    } else if pixel[0] == pixel[1] {
+        bytes.fill(pixel[0]);
+    } else if bytes.as_ptr().cast::<u16>().is_aligned() {
+        // SAFETY: All bit patterns are valid in u32. The aligned middle
+        // contains whole pixel pairs and neither edge splits a pixel.
+        let (prefix, pairs, suffix) = unsafe { bytes.align_to_mut::<u32>() };
+        let word = u32::from_ne_bytes([pixel[0], pixel[1], pixel[0], pixel[1]]);
+        pairs.fill(word);
+        if !prefix.is_empty() {
+            prefix.copy_from_slice(&pixel);
+        }
+        if !suffix.is_empty() {
+            suffix.copy_from_slice(&pixel);
+        }
+    } else {
+        for output in bytes.chunks_exact_mut(2) {
+            output.copy_from_slice(&pixel);
+        }
+    }
+}
 
 /// Complete RGB565 image in the LCD's native row order, ready for DMA.
 pub struct Frame {
@@ -109,17 +135,16 @@ impl DrawTarget for Frame {
         let (row_a, col_a) = self.native_position(clipped.top_left);
         let (row_b, col_b) = self.native_position(last);
         let pixel = RawU16::from(color).into_inner().to_be_bytes();
+        if col_a.abs_diff(col_b) + 1 == NATIVE_WIDTH {
+            let start = row_a.min(row_b) * NATIVE_ROW_BYTES;
+            let end = (row_a.max(row_b) + 1) * NATIVE_ROW_BYTES;
+            fill_pixels(&mut self.pixels[start..end], pixel);
+            return Ok(());
+        }
         for row in row_a.min(row_b)..=row_a.max(row_b) {
-            let start = (row * NATIVE_WIDTH + col_a.min(col_b)) * 2;
-            let end = (row * NATIVE_WIDTH + col_a.max(col_b) + 1) * 2;
-            let bytes = &mut self.pixels[start..end];
-            if pixel[0] == pixel[1] {
-                bytes.fill(pixel[0]);
-            } else {
-                for output in bytes.chunks_exact_mut(2) {
-                    output.copy_from_slice(&pixel);
-                }
-            }
+            let start = row * NATIVE_ROW_BYTES + col_a.min(col_b) * 2;
+            let end = row * NATIVE_ROW_BYTES + (col_a.max(col_b) + 1) * 2;
+            fill_pixels(&mut self.pixels[start..end], pixel);
         }
         Ok(())
     }
@@ -287,16 +312,15 @@ impl DrawTarget for Strip<'_> {
         let start = col_a.min(col_b) * 2;
         let end = (col_a.max(col_b) + 1) * 2;
         let pixel = RawU16::from(color).into_inner().to_be_bytes();
+        if end - start == NATIVE_ROW_BYTES {
+            let start = (row_a.min(row_b) - self.first_row) * NATIVE_ROW_BYTES;
+            let end = (row_a.max(row_b) - self.first_row + 1) * NATIVE_ROW_BYTES;
+            fill_pixels(&mut self.pixels[start..end], pixel);
+            return Ok(());
+        }
         for row in row_a.min(row_b)..=row_a.max(row_b) {
-            let offset = (row - self.first_row) * NATIVE_WIDTH * 2;
-            let bytes = &mut self.pixels[offset + start..offset + end];
-            if pixel[0] == pixel[1] {
-                bytes.fill(pixel[0]);
-            } else {
-                for output in bytes.chunks_exact_mut(2) {
-                    output.copy_from_slice(&pixel);
-                }
-            }
+            let offset = (row - self.first_row) * NATIVE_ROW_BYTES;
+            fill_pixels(&mut self.pixels[offset + start..offset + end], pixel);
         }
         Ok(())
     }
@@ -307,6 +331,49 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    #[test]
+    fn scaled_text_matches_the_original_bitmap_in_both_sizes() {
+        use embedded_graphics::{
+            mono_font::{MonoTextStyle, ascii::FONT_10X20},
+            text::Text,
+        };
+        struct Reference<'a>(&'a mut super::Frame, i32);
+        impl OriginDimensions for Reference<'_> {
+            fn size(&self) -> Size { Size::new(320, 320) }
+        }
+        impl DrawTarget for Reference<'_> {
+            type Color = Rgb565;
+            type Error = Infallible;
+            fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(
+                &mut self, pixels: I,
+            ) -> Result<(), Self::Error> {
+                for Pixel(point, color) in pixels {
+                    let scale = |v| v * self.1 / 2;
+                    let start = Point::new(scale(point.x), scale(point.y));
+                    let end = Point::new(scale(point.x + 1), scale(point.y + 1));
+                    self.0.fill_solid(&Rectangle::new(
+                        Point::new(5, 9) + start, Size::new((end.x - start.x) as u32, (end.y - start.y) as u32),
+                    ), color)?;
+                }
+                Ok(())
+            }
+        }
+        let label = "0123456789 ABCD\nfg?!~ .é";
+        let origin = Point::new(5, 9);
+        for scale in [3, 4] {
+            let mut frame = super::Frame::new();
+            let mut reference = super::Frame::new();
+            if scale == 3 {
+                lionel_ui::draw_medium_text(&mut frame, label, origin, Rgb565::WHITE).unwrap();
+            } else {
+                lionel_ui::draw_large_key(&mut frame, label, origin).unwrap();
+            }
+            Text::new(label, Point::new(0, 15), MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE))
+                .draw(&mut Reference(&mut reference, scale)).unwrap();
+            assert_eq!(&frame.pixels()[..], &reference.pixels()[..], "scale {scale}");
+        }
+    }
 
     #[test]
     fn framebuffer_matches_strip_pixels_in_every_orientation() {

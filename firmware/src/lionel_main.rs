@@ -1649,7 +1649,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             } else {
                 settings.rotation
             };
-            if panel.orientation != orientation && (settings.rotation != 4 || !was_down) {
+            let touch_idle = !was_down && TOUCH_EVENTS.is_empty()
+                && TOUCH_LAST_ACTIVE.load(Ordering::Relaxed) == 0;
+            if panel.orientation != orientation && (settings.rotation != 4 || touch_idle) {
                 panel.orientation = orientation;
                 hold.observe(Instant::now().as_micros(), None);
                 if was_down {
@@ -1735,7 +1737,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             );
             let paint_status = panel.screen == Screen::Home && shown_status != Some(status_key)
                 && (immediate_status || Instant::now() >= status_at);
-            #[cfg(feature = "basic-receiver")]
+            #[cfg(any(feature = "basic-receiver", not(feature = "drm-hf")))]
             let paint_tuning = display_ready && !dirty && panel.screen == Screen::Home
                 && !clock_changed && !battery_changed && press_rows.is_none()
                 && displayed.is_some_and(|old: Settings| {
@@ -1743,7 +1745,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         && Settings { frequency: settings.frequency, ..old } == settings
                         && old.antenna_label() == settings.antenna_label()
                 });
-            #[cfg(not(feature = "basic-receiver"))]
+            #[cfg(all(not(feature = "basic-receiver"), feature = "drm-hf"))]
             let paint_tuning = false;
             dirty |= tuning_feedback && !paint_tuning;
             // On a view already shown, consume pending touch before painting.
@@ -1754,7 +1756,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             if handle_touch_first {
                 dirty |= clock_changed || battery_changed;
             } else if paint_tuning {
-                #[cfg(feature = "basic-receiver")]
+                #[cfg(any(feature = "basic-receiver", not(feature = "drm-hf")))]
                 {
                     let digits_changed = displayed.is_some_and(|old| old.frequency != settings.frequency);
                     display_ready = display.redraw_tuning(
@@ -1906,7 +1908,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         tracker.cancel(&mut panel);
                         continue;
                     }
-                    if presented.is_navigation_rebound(point, stamp) {
+                    if presented.is_navigation_rebound(panel.screen, point, stamp) {
                         defmt::info!("touch ignored: navigation rebound event_us={=u64}", stamp);
                         tracker.cancel(&mut panel);
                         continue;
@@ -1969,7 +1971,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 let screen_changed = panel.screen != old_screen;
                 if screen_changed {
                     if let Contact::Lifted(point) = contact {
-                        presented.left_view_at(point, stamp);
+                        presented.left_view_at(old_screen, point, stamp);
                     }
                     dirty = true;
                     press_rows = None;

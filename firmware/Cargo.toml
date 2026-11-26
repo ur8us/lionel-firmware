@@ -57,6 +57,7 @@ linked_list_allocator = { version = "0.10.5", default-features = false, optional
 
 [build-dependencies]
 cc = "=1.4.5"
+embedded-graphics = "=0.8.2"
 
 [dev-dependencies]
 rp-pac = { version = "=7.0.0", features = ["rp235x"] }

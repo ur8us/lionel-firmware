@@ -351,6 +351,46 @@ impl Display {
         true
     }
 
+    #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+    pub async fn redraw_tuning(
+        &mut self,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        digits_changed: bool,
+        status: Option<(u32, bool, astra918_firmware::lionel_ui::ReceiverStatus)>,
+    ) -> bool {
+        use astra918_firmware::{lionel_portrait, lionel_ui::{self, ReceiverStatus, ThemeTarget}};
+        if let Some(mut workspace) = crate::Workspace::try_acquire()
+            && let Some((frame, true)) = workspace.lcd_frame()
+        {
+            let started = Instant::now();
+            let orientation = panel.display_orientation();
+            frame.set_orientation(orientation);
+            frame.set_native_rows(0..640);
+            let _ = lionel_ui::redraw_home_tuning(frame, panel, settings, digits_changed);
+            if let Some((level, recording, state)) = status {
+                let mut target = ThemeTarget::new(frame, settings.theme);
+                if orientation % 2 == 0 {
+                    let _ = lionel_ui::draw_receive_status(&mut target, panel, settings, level as u8, recording, state);
+                } else {
+                    let _ = lionel_portrait::draw_receive_status(&mut target, panel, settings, recording);
+                }
+            }
+            let end = match orientation {
+                0 if !digits_changed && status.is_none() => 224,
+                1 if status.is_none() => 206,
+                1 => 245,
+                _ => 640,
+            };
+            return self.send_sram_pixels(frame.pixels(), end, started).await;
+        }
+        let (level, recording, state) = status.unwrap_or((
+            u32::from(panel.meter), panel.recording,
+            if panel.ready { ReceiverStatus::Ready } else { ReceiverStatus::Starting },
+        ));
+        self.redraw(panel, settings, level as u8, recording, state, None).await
+    }
+
     #[cfg(not(feature = "basic-receiver"))]
     async fn redraw_tile(
         &mut self,

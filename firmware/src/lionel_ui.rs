@@ -869,22 +869,7 @@ pub(crate) fn draw_decoder_text<D: DrawTarget<Color = Rgb565>>(
 pub(crate) fn draw_large_key<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, label: &str, origin: Point,
 ) -> Result<(), D::Error> {
-    struct Double<'a, D>(&'a mut D, Point);
-    impl<D: DrawTarget<Color=Rgb565>> OriginDimensions for Double<'_, D> {
-        fn size(&self) -> Size { Size::new(320, 320) }
-    }
-    impl<D: DrawTarget<Color=Rgb565>> DrawTarget for Double<'_, D> {
-        type Color=Rgb565; type Error=D::Error;
-        fn draw_iter<I: IntoIterator<Item=Pixel<Rgb565>>>(&mut self, pixels:I)->Result<(),Self::Error> {
-            for Pixel(p,c) in pixels {
-                self.0.fill_solid(&Rectangle::new(self.1 + Point::new(p.x*2,p.y*2), Size::new(2,2)),c)?;
-            }
-            Ok(())
-        }
-    }
-    let mut doubled = Double(target, origin);
-    Text::new(label, Point::new(0, 15), MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE)).draw(&mut doubled)?;
-    Ok(())
+    draw_scaled_text::<2, 1, _>(target, label, origin, Rgb565::WHITE)
 }
 
 /// 1.5× the standard 10×20 UI font, with deterministic 15×30 cells.
@@ -892,23 +877,40 @@ pub(crate) fn draw_large_key<D: DrawTarget<Color = Rgb565>>(
 pub(crate) fn draw_medium_text<D:DrawTarget<Color=Rgb565>>(
     target:&mut D,label:&str,origin:Point,color:Rgb565,
 )->Result<(),D::Error> {
-    struct Scale<'a,D>(&'a mut D,Point);
-    impl<D:DrawTarget<Color=Rgb565>> OriginDimensions for Scale<'_,D> {
-        fn size(&self)->Size {Size::new(640,640)}
-    }
-    impl<D:DrawTarget<Color=Rgb565>> DrawTarget for Scale<'_,D> {
-        type Color=Rgb565;type Error=D::Error;
-        fn draw_iter<I:IntoIterator<Item=Pixel<Rgb565>>>(&mut self,pixels:I)->Result<(),Self::Error> {
-            for Pixel(p,c) in pixels {
-                let x=p.x*3/2;let y=p.y*3/2;
-                let width=(p.x+1)*3/2-x;let height=(p.y+1)*3/2-y;
-                self.0.fill_solid(&Rectangle::new(self.1+Point::new(x,y),Size::new(width as u32,height as u32)),c)?;
+    draw_scaled_text::<3, 2, _>(target, label, origin, color)
+}
+
+/// Draw adjacent pixels in a glyph row with one solid fill. The table
+/// contains the existing FONT_10X20 glyphs in ASCII mapping order.
+fn draw_scaled_text<const N: i32, const D: i32, T: DrawTarget<Color = Rgb565>>(
+    target: &mut T, label: &str, origin: Point, color: Rgb565,
+) -> Result<(), T::Error> {
+    const ROWS: &[u8; 96 * 20 * 2] = include_bytes!(concat!(env!("OUT_DIR"), "/lionel_font_rows.bin"));
+    for (line, text) in label.split('\n').enumerate() {
+        for (column, ch) in text.chars().enumerate() {
+            let glyph = FONT_10X20.glyph_mapping.index(ch);
+            let left = origin.x + column as i32 * (10 * N / D);
+            let top = origin.y + line as i32 * (20 * N / D);
+            for (row, bytes) in ROWS[glyph * 40..(glyph + 1) * 40].chunks_exact(2).enumerate() {
+                let y = row as i32 * N / D;
+                let height = (row as i32 + 1) * N / D - y;
+                let mut ink = u16::from_le_bytes([bytes[0], bytes[1]]);
+                while ink != 0 {
+                    let start = ink.trailing_zeros();
+                    let run = (ink >> start).trailing_ones();
+                    let end = start + run;
+                    ink &= u16::MAX << end;
+                    let x = start as i32 * N / D;
+                    let width = end as i32 * N / D - x;
+                    target.fill_solid(
+                        &Rectangle::new(Point::new(left + x, top + y), Size::new(width as u32, height as u32)),
+                        color,
+                    )?;
+                }
             }
-            Ok(())
         }
     }
-    Text::new(label,Point::new(0,15),MonoTextStyle::new(&FONT_10X20,color))
-        .draw(&mut Scale(target,origin)).map(|_|())
+    Ok(())
 }
 
 /// Center the common 15x30 menu font, wrapping long labels at a word gap.

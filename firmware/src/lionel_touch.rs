@@ -260,7 +260,7 @@ pub async fn read<I: I2c>(bus: &mut I) -> Result<Contact, I::Error> {
 #[derive(Default)]
 pub struct PresentedView {
     shown: Option<(Screen, u8, u64)>,
-    navigation_lift: Option<(Point, u64)>,
+    navigation_lift: Option<(Screen, Point, u64)>,
 }
 
 impl PresentedView {
@@ -285,13 +285,16 @@ impl PresentedView {
         })
     }
 
-    pub fn left_view_at(&mut self, point: Point, lifted_at: u64) {
-        self.navigation_lift = Some((point, lifted_at));
+    pub fn left_view_at(&mut self, screen: Screen, point: Point, lifted_at: u64) {
+        self.navigation_lift = Some((screen, point, lifted_at));
     }
 
-    pub fn is_navigation_rebound(&self, point: Point, pressed_at: u64) -> bool {
-        self.navigation_lift.is_some_and(|(last, lifted_at)| {
-            pressed_at.saturating_sub(lifted_at) < 100_000
+    pub fn is_navigation_rebound(&self, screen: Screen, point: Point, pressed_at: u64) -> bool {
+        self.navigation_lift.is_some_and(|(previous, last, lifted_at)| {
+            // Repeated Back taps intentionally use the same coordinates
+            // in submenus. Home changes what those coordinates mean.
+            (previous == Screen::Home || screen == Screen::Home)
+                && pressed_at.saturating_sub(lifted_at) < 100_000
                 && last.x.abs_diff(point.x) <= 12 && last.y.abs_diff(point.y) <= 12
         })
     }
@@ -723,10 +726,12 @@ mod tests {
     #[test]
     fn a_navigation_rebound_does_not_block_a_tap_on_another_button() {
         let mut shown = PresentedView::default();
-        shown.left_view_at(Point { x: 555, y: 57 }, 1_000_000);
-        assert!(shown.is_navigation_rebound(Point { x: 556, y: 59 }, 1_063_000));
-        assert!(!shown.is_navigation_rebound(Point { x: 502, y: 65 }, 1_063_000));
-        assert!(!shown.is_navigation_rebound(Point { x: 556, y: 59 }, 1_101_000));
+        shown.left_view_at(Screen::Home, Point { x: 555, y: 57 }, 1_000_000);
+        assert!(shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_063_000));
+        assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 502, y: 65 }, 1_063_000));
+        assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_101_000));
+        shown.left_view_at(Screen::Settings, Point { x: 555, y: 57 }, 1_000_000);
+        assert!(!shown.is_navigation_rebound(Screen::More, Point { x: 556, y: 59 }, 1_063_000));
     }
 
     #[test]
