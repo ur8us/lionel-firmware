@@ -2586,9 +2586,11 @@ async fn main(spawner: Spawner) {
     embassy_rp::interrupt::SWI_IRQ_1.set_priority(embassy_rp::interrupt::Priority::P2);
     let usb_audio_spawner = USB_AUDIO_EXECUTOR.start(embassy_rp::interrupt::SWI_IRQ_1);
     let (flash_bytes, psram_bytes) = lionel_device_info::memory_sizes();
+    let flash_support = lionel_flash::FlashSupport::probe();
+    defmt::info!("settings flash: jedec={:x} cooperative={}", lionel_flash::JEDEC_ID.load(Ordering::Relaxed), flash_support.supported());
     #[cfg(feature = "drm-hf")]
     if let Some(bytes) = psram_bytes.filter(|&v| v >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
-        lionel_drm_runtime::init(bytes);
+        lionel_drm_runtime::init(bytes, flash_support.supported());
     }
     #[cfg(not(feature = "basic-receiver"))]
     embassy_rp::multicore::spawn_core1(p.CORE1, CORE1_STACK.take(), decoder_core);
@@ -2665,7 +2667,7 @@ async fn main(spawner: Spawner) {
     embassy_rp::interrupt::SWI_IRQ_2.set_priority(embassy_rp::interrupt::Priority::P3);
     CONTROL_EXECUTOR
         .start(embassy_rp::interrupt::SWI_IRQ_2)
-        .spawn(control_task(p.I2C1, p.PIN_7, p.PIN_6, p.FLASH, psram_bytes, reset, spawner.make_send()).unwrap());
+        .spawn(control_task(p.I2C1, p.PIN_7, p.PIN_6, p.FLASH, flash_support, psram_bytes, reset, spawner.make_send()).unwrap());
 }
 
 #[embassy_executor::task]
@@ -2674,6 +2676,7 @@ async fn control_task(
     scl: embassy_rp::Peri<'static, PIN_7>,
     sda: embassy_rp::Peri<'static, PIN_6>,
     flash: embassy_rp::Peri<'static, FLASH>,
+    flash_support: lionel_flash::FlashSupport,
     psram_bytes: Option<u32>,
     // Keep RESETN driven high for the receiver lifetime; dropping this GPIO
     // at the end of main would return it to an input and reset the CMX918.
@@ -2687,8 +2690,6 @@ async fn control_task(
             .await
             .is_ok();
     let mut flash = Storage::new_blocking(flash);
-    let flash_support = lionel_flash::FlashSupport::probe();
-    defmt::info!("settings flash: jedec={:x} cooperative={}", lionel_flash::JEDEC_ID.load(Ordering::Relaxed), flash_support.supported());
     let stored = load_settings(&mut flash);
     let saved_sequence = stored.map_or(0, |(_, sequence, _, _)| sequence);
     let saved_slot = stored.map(|(_, _, slot, _)| slot);

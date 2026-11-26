@@ -16,6 +16,7 @@ use linked_list_allocator::Heap;
 struct Storage {
     fast: Heap,
     bulk: Heap,
+    bulk_base: usize,
 }
 
 // Keep room for the largest timed decoder and its one-second PCM pre-roll.
@@ -32,6 +33,7 @@ struct PsramHeap(critical_section::Mutex<RefCell<Storage>>);
 static HEAP: PsramHeap = PsramHeap(critical_section::Mutex::new(RefCell::new(Storage {
     fast: Heap::empty(),
     bulk: Heap::empty(),
+    bulk_base: crate::lionel_device_info::PSRAM_BASE,
 })));
 
 // SAFETY: A cross-core critical section protects both exclusive heap regions.
@@ -55,8 +57,7 @@ unsafe impl GlobalAlloc for PsramHeap {
         if let Some(ptr) = NonNull::new(ptr) {
             critical_section::with(|cs| {
                 let mut heap = self.0.borrow_ref_mut(cs);
-                let psram = crate::lionel_device_info::PSRAM_BASE
-                    ..crate::lionel_device_info::PSRAM_BASE + 16 * 1024 * 1024;
+                let psram = heap.bulk_base..heap.bulk_base + heap.bulk.size();
                 let owner = if psram.contains(&ptr.as_ptr().addr()) {
                     &mut heap.bulk
                 } else {
@@ -69,7 +70,8 @@ unsafe impl GlobalAlloc for PsramHeap {
     }
 }
 
-pub fn init(bytes: u32) {
+pub fn init(bytes: u32, cooperative_flash: bool) {
+    let base = crate::lionel_device_info::psram_heap_base(bytes, cooperative_flash);
     // SAFETY: Startup verified this window. The reserved range is exclusive
     // to the allocator and this method runs once, before starting core 1.
     critical_section::with(|cs| unsafe {
@@ -78,8 +80,10 @@ pub fn init(bytes: u32) {
         // Keep the producer and consumer off the shared flash bus at the
         // continuous capture rate. The IQ ring shares the existing SRAM budget.
         heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
-        heap.bulk.init(crate::lionel_device_info::PSRAM_BASE as *mut u8, bytes as usize);
+        heap.bulk_base = base;
+        heap.bulk.init(base as *mut u8, bytes as usize);
     });
+    defmt::info!("DRM PSRAM heap at {:x}", base);
 }
 
 pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;

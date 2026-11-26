@@ -6,6 +6,25 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const PSRAM_BASE: usize = 0x1d00_0000;
 const PSRAM_CS_PIN: usize = 19;
 
+#[cfg(feature = "drm-hf")]
+pub fn psram_heap_base(bytes: u32, cooperative_flash: bool) -> usize {
+    const CACHED_PSRAM: usize = 0x1100_0000;
+    // The fallback ROM writer invalidates the whole cache. Use the cached
+    // alias only with the cooperative writer and a verified identity mapping.
+    if cooperative_flash && pac::XIP_CTRL.ctrl().read().en_secure() {
+        const PANE_BYTES: u32 = 4 * 1024 * 1024;
+        let identity = (0..bytes.div_ceil(PANE_BYTES)).all(|pane| {
+            let mapping = pac::QMI.atrans(4 + pane as usize).read();
+            let needed = (bytes - pane * PANE_BYTES).min(PANE_BYTES).div_ceil(4096);
+            u32::from(mapping.size()) >= needed && u32::from(mapping.base()) == pane * 1024
+        });
+        if identity {
+            return CACHED_PSRAM;
+        }
+    }
+    PSRAM_BASE
+}
+
 #[unsafe(no_mangle)]
 static LIONEL_PSRAM_BYTES: AtomicU32 = AtomicU32::new(0);
 

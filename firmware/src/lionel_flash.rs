@@ -17,11 +17,10 @@ enum Operation<'a> { Identify, Erase(u32), Program(u32, &'a [u8;256]) }
 struct Rom {
     connect: unsafe extern "C" fn(),
     exit: unsafe extern "C" fn(),
-    flush: unsafe extern "C" fn(),
 }
 impl Rom {
     fn new() -> Self {
-        Self { connect: rom_data::connect_internal_flash::ptr(), exit: rom_data::flash_exit_xip::ptr(), flush: rom_data::flash_flush_cache::ptr() }
+        Self { connect: rom_data::connect_internal_flash::ptr(), exit: rom_data::flash_exit_xip::ptr() }
     }
 }
 impl FlashSupport {
@@ -158,9 +157,20 @@ unsafe fn slice(operation: Operation<'_>, start: bool, rom: &Rom) -> u32 {
         result = u32::from(suspended);
     }
     pac::QMI.direct_csr().write_value(csr);
-    // Only settings change; cached firmware instructions remain valid while
-    // an operation is suspended. Flush once on completion, not each slice.
-    if result==0 && !matches!(operation,Operation::Identify) {unsafe { (rom.flush)(); }}
+    // Only invalidate the settings lines that changed, once the operation is
+    // complete. A full ROM cache flush would discard dirty PSRAM lines.
+    if result == 0 && let Some((address, bytes)) = match operation {
+        Operation::Erase(address) => Some((address, 4096)),
+        Operation::Program(address, _) => Some((address, 256)),
+        Operation::Identify => None,
+    } {
+        let mut offset = 0;
+        while offset < bytes {
+            // XIP cache maintenance, invalidate by virtual address, 8 bytes per line.
+            unsafe { ((0x1800_0002 + address + offset) as *mut u8).write_volatile(0) };
+            offset += 8;
+        }
+    }
     index = 0;
     while index < 10 {
         unsafe { registers.add(index).write_volatile(windows.as_ptr().add(index).read()) };
