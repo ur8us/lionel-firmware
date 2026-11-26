@@ -189,6 +189,8 @@ The cable test through the 40 dB attenuator showed a repeatable rise in received
 
 On a direct cable the received audio level rose substantially during 29.5 MHz tests at −60 and −48 dB TX gain. Across three receiver tuning offsets, the test found no narrow tone that tracked tuning. Two AM trials also failed to recover their commanded tones. Live HF DRM reception remains unverified. The VHF example uses Lionel's separate VHF input.
 
+Direct-cable carrier checks at 47.500 MHz (−60 dB TX gain) and 72.125 MHz (−48 dB) also found no line that tracked receiver tuning. The cable and the selected input were both HF, whose specified range is 2–40 MHz. These checks characterize the existing connection. A conducted VHF test uses the VHF connector and the VHF input selection. [47.500 MHz log](artifacts/drm-bench/digital-perf-direct-carrier-47500000.log) · [72.125 MHz log](artifacts/drm-bench/digital-perf-direct-carrier-72125000.log)
+
 ### VHF DRM
 
 In the optional receive or audio image, tune the receiver within 40–130 MHz and open **More → Decoders → More → VHF DRM**. The button requires the same 8 MiB startup PSRAM check as HF DRM. The decoder uses the selected antenna and the CMX918 100 kHz / 240 ksps capture profile. Auto selects the VHF antenna in this range. Back restores the previous receiver configuration.
