@@ -253,7 +253,7 @@ pub struct Receiver {
     acq_power: Option<Real>,
     /// Input samples in a row (whole chunks) above `ACQ_POWER_JUMP` × `acq_power`.
     loud_samples: usize,
-    pending: Vec<Cplx>,
+    pending: VecDeque<Cplx>,
     conj: bool,
     dc_hz: Real,
     track_hz: Real,
@@ -299,7 +299,7 @@ impl Receiver {
             resampler: FracResampler::new(),
             sro_hz: 0.0,
             res: Vec::new(),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             conj: false,
             dc_hz: 0.0,
             track_hz: 0.0,
@@ -476,14 +476,14 @@ impl Receiver {
         }
 
         if let Some(acq) = self.acq.as_mut() {
-            self.pending.extend_from_slice(&samples);
             // Keep only what the frequency search looked at (≈0.45 s), so no
-            // pre-signal data reaches time sync.
+            // pre-signal data reaches time sync. Drop old samples from the
+            // ring without copying the PSRAM history for every input block.
             let max_pending = freqacq::ANALYSIS_SPAN;
-            if self.pending.len() > max_pending {
-                let d = self.pending.len() - max_pending;
-                self.pending.drain(..d);
-            }
+            let recent = &samples[samples.len().saturating_sub(max_pending)..];
+            let discard = self.pending.len().saturating_sub(max_pending - recent.len());
+            self.pending.drain(..discard);
+            self.pending.extend(recent.iter().copied());
             if let Some(a) = acq.push(&samples) {
                 self.acq = None;
                 self.conj = a.inverted;
@@ -496,8 +496,8 @@ impl Receiver {
                 self.acq_power = Some(a.power);
                 self.loud_samples = 0;
                 self.status.inverted = a.inverted;
-                let pending = core::mem::take(&mut self.pending);
-                self.feed_baseband(&pending);
+                let mut pending = core::mem::take(&mut self.pending);
+                self.feed_baseband(pending.make_contiguous());
             }
         } else {
             self.feed_baseband(&samples);

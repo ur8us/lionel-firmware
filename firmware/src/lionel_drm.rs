@@ -489,6 +489,10 @@ pub mod receiver {
                 };
                 let mut tx = Transmitter::new(config).unwrap();
                 let mut rx = Decoder::default();
+                // Wrap the acquisition history before a real signal arrives.
+                for _ in 0..144 {
+                    rx.push(&[0.0; 512], |_, _, _, _| {});
+                }
                 let bits = vec![0; tx.msc_capacity().total_bits()];
                 let fac = Fac {
                     channel: ChannelParams {
