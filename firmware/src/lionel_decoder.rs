@@ -24,6 +24,8 @@ pub enum DecoderKind {
     FmAnalysis = 15,
     DrmSpectrumB = 16,
     DrmSpectrumE = 17,
+    DrmInfoB = 18,
+    DrmInfoE = 19,
 }
 impl DecoderKind {
     pub fn from_code(code: u32) -> Option<Self> {
@@ -45,6 +47,8 @@ impl DecoderKind {
             15 => Some(Self::FmAnalysis),
             16 => Some(Self::DrmSpectrumB),
             17 => Some(Self::DrmSpectrumE),
+            18 => Some(Self::DrmInfoB),
+            19 => Some(Self::DrmInfoE),
             _ => None,
         }
     }
@@ -67,6 +71,8 @@ impl DecoderKind {
             Self::FmAnalysis => "FM ANALYSIS",
             Self::DrmSpectrumB => "DRM B SPECTRUM",
             Self::DrmSpectrumE => "DRM E SPECTRUM",
+            Self::DrmInfoB => "DRM B STATION INFO",
+            Self::DrmInfoE => "DRM E STATION INFO",
         }
     }
 
@@ -80,8 +86,8 @@ impl DecoderKind {
 
     pub const fn drm_capture_mode(self) -> Option<Self> {
         match self {
-            Self::DrmHf | Self::DrmSpectrumB => Some(Self::DrmHf),
-            Self::DrmVhf | Self::DrmSpectrumE => Some(Self::DrmVhf),
+            Self::DrmHf | Self::DrmSpectrumB | Self::DrmInfoB => Some(Self::DrmHf),
+            Self::DrmVhf | Self::DrmSpectrumE | Self::DrmInfoE => Some(Self::DrmVhf),
             _ => None,
         }
     }
@@ -197,7 +203,8 @@ impl DecoderResult {
             DecoderKind::Sitor => "SEARCHING SITOR-B",
             DecoderKind::Js8 => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
-            DecoderKind::FmAnalysis | DecoderKind::DrmSpectrumB | DecoderKind::DrmSpectrumE => "MEASURING",
+            DecoderKind::FmAnalysis | DecoderKind::DrmSpectrumB | DecoderKind::DrmSpectrumE
+            | DecoderKind::DrmInfoB | DecoderKind::DrmInfoE => "MEASURING",
         });
         Self {
             generation,

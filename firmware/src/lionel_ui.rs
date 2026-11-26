@@ -149,6 +149,7 @@ pub enum Screen {
     FmAnalysis,
     RdsDetails,
     DrmSpectrum,
+    DrmTestInfo,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -175,6 +176,9 @@ pub struct Panel {
     rds_from_fm: bool,
     pub spectrum: Option<crate::lionel_analyzer::Spectrum>,
     pub(crate) spectrum_e: bool,
+    pub scan_stage: crate::lionel_drm::ScanStage,
+    pub scan_restart: bool,
+    pub(crate) scan_service: usize,
     pub drm_service: Option<u8>,
     pub drm_channel: crate::lionel_drm::Channel,
     pub drm_page: u16,
@@ -211,6 +215,11 @@ impl Panel {
                 DecoderKind::DrmSpectrumE
             } else {
                 DecoderKind::DrmSpectrumB
+            }),
+            Screen::DrmTestInfo => Some(if self.spectrum_e {
+                DecoderKind::DrmInfoE
+            } else {
+                DecoderKind::DrmInfoB
             }),
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
                 self.decoder.or(Some(crate::lionel_decoder::DecoderKind::DrmHf))
@@ -339,7 +348,14 @@ impl Panel {
             return (x >= 470).then_some(if y < 86 { 3 } else { 6 });
         }
         if self.screen == Screen::DrmSpectrum {
-            return (y <= 34 && x >= 300).then_some(if x < 470 { 2 } else { 3 });
+            return (y <= 34 && x >= 272).then_some(match x {
+                272..=377 => 2,
+                378..=483 => 3,
+                _ => 4,
+            });
+        }
+        if self.screen == Screen::DrmTestInfo {
+            return (y >= 133 && x >= 350).then_some(if x < 486 { 2 } else { 3 });
         }
         if matches!(self.screen, Screen::Audio | Screen::Squelch) {
             return if (144..=624).contains(&x) && (25..=78).contains(&y) { Some(14) }
@@ -501,6 +517,7 @@ impl Panel {
             self.screen = match screen {
                 Screen::More => Screen::Home,
                 Screen::FmAnalysis | Screen::DrmSpectrum => Screen::More,
+                Screen::DrmTestInfo => Screen::DrmSpectrum,
                 Screen::RdsDetails => {
                     self.decoder = None;
                     if self.rds_from_fm { Screen::FmAnalysis } else { Screen::More }
@@ -603,6 +620,21 @@ impl Panel {
                         self.spectrum_e = index == 2;
                         self.spectrum = None;
                     }
+                }
+                Screen::DrmSpectrum if index == 3 => {
+                    self.scan_stage = Default::default();
+                    self.scan_service = 0;
+                    self.drm = Default::default();
+                    self.screen = Screen::DrmTestInfo;
+                }
+                Screen::DrmTestInfo if index == 1 => {
+                    self.scan_stage = Default::default();
+                    self.scan_service = 0;
+                    self.drm = Default::default();
+                    self.scan_restart = true;
+                }
+                Screen::DrmTestInfo if index == 2 && self.drm.services.len() > 1 => {
+                    self.scan_service = (self.scan_service + 1) % self.drm.services.len();
                 }
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
                 Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
@@ -1650,6 +1682,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::DrmSpectrum {
         return crate::lionel_analyzer_ui::draw_spectrum(target, panel, settings);
     }
+    if screen == Screen::DrmTestInfo {
+        return crate::lionel_analyzer_ui::draw_drm_test_info(target, panel, settings);
+    }
     if matches!(screen, Screen::Decoder | Screen::RdsDetails) {
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(145, 40), text).draw(target)?;
@@ -1676,7 +1711,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     let labels = match screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            if panel.drm_available { "DRM SPECTRUM" } else { "" }, ""],
+            if panel.drm_available { "DRM TEST" } else { "" }, ""],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
         Screen::DecodersMore => [
             "FT4",
@@ -1704,7 +1739,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         ],
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => unreachable!(),
         Screen::Decoder => unreachable!(),
-        Screen::FmAnalysis | Screen::RdsDetails | Screen::DrmSpectrum => unreachable!(),
+        Screen::FmAnalysis | Screen::RdsDetails | Screen::DrmSpectrum | Screen::DrmTestInfo => unreachable!(),
         Screen::DecoderPresets => unreachable!(),
         Screen::Mode => ["LSB", "USB", "CW", settings.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match settings.mode {
@@ -1839,7 +1874,7 @@ impl Panel {
     pub fn display_orientation(&self) -> u8 {
         match self.screen {
             Screen::Splash => 2,
-            Screen::DrmSpectrum => self.orientation & 2,
+            Screen::DrmSpectrum | Screen::DrmTestInfo => self.orientation & 2,
             _ => self.orientation.min(3),
         }
     }
@@ -1872,8 +1907,14 @@ impl Panel {
                 }
                 _ => return None,
             }
-        } else if screen == Screen::DrmSpectrum && matches!(key, 2 | 3) {
-            (if key == 2 { 300 } else { 471 }, 2, 167, 32)
+        } else if screen == Screen::DrmSpectrum && matches!(key, 2 | 3 | 4) {
+            match key {
+                2 => (272, 0, 106, 35),
+                3 => (378, 0, 106, 35),
+                _ => (484, 0, 156, 35),
+            }
+        } else if screen == Screen::DrmTestInfo && matches!(key, 2 | 3) {
+            if key == 2 { (350, 133, 136, 39) } else { (486, 133, 154, 39) }
         } else if matches!(screen,Screen::Gain|Screen::LfAntenna) && matches!(key,14|16) {
             (304,if key==14 {40} else {126},320,34)
         } else if screen==Screen::Gain && matches!(key,1|2) {
@@ -1897,6 +1938,34 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_info_keeps_selected_drm_profile_and_rescans_on_request() {
+        use crate::lionel_decoder::DecoderKind;
+        let mut panel = Panel::default();
+        panel.screen = Screen::More;
+        panel.orientation = 1;
+        panel.drm_available = true;
+        let settings = Settings { frequency: 99_100_000, ..Settings::default() };
+        let tap = |p: &mut Panel, x, y| {
+            p.down(x, y);
+            p.up(x, y, settings);
+        };
+        tap(&mut panel, 350, 130);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
+        assert_eq!(panel.display_orientation(), 0);
+        tap(&mut panel, 550, 17);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoE));
+        assert_eq!(panel.display_orientation(), 0);
+        tap(&mut panel, 414, 151);
+        assert!(panel.scan_restart);
+        tap(&mut panel, 60, 100);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
+        tap(&mut panel, 320, 17);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumB));
+        tap(&mut panel, 550, 17);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoB));
+    }
 
     fn key_character(panel:&mut Panel, settings:Settings, ch:u8)->Option<Settings> {
         let i=FREQUENCY_KEYS.iter().position(|s| s.as_bytes()[0]==ch).unwrap();

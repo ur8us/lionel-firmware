@@ -210,6 +210,10 @@ Use `--channel right` for the opposite FM isolation measurement. The stereo refe
 
 Run `python3 scripts/measure_cpu_load.py` with the debug probe free to sample CPU load on both cores. It samples the processors' sleep and debug states without halting them. Leave the receiver on the desired screen for the whole measurement.
 
+### DRM diagnostic screens
+
+With the DRM receive build and 8 MiB of detected PSRAM, **More… → DRM Test** opens a landscape spectrum. Choose **DRM B** or **DRM E** for the narrow or VHF channel profile. **Info** records four contiguous seconds of I/Q into PSRAM and then reads the FAC and SDC control channels. It reports the station's advertised service names, codec, sample rate, channel count, service ID, programme type, and announced data applications. **Next** advances through the services and **Rescan** starts a new recording. The info scan works independently of the live audio decoder.
+
 The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages.
 
 On a direct cable the received audio level rose substantially during 29.5 MHz tests at −60 and −48 dB TX gain. Across three receiver tuning offsets, the test found no narrow tone that tracked tuning. Two AM trials also failed to recover their commanded tones. Live HF DRM reception remains unverified. The VHF example uses Lionel's separate VHF input.

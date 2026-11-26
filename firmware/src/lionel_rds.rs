@@ -3,6 +3,8 @@
 //! Block syndromes provide framing and reject corrupted groups.
 pub const PAGE_COUNT: u8 = 7;
 const RATE: u32 = 160_000;
+const MIX_DECIMATION: u32 = 4;
+const TIMING_RATE: u32 = RATE / MIX_DECIMATION;
 const CHIP_RATE: u32 = 2_375;
 const HYPOTHESES: usize = 16;
 const OFFSET: [u16; 5] = [0x0fc, 0x198, 0x168, 0x350, 0x1b4];
@@ -78,10 +80,10 @@ impl Timing {
         self.i += i;
         self.q += q;
         self.clock += CHIP_RATE;
-        if self.clock < RATE {
+        if self.clock < TIMING_RATE {
             return None;
         }
-        self.clock -= RATE;
+        self.clock -= TIMING_RATE;
         let (i, q) = (self.i, self.q);
         self.i = 0.;
         self.q = 0.;
@@ -297,6 +299,8 @@ pub fn format_page(data: &Data, page: u8) -> heapless::String<96> {
 
 pub struct Decoder {
     phase: u32,
+    baseband: (f32, f32),
+    integrated: u32,
     timings: [Timing; HYPOTHESES],
     locked: Option<usize>,
     lost: u32,
@@ -306,10 +310,12 @@ impl Default for Decoder {
     fn default() -> Self {
         let mut timings = [Timing::default(); HYPOTHESES];
         for (i, t) in timings.iter_mut().enumerate() {
-            t.clock = (i as u32 * RATE) / (HYPOTHESES as u32);
+            t.clock = (i as u32 * TIMING_RATE) / (HYPOTHESES as u32);
         }
         Self {
             phase: 0,
+            baseband: (0.0, 0.0),
+            integrated: 0,
             timings,
             locked: None,
             lost: 0,
@@ -329,6 +335,16 @@ impl Decoder {
         if self.lost > RATE * 5 {
             self.locked = None;
         }
+        // After mixing 57 kHz down, integrate four input samples once for all
+        // timing hypotheses. At 40 ksps each RDS chip still spans 16.8 samples.
+        self.baseband.0 += i;
+        self.baseband.1 += q;
+        self.integrated += 1;
+        if self.integrated < MIX_DECIMATION {
+            return false;
+        }
+        self.integrated = 0;
+        let (i, q) = core::mem::take(&mut self.baseband);
         let mut decoded = None;
         for (n, t) in self.timings.iter_mut().enumerate() {
             if let Some(group) = t.process(i, q) {

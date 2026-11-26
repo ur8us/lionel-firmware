@@ -1,8 +1,7 @@
 extern crate alloc;
 
-#[cfg(feature = "drm-hf-audio")]
 use alloc::vec::Vec;
-use astra918_firmware::lionel_drm::{Status, receiver::Decoder};
+use astra918_firmware::lionel_drm::{ScanStage, Status, receiver::{Decoder, scan_hf, scan_mode_e}};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::RefCell,
@@ -101,6 +100,11 @@ const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
 const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
 static IQ_WRITE: AtomicU32 = AtomicU32::new(0);
 static IQ_READ: AtomicU32 = AtomicU32::new(0);
+static SCAN_CAPTURED: AtomicU32 = AtomicU32::new(0);
+
+pub fn accepting_iq(generation: u32) -> bool {
+    SCAN_CAPTURED.load(Ordering::Acquire) != generation
+}
 
 fn slot(index: u32) -> *mut Iq {
     (&raw mut FAST_HEAP).cast::<Iq>().wrapping_add(index as usize & (IQ_BLOCKS - 1))
@@ -138,6 +142,8 @@ pub static SPECTRUM: embassy_sync::signal::Signal<
     CriticalSectionRawMutex,
     (u32, astra918_firmware::lionel_analyzer::Spectrum),
 > = embassy_sync::signal::Signal::new();
+pub static SCAN: embassy_sync::signal::Signal<CriticalSectionRawMutex, (u32, ScanStage, Status)> =
+    embassy_sync::signal::Signal::new();
 static AUDIO_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 #[inline(never)]
@@ -161,6 +167,76 @@ pub fn analyze_spectrum(command: u32, current: &AtomicU32, rate: u32) {
                 SPECTRUM.signal((command, spectrum));
             }
         }
+    }
+}
+
+/// Capture a finite contiguous recording to PSRAM before decoding metadata.
+/// Neither DRM profile depends on keeping the decoder ahead of the RF clock.
+#[inline(never)]
+pub fn scan_metadata(command: u32, current: &AtomicU32, rate: u32) {
+    use embassy_time::{Duration, Instant};
+    const SNAPSHOT_SECONDS: usize = 4;
+    let cap = rate as usize * SNAPSHOT_SECONDS;
+    let mut samples = Vec::<(i16, i16)>::new();
+    let mut outcome = ScanStage::NoMemory;
+    let mut status = Status::default();
+    if samples.try_reserve_exact(cap).is_ok() {
+        SCAN.signal((command, ScanStage::Capturing, Status::default()));
+        let started = Instant::now();
+        let mut next = None;
+        let mut restarts = 0u32;
+        while command == current.load(Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(10)
+            && samples.len() < cap
+        {
+            let Some(iq) = dequeue_iq() else {
+                cortex_m::asm::wfe();
+                continue;
+            };
+            if iq.generation != command {
+                continue;
+            }
+            if next.is_some_and(|index| index != iq.index) {
+                samples.clear();
+                restarts += 1;
+            }
+            next = Some(iq.index + iq.samples.len() as u64);
+            let remaining = cap - samples.len();
+            samples.extend_from_slice(&iq.samples[..remaining.min(iq.samples.len())]);
+        }
+        if command != current.load(Ordering::Acquire) {
+            return;
+        }
+        SCAN_CAPTURED.store(command, Ordering::Release);
+        outcome = ScanStage::CaptureInterrupted;
+        if samples.len() == cap {
+            SCAN.signal((command, ScanStage::Decoding, Status::default()));
+            let decoding = Instant::now();
+            status = if rate == 240_000 {
+                scan_mode_e(&samples, || command == current.load(Ordering::Acquire))
+            } else {
+                scan_hf(&samples, || command == current.load(Ordering::Acquire))
+            };
+            outcome = ScanStage::Complete;
+            defmt::info!(
+                "DRM scan rate={} samples={} capture_us={=u64} decode_us={=u64} restarts={} FAC={} SDC={} services={}",
+                rate, cap, (decoding - started).as_micros(), decoding.elapsed().as_micros(),
+                restarts, status.digital.fac, status.digital.sdc, status.services.len(),
+            );
+            for service in &status.services {
+                defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));
+            }
+        } else {
+            defmt::warn!("DRM scan incomplete: rate={} collected={} restarts={}", rate, samples.len(), restarts);
+        }
+    }
+    SCAN_CAPTURED.store(command, Ordering::Release);
+    drop(samples);
+    if command == current.load(Ordering::Acquire) {
+        SCAN.signal((command, outcome, status));
+    }
+    while command == current.load(Ordering::Acquire) {
+        cortex_m::asm::wfe();
     }
 }
 

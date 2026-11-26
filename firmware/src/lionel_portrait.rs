@@ -407,7 +407,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     let labels: [&str; 6] = match panel.screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            if panel.drm_available { "DRM SPECTRUM" } else { "" }, ""],
+            if panel.drm_available { "DRM TEST" } else { "" }, ""],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
         Screen::DecodersMore => [
             "FT4",

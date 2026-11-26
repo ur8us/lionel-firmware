@@ -594,6 +594,12 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             DecoderKind::DrmSpectrumE => {
                 lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 240_000)
             }
+            DecoderKind::DrmInfoB => {
+                lionel_drm_runtime::scan_metadata(command, &DECODER_COMMAND, 48_000)
+            }
+            DecoderKind::DrmInfoE => {
+                lionel_drm_runtime::scan_metadata(command, &DECODER_COMMAND, 240_000)
+            }
             _ => unreachable!(),
         }
         return;
@@ -1552,6 +1558,22 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             dirty = true;
         }
         #[cfg(feature = "drm-hf")]
+        if panel.screen == Screen::DrmTestInfo {
+            if core::mem::take(&mut panel.scan_restart)
+                && selected_decoder == desired_decoder
+            {
+                decoder_stream_boundary();
+                dirty = true;
+            }
+            if let Some((generation, stage, status)) = lionel_drm_runtime::SCAN.try_take()
+                && generation == DECODER_COMMAND.load(Ordering::Acquire)
+            {
+                panel.scan_stage = stage;
+                panel.drm = status;
+                dirty = true;
+            }
+        }
+        #[cfg(feature = "drm-hf")]
         if desired_decoder.is_some_and(DecoderKind::uses_drm_iq) {
             lionel_drm_runtime::SELECT.store(
                 panel.drm_service.map_or(u32::MAX, u32::from),
@@ -2196,8 +2218,8 @@ async fn engine_task(mut capture: capture::Capture) {
                         #[cfg(feature = "drm-hf")]
                         if let Some(capture_mode) = drm_capture() {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
-                            if DecoderKind::from_code(generation & DECODER_MASK)
-                                == Some(capture_mode)
+                            if DecoderKind::from_code(generation & DECODER_MASK) == Some(capture_mode)
+                                && lionel_drm_runtime::accepting_iq(generation)
                             {
                                 if !lionel_drm_runtime::enqueue_iq(lionel_drm_runtime::Iq {
                                     generation,

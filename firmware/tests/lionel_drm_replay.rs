@@ -43,6 +43,34 @@ fn samples(file: &Path) -> BufReader<File> {
     }
 }
 
+#[test]
+#[ignore = "requires local DRM Mode B WAV and Mode E PCM I/Q fixtures"]
+fn station_info_decodes_four_second_snapshots() {
+    use astra918_firmware::lionel_drm::receiver::{scan_hf, scan_mode_e};
+    fn take(mut file: impl Read, count: usize) -> Vec<(i16, i16)> {
+        let mut bytes = vec![0; count * 4];
+        file.read_exact(&mut bytes).unwrap();
+        bytes.chunks_exact(4).map(|p| (
+            i16::from_le_bytes([p[0], p[1]]), i16::from_le_bytes([p[2], p[3]]),
+        )).collect()
+    }
+    let mode_b = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
+    let mode_e = PathBuf::from(std::env::var_os("LIONEL_DRM_MODE_E_RAW").unwrap());
+    let status_b = scan_hf(&take(samples(&mode_b), 4 * 48_000), || true);
+    let status_e = scan_mode_e(&take(File::open(mode_e).unwrap(), 4 * 240_000), || true);
+    println!("Mode B station scan: {status_b:?}");
+    println!("Mode E station scan: {status_e:?}");
+    for (status, mode) in [(&status_b, 'B'), (&status_e, 'E')] {
+        assert_eq!(status.mode, mode);
+        assert!(status.digital.fac > 0 && status.digital.sdc > 0);
+        assert_eq!(status.digital.msc, 0);
+        assert!(!status.services.is_empty());
+        assert!(status.services.iter().any(|s| s.rate_hz > 0));
+    }
+    assert_eq!(status_b.services[0].label, "DecDRM Radio");
+    assert!(status_b.services.iter().any(|s| s.applications.iter().any(|a| a.id == Some(0x44a))));
+}
+
 #[cfg(feature = "drm-hf-audio")]
 fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
     let mut input = samples(file);

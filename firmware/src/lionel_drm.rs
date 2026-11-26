@@ -44,6 +44,28 @@ pub struct Service {
     pub rate_hz: u32,
     pub channels: u8,
     pub id: u8,
+    pub service_id: Option<u32>,
+    pub language: Option<&'static str>,
+    pub programme_type: Option<&'static str>,
+    pub applications: heapless::Vec<DataApplication, 4>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DataApplication {
+    pub id: Option<u16>,
+    pub stream: u8,
+    pub domain: u8,
+    pub packet_mode: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanStage {
+    #[default]
+    Capturing,
+    Decoding,
+    Complete,
+    NoMemory,
+    CaptureInterrupted,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -112,6 +134,7 @@ pub mod receiver {
         rx: Receiver,
         config: Option<MscConfig>,
         pub services: Services,
+        metadata_only: bool,
     }
 
     impl Default for Decoder {
@@ -126,6 +149,7 @@ pub mod receiver {
                 }),
                 config: None,
                 services: Services::default(),
+                metadata_only: false,
             }
         }
     }
@@ -356,10 +380,24 @@ pub mod receiver {
                     use core::fmt::Write;
                     let _ = write!(label, "Service {}", service.short_id + 1);
                 }
+                let mut entry = Service {
+                    id: service.short_id,
+                    service_id: service.service_id(),
+                    language: service.fac_language(),
+                    programme_type: service.programme_type(),
+                    label,
+                    ..Service::default()
+                };
+                for app in service.applications.iter().take(entry.applications.capacity()) {
+                    let _ = entry.applications.push(super::DataApplication {
+                        id: app.user_app_id(),
+                        stream: app.stream_id,
+                        domain: app.app_domain,
+                        packet_mode: app.packet_mode,
+                    });
+                }
                 if let Some(params) = service.audio.as_ref() {
-                    let _ = result.services.push(Service {
-                        id: service.short_id,
-                        label,
+                    entry = Service {
                         codec: match params.codec {
                             AudioCodec::XheAac => "xHE-AAC",
                             AudioCodec::Aac if params.mode == AudioMode::ParametricStereo => {
@@ -375,15 +413,12 @@ pub mod receiver {
                             params.sample_rate_hz
                         },
                         channels: if params.mode == AudioMode::Mono { 1 } else { 2 },
-                    });
+                        ..entry
+                    };
                 } else {
-                    let _ = result.services.push(Service {
-                        id: service.short_id,
-                        label,
-                        codec: if service.is_data() { "Data" } else { "Awaiting SDC" },
-                        ..Service::default()
-                    });
+                    entry.codec = if service.is_data() { "Data" } else { "Awaiting SDC" };
                 }
+                let _ = result.services.push(entry);
             }
             if let Some(page) = self.pages.get(&self.page) {
                 result.journaline_title = StringLabel::from_label(Some(&page.title));
@@ -452,6 +487,10 @@ pub mod receiver {
             Self { services: Services::for_firmware(), ..Self::default() }
         }
 
+        pub fn for_metadata() -> Self {
+            Self { metadata_only: true, ..Self::for_firmware() }
+        }
+
         /// Feed 48 ksample/s interleaved I/Q, normalized to ±1.
         pub fn push(
             &mut self,
@@ -471,7 +510,7 @@ pub mod receiver {
                     }
                     _ => {}
                 }
-                let config = self.services.ensemble.msc_config();
+                let config = if self.metadata_only { None } else { self.services.ensemble.msc_config() };
                 if self.config != config {
                     self.config = config;
                     self.rx.set_msc_config(config);
@@ -500,6 +539,48 @@ pub mod receiver {
                 ..Status::default()
             })
         }
+    }
+
+    pub fn scan_hf(samples: &[(i16, i16)], mut active: impl FnMut() -> bool) -> Status {
+        let mut decoder = Decoder::for_metadata();
+        let mut input = [0.0f32; 512];
+        for block in samples.chunks_exact(256) {
+            if !active() {
+                break;
+            }
+            for (pair, &(i, q)) in input.chunks_exact_mut(2).zip(block) {
+                pair[0] = f32::from(i) / 32768.0;
+                pair[1] = f32::from(q) / 32768.0;
+            }
+            decoder.push(&input, |_, _, _, _| {});
+        }
+        decoder.status(false)
+    }
+
+    pub fn scan_mode_e(samples: &[(i16, i16)], mut active: impl FnMut() -> bool) -> Status {
+        use crate::lionel_drm_mode_e::{FrameDecoder, Frontend};
+        let mut frontend = Frontend::default();
+        let mut decoder = FrameDecoder::default();
+        let mut services = Services::for_firmware();
+        for &(i, q) in samples {
+            if frontend.push(i, q) {
+                if !active() {
+                    break;
+                }
+                if let Some(fac) = decoder.push_symbol_with_metrics(frontend.carriers(), None) {
+                    services.update_mode_e_fac(fac);
+                }
+                if let Some(block) = decoder.take_sdc() {
+                    services.update_sdc(&block.data);
+                }
+            }
+        }
+        services.status(Status {
+            lock: if services.stage().0 { Lock::Locked } else if frontend.timing().is_some() { Lock::Tracking } else { Lock::Searching },
+            mode: 'E',
+            bandwidth_hz: 100_000,
+            ..Status::default()
+        })
     }
 
     type StringLabel = heapless::String<24>;

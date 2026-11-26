@@ -133,20 +133,26 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     Text::new(&frequency, Point::new(141, 24), text).draw(target)?;
     button(
         target,
-        Rectangle::new(Point::new(300, 2), Size::new(167, 32)),
+        Rectangle::new(Point::new(273, 2), Size::new(104, 32)),
         "DRM B",
         !panel.spectrum_e,
     )?;
     if settings.frequency >= 40_000_000 {
         button(
             target,
-            Rectangle::new(Point::new(471, 2), Size::new(167, 32)),
+            Rectangle::new(Point::new(379, 2), Size::new(104, 32)),
             "DRM E",
             panel.spectrum_e,
         )?;
     } else {
-        Text::new("DRM E: 40 MHz+", Point::new(478, 24), text).draw(target)?;
+        Text::new("E: 40 MHz+", Point::new(391, 24), text).draw(target)?;
     }
+    button(
+        target,
+        Rectangle::new(Point::new(485, 2), Size::new(153, 32)),
+        "INFO",
+        panel.pressed_key() == Some(4),
+    )?;
 
     const PLOT: Rectangle = Rectangle::new(Point::new(142, 42), Size::new(448, 104));
     target.fill_solid(&PLOT, Rgb565::BLACK)?;
@@ -185,5 +191,83 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     Text::new("0", Point::new(363, 165), text).draw(target)?;
     Text::new(right, Point::new(540, 165), text).draw(target)?;
     Text::new("dBFS", Point::new(594, 165), text).draw(target)?;
+    Ok(())
+}
+
+pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    settings: &Settings,
+) -> Result<(), D::Error> {
+    use crate::lionel_drm::{Lock, ScanStage};
+    let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
+    let text = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+    let status = &panel.drm;
+    let mode = if panel.spectrum_e { 'E' } else { 'B' };
+    let mut line = String::<72>::new();
+    let _ = write!(line, "DRM {mode} STATION INFO  {}.{:03} MHz",
+        settings.frequency / 1_000_000, settings.frequency / 1000 % 1000);
+    Text::new(&line, Point::new(142, 21), title).draw(target)?;
+
+    let message = match panel.scan_stage {
+        ScanStage::Capturing => "Capturing 4 seconds of I/Q",
+        ScanStage::Decoding => "Decoding recorded FAC and SDC",
+        ScanStage::NoMemory => "Insufficient PSRAM for scan",
+        ScanStage::CaptureInterrupted => "I/Q interrupted. Rescan to retry",
+        ScanStage::Complete if status.digital.fac == 0 => "No valid DRM FAC received",
+        ScanStage::Complete if status.digital.sdc == 0 => "FAC received. No valid SDC",
+        ScanStage::Complete if status.lock != Lock::Locked => "Partial result from recording",
+        ScanStage::Complete => "Scan complete",
+    };
+    if panel.scan_stage == ScanStage::Complete {
+        line.clear();
+        let stream = status.digital;
+        let _ = write!(line, "Mode {}  {} kHz  {}  {} streams  {:.1} kbps",
+            status.mode, status.bandwidth_hz / 1000, stream.modulation, stream.streams,
+            stream.bitrate as f32 / 1000.0);
+        Text::new(&line, Point::new(142, 43), text).draw(target)?;
+        line.clear();
+        let _ = write!(line, "FAC {}  SDC {}", stream.fac, stream.sdc);
+        Text::new(&line, Point::new(142, 59), text).draw(target)?;
+    }
+    if let Some(service) = status.services.get(panel.scan_service) {
+        line.clear();
+        let _ = write!(line, "{}  ({}/{})", service.label, panel.scan_service + 1, status.services.len());
+        Text::new(&line, Point::new(142, 81), title).draw(target)?;
+        line.clear();
+        let _ = write!(line, "{}", service.codec);
+        if service.rate_hz != 0 {
+            let _ = write!(line, "  {} Hz  {} ch", service.rate_hz, service.channels);
+        }
+        if let Some(id) = service.service_id {
+            let _ = write!(line, "  ID {id:06X}");
+        }
+        if let Some(language) = service.language {
+            let _ = write!(line, "  {language}");
+        }
+        Text::new(&line, Point::new(142, 98), text).draw(target)?;
+        if let Some(programme) = service.programme_type.filter(|_| service.rate_hz != 0) {
+            Text::new(programme, Point::new(473, 98), text).draw(target)?;
+        }
+        for (index, app) in service.applications.iter().enumerate() {
+            line.clear();
+            let name = if app.id == Some(0x44a) { "Journaline" }
+                else if app.packet_mode { "Data packets" } else { "Data stream" };
+            let _ = write!(line, "{name} S{}", app.stream);
+            if let Some(id) = app.id {
+                let _ = write!(line, " {:X}:{id:04X}", app.domain);
+            }
+            Text::new(&line, Point::new(
+                142 + 246 * (index % 2) as i32, 115 + 15 * (index / 2) as i32,
+            ), text).draw(target)?;
+        }
+    }
+    Text::new(message, Point::new(142, 155), text).draw(target)?;
+    button(target, Rectangle::new(Point::new(351, 134), Size::new(134, 36)),
+        "RESCAN", panel.pressed_key() == Some(2))?;
+    if status.services.len() > 1 {
+        button(target, Rectangle::new(Point::new(487, 134), Size::new(151, 36)),
+            "NEXT", panel.pressed_key() == Some(3))?;
+    }
     Ok(())
 }
