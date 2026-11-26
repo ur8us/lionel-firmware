@@ -2857,10 +2857,16 @@ async fn storage_task(mut flash:Storage,support:lionel_flash::FlashSupport,mut s
 async fn main(spawner: Spawner) {
     // The linker places the core-0 stack above the decoder workspace.
     embassy_rp::install_core0_stack_guard().expect("core-0 stack guard");
-    let p = embassy_rp::init(Default::default());
+    let mut config = embassy_rp::config::Config::default();
+    if matches!(option_env!("LIONEL_CLOCK_MHZ"), Some("180")) {
+        config.clocks = embassy_rp::clocks::ClockConfig::system_freq(180_000_000)
+            .expect("180 MHz system PLL");
+    }
+    let p = embassy_rp::init(config);
     // AP3032 CTRL is pulled high on the PCB. Disable it immediately, before
     // display reset/initialization, so uninitialized GRAM stays invisible.
     let backlight_enable = Output::new(p.PIN_37, Level::Low);
+    defmt::info!("System clock {} Hz", embassy_rp::clocks::clk_sys_freq());
     use embassy_rp::interrupt::InterruptExt;
     embassy_rp::interrupt::SWI_IRQ_0.set_priority(embassy_rp::interrupt::Priority::P3);
     let realtime = REALTIME.start(embassy_rp::interrupt::SWI_IRQ_0);

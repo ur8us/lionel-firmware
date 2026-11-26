@@ -117,6 +117,9 @@ def main():
     drm_features = {"off": "", "receive": ",drm-hf", "audio": ",drm-hf-audio"}
     if drm not in drm_features:
         raise ValueError("LIONEL_DRM must be off, receive or audio")
+    clock_mhz = os.environ.get("LIONEL_CLOCK_MHZ", "150")
+    if clock_mhz not in ("150", "180"):
+        raise ValueError("LIONEL_CLOCK_MHZ must be 150 or 180")
     artifacts = root / "artifacts"
     if drm != "off":
         artifacts /= "drm-" + drm
@@ -129,11 +132,15 @@ def main():
         artifacts = artifacts / ("lionel" + suffix) if drm == "off" else artifacts.with_name(artifacts.name + suffix)
     elif drm == "off" and full_receiver:
         artifacts /= "lionel-full"
+    if clock_mhz == "180":
+        artifacts = (artifacts / "lionel-180mhz" if artifacts == root / "artifacts"
+                     else artifacts.with_name(artifacts.name + "-180mhz"))
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "build.json").unlink(missing_ok=True)
     before = source_hash(root)
     linker_map = artifacts / "lionel.map"
     build_env = os.environ.copy()
+    build_env["LIONEL_CLOCK_MHZ"] = clock_mhz
     build_env.setdefault("SOURCE_DATE_EPOCH", str(int(time.time())))
     build = subprocess.run(
         [
@@ -170,6 +177,7 @@ def main():
         "js8_dictionary": js8_dictionary,
         "target": "thumbv8m.main-none-eabihf",
         "basic_receiver": basic,
+        "system_clock_hz": int(clock_mhz) * 1_000_000,
         "usb_vid": f"0x{vid:04x}",
         "usb_pid": f"0x{pid:04x}",
         "hardware_tested": False,
