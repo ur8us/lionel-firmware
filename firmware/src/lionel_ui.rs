@@ -146,6 +146,9 @@ pub enum Screen {
     CwPitch,
     Squelch,
     LfAntenna,
+    FmAnalysis,
+    RdsDetails,
+    DrmSpectrum,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -167,6 +170,11 @@ pub struct Panel {
     preset_failed: bool,
     pub drm_available: bool,
     pub drm: crate::lionel_drm::Status,
+    pub fm_report: Option<crate::lionel_analyzer::FmReport>,
+    pub(crate) fm_test: u8,
+    rds_from_fm: bool,
+    pub spectrum: Option<crate::lionel_analyzer::Spectrum>,
+    pub(crate) spectrum_e: bool,
     pub drm_service: Option<u8>,
     pub drm_channel: crate::lionel_drm::Channel,
     pub drm_page: u16,
@@ -195,13 +203,30 @@ pub struct Panel {
 
 impl Panel {
     pub fn active_decoder(&self) -> Option<crate::lionel_decoder::DecoderKind> {
+        use crate::lionel_decoder::DecoderKind;
         match self.screen {
-            Screen::Decoder | Screen::DecoderPresets => self.decoder,
+            Screen::Decoder | Screen::DecoderPresets | Screen::RdsDetails => self.decoder,
+            Screen::FmAnalysis => Some(DecoderKind::FmAnalysis),
+            Screen::DrmSpectrum => Some(if self.spectrum_e {
+                DecoderKind::DrmSpectrumE
+            } else {
+                DecoderKind::DrmSpectrumB
+            }),
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
                 self.decoder.or(Some(crate::lionel_decoder::DecoderKind::DrmHf))
             }
             _ => None,
         }
+    }
+
+    fn open_rds_details(&mut self, from_fm: bool) {
+        self.decoder = Some(crate::lionel_decoder::DecoderKind::Rds);
+        self.decoder_page = 0;
+        self.decoder_page_count = crate::lionel_rds::PAGE_COUNT;
+        self.decoder_text.clear();
+        let _ = self.decoder_text.push_str("SEARCHING RDS");
+        self.rds_from_fm = from_fm;
+        self.screen = Screen::RdsDetails;
     }
 
     pub(crate) fn decoder_presets(&self) -> &'static [Preset] {
@@ -310,6 +335,12 @@ impl Panel {
             return Some(0);
         }
         if self.screen == Screen::DeviceInfo { return None; }
+        if self.screen == Screen::FmAnalysis {
+            return (x >= 470).then_some(if y < 86 { 3 } else { 6 });
+        }
+        if self.screen == Screen::DrmSpectrum {
+            return (y <= 34 && x >= 300).then_some(if x < 470 { 2 } else { 3 });
+        }
         if matches!(self.screen, Screen::Audio | Screen::Squelch) {
             return if (144..=624).contains(&x) && (25..=78).contains(&y) { Some(14) }
                 else if (144..=284).contains(&x) && (88..=160).contains(&y) { Some(15) }
@@ -469,6 +500,11 @@ impl Panel {
         } else if key == 0 {
             self.screen = match screen {
                 Screen::More => Screen::Home,
+                Screen::FmAnalysis | Screen::DrmSpectrum => Screen::More,
+                Screen::RdsDetails => {
+                    self.decoder = None;
+                    if self.rds_from_fm { Screen::FmAnalysis } else { Screen::More }
+                }
                 Screen::Settings | Screen::Decoders => Screen::More,
                 Screen::DecodersMore => Screen::Decoders,
                 Screen::DecodersExtra => Screen::DecodersMore,
@@ -547,8 +583,27 @@ impl Panel {
                     0 if cfg!(feature = "basic-receiver") => self.screen = Screen::Settings,
                     0 => self.screen = Screen::Decoders,
                     1 => self.screen = Screen::Settings,
+                    2 if !cfg!(feature = "basic-receiver") => {
+                        self.fm_report = None;
+                        self.fm_test = 0;
+                        self.screen = Screen::FmAnalysis;
+                    }
+                    3 if !cfg!(feature = "basic-receiver") => self.open_rds_details(false),
+                    4 if self.drm_available => {
+                        self.spectrum = None;
+                        self.spectrum_e = settings.frequency >= 40_000_000;
+                        self.screen = Screen::DrmSpectrum;
+                    }
                     _ => {}
                 },
+                Screen::FmAnalysis if index == 2 => self.open_rds_details(true),
+                Screen::FmAnalysis if index == 5 => self.fm_test = (self.fm_test + 1) % 3,
+                Screen::DrmSpectrum if index == 1 || index == 2 && settings.frequency >= 40_000_000 => {
+                    if self.spectrum_e != (index == 2) {
+                        self.spectrum_e = index == 2;
+                        self.spectrum = None;
+                    }
+                }
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
                 Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
                 Screen::DecodersMore if matches!(index, 2 | 4) && self.drm_available => {
@@ -588,7 +643,7 @@ impl Panel {
                     let _ = self.decoder_text.push_str("STARTING CORE");
                     self.screen = Screen::Decoder;
                 }
-                Screen::Decoder if index == 5 && self.decoder_page_count > 1 => {
+                Screen::Decoder | Screen::RdsDetails if index == 5 && self.decoder_page_count > 1 => {
                     self.decoder_page = (self.decoder_page + 1) % self.decoder_page_count.max(1);
                     self.decoder_text.clear();
                     let _ = self.decoder_text.push_str("LOADING");
@@ -1560,7 +1615,13 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if screen == Screen::Decoder {
+    if screen == Screen::FmAnalysis {
+        return crate::lionel_analyzer_ui::draw_fm(target, panel, settings, false);
+    }
+    if screen == Screen::DrmSpectrum {
+        return crate::lionel_analyzer_ui::draw_spectrum(target, panel, settings);
+    }
+    if matches!(screen, Screen::Decoder | Screen::RdsDetails) {
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(145, 40), text).draw(target)?;
             draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
@@ -1585,7 +1646,8 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     }
     let labels = match screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
-        Screen::More => ["DECODERS", "SETTINGS", "", "", "", ""],
+        Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
+            if panel.drm_available { "DRM SPECTRUM" } else { "" }, ""],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
         Screen::DecodersMore => [
             "FT4",
@@ -1613,6 +1675,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         ],
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => unreachable!(),
         Screen::Decoder => unreachable!(),
+        Screen::FmAnalysis | Screen::RdsDetails | Screen::DrmSpectrum => unreachable!(),
         Screen::DecoderPresets => unreachable!(),
         Screen::Mode => ["LSB", "USB", "CW", settings.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match settings.mode {
@@ -1702,7 +1765,7 @@ pub(crate) fn draw_splash<D: DrawTarget<Color = Rgb565>>(
 
 /// Render the current screen with a visible outline while a key is held.
 #[inline(never)]
-#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
+#[cfg_attr(all(target_arch = "arm", feature = "basic-receiver"), unsafe(link_section = ".data.ram_func"))]
 pub fn draw<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
@@ -1713,7 +1776,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         return draw_splash(target, &clip);
     }
     let target = &mut ThemeTarget::new(target, settings.theme);
-    if panel.orientation % 2 == 1 {
+    if panel.display_orientation() % 2 == 1 {
         return crate::lionel_portrait::draw(
             target,
             panel,
@@ -1744,10 +1807,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
 
 impl Panel {
     pub fn display_orientation(&self) -> u8 {
-        if self.screen == Screen::Splash {
-            2
-        } else {
-            self.orientation.min(3)
+        match self.screen {
+            Screen::Splash => 2,
+            Screen::DrmSpectrum => self.orientation & 2,
+            _ => self.orientation.min(3),
         }
     }
 
@@ -1779,6 +1842,8 @@ impl Panel {
                 }
                 _ => return None,
             }
+        } else if screen == Screen::DrmSpectrum && matches!(key, 2 | 3) {
+            (if key == 2 { 300 } else { 471 }, 2, 167, 32)
         } else if matches!(screen,Screen::Gain|Screen::LfAntenna) && matches!(key,14|16) {
             (304,if key==14 {40} else {126},320,34)
         } else if screen==Screen::Gain && matches!(key,1|2) {

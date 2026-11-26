@@ -192,6 +192,10 @@ static LCD_STRIP_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_DRAW_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FRAME_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FAULTS: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(feature = "basic-receiver"))]
+static FM_ANALYSIS_UPDATES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "drm-hf")]
+static DRM_SPECTRUM_UPDATES: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_DMA_STALLS: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_PIO_STALLS: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_CORRECTION_PPM: AtomicI32 = AtomicI32::new(0);
@@ -290,7 +294,7 @@ static UI_REPLY: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 // Low 4 bits select the decoder; upper bits identify the stream generation.
 // Queue sends are nonblocking: a slow decoder can never stall the receiver.
-const DECODER_MASK: u32 = 15;
+const DECODER_MASK: u32 = 31;
 static DRM_CAPTURE: AtomicU32 = AtomicU32::new(0);
 
 fn drm_capture() -> Option<DecoderKind> {
@@ -318,6 +322,9 @@ static DECODER_AUDIO: Channel<CriticalSectionRawMutex, AudioBlock, DECODER_AUDIO
     Channel::new();
 static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_RESULT_CAPACITY> =
     Channel::new();
+#[cfg(not(feature = "basic-receiver"))]
+static FM_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_analyzer::FmReport)> =
+    Signal::new();
 static DECODER_CLOCK: Channel<
     CriticalSectionRawMutex,
     (u32, lionel_dcf77::DateTime, u64),
@@ -477,6 +484,7 @@ fn decoder_core() -> ! {
     let mut efr_packets = 0u32;
     let mut last_efr_time: Option<lionel_dcf77::DateTime> = None;
     let mut rds = lionel_rds::Decoder::default();
+    let mut fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
     let mut cw = astra918_firmware::lionel_cw::Decoder::default();
     let mut last_page = u32::MAX;
     let mut timed: Option<TimedSession> = None;
@@ -506,6 +514,12 @@ fn decoder_core() -> ! {
                 DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
                     command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
                 ),
+                DecoderKind::DrmSpectrumB => {
+                    lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 48_000)
+                }
+                DecoderKind::DrmSpectrumE => {
+                    lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 240_000)
+                }
                 _ => unreachable!(),
             }
             continue;
@@ -526,6 +540,9 @@ fn decoder_core() -> ! {
             efr_packets = 0;
             last_efr_time = None;
             rds = lionel_rds::Decoder::default();
+            if kind == DecoderKind::FmAnalysis {
+                fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
+            }
             sitor = astra918_firmware::lionel_sitor::Decoder::default();
             cw = astra918_firmware::lionel_cw::Decoder::default();
             last_page = u32::MAX;
@@ -881,6 +898,17 @@ fn decoder_core() -> ! {
                         text: String::try_from("SELECT A PRESET OR USB MODE").unwrap(),
                     });
                     last_report = 1;
+                }
+            } else if kind == DecoderKind::FmAnalysis {
+                if block.mode == Mode::Wfm && block.sample_rate == 160_000 {
+                    if !continuous {
+                        fm_analyzer = astra918_firmware::lionel_analyzer::FmAnalyzer::default();
+                    }
+                    for &sample in &block.samples[..usize::from(block.len)] {
+                        if let Some(report) = fm_analyzer.push(sample) {
+                            FM_REPORT.signal((command, report));
+                        }
+                    }
                 }
             } else if command & DECODER_MASK == DecoderKind::Rds as u32 {
                 let page = DECODER_PAGE.load(Ordering::Acquire);
@@ -1335,7 +1363,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
 async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     use astra918_firmware::{
         lionel_touch::{Contact, Tracker},
-        lionel_ui::{Panel, ReceiverStatus, receiver_status},
+        lionel_ui::{Panel, ReceiverStatus, Screen, receiver_status},
     };
     let mut panel = Panel::default();
     panel.device_info = device_info;
@@ -1422,6 +1450,24 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         }
         PANEL_STAGE.store(1, Ordering::Relaxed);
         let desired_decoder = panel.active_decoder();
+        #[cfg(not(feature = "basic-receiver"))]
+        if panel.screen == Screen::FmAnalysis
+            && let Some((generation, reading)) = FM_REPORT.try_take()
+            && generation == DECODER_COMMAND.load(Ordering::Acquire)
+        {
+            panel.fm_report = Some(reading);
+            FM_ANALYSIS_UPDATES.fetch_add(1, Ordering::Relaxed);
+            dirty = true;
+        }
+        #[cfg(feature = "drm-hf")]
+        if panel.screen == Screen::DrmSpectrum
+            && let Some((generation, spectrum)) = lionel_drm_runtime::SPECTRUM.try_take()
+            && generation == DECODER_COMMAND.load(Ordering::Acquire)
+        {
+            panel.spectrum = Some(spectrum);
+            DRM_SPECTRUM_UPDATES.fetch_add(1, Ordering::Relaxed);
+            dirty = true;
+        }
         #[cfg(feature = "drm-hf")]
         if desired_decoder.is_some_and(DecoderKind::uses_drm_iq) {
             lionel_drm_runtime::SELECT.store(
@@ -2089,7 +2135,10 @@ async fn engine_task(mut capture: capture::Capture) {
                                 audio_index = 0;
                                 decoder_len = 0;
                             }
-                            let selected = generation & DECODER_MASK != 0;
+                            let kind = DecoderKind::from_code(generation & DECODER_MASK);
+                            let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
+                            let selected = kind.is_some() && (!fm_analysis || settings.mode == Mode::Wfm);
+                            let multiplex_scale = if fm_analysis { 0.5 } else { 1.0 };
                             let voice = cfg!(feature = "freedv")
                                 && matches!(settings.mode, Mode::Usb | Mode::Lsb)
                                 && DecoderKind::from_code(generation & DECODER_MASK)
@@ -2098,7 +2147,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                 let i_scaled = i32::from(i) >> 8;
                                 let q_scaled = i32::from(q) >> 8;
                                 block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                let audio = decoder.process_for_decoder(i, q, selected);
+                                let audio = decoder.process_for_decoder_scaled(i, q, selected, multiplex_scale);
                                 if let Some(sample) = audio.decoder {
                                     decoder_samples[decoder_len] = sample;
                                     decoder_len += 1;
@@ -2389,7 +2438,7 @@ async fn apply(
         })
         .await
         .map_err(|_| Error::Timeout)?;
-        let drm = drm_capture();
+        let drm = drm_capture().and_then(DecoderKind::drm_capture_mode);
         let codec_rate = if next.mode == Mode::Wfm && drm.is_none() {
             Rate::Hz48000
         } else {
@@ -3056,7 +3105,7 @@ async fn control_task(
             if drm_capture().is_some() || requested.is_some() {
                 let supported = cfg!(feature = "drm-hf")
                     && psram_bytes.is_some_and(|n| n >= 8 * 1024 * 1024)
-                    && (requested != Some(DecoderKind::DrmVhf)
+                    && (requested.and_then(DecoderKind::drm_capture_mode) != Some(DecoderKind::DrmVhf)
                         || current.frequency >= 40_000_000);
                 if requested.is_some() && !supported {
                     UI_REPLY.signal(false);

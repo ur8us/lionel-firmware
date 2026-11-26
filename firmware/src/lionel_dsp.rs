@@ -216,11 +216,18 @@ impl ReceiveDsp {
         self.process_for_decoder(i, q, false)
     }
     /// Selects an auxiliary signal without altering speaker or USB output.
+    #[inline]
+    pub fn process_for_decoder(&mut self, i: i16, q: i16, enabled: bool) -> AudioFrame {
+        self.process_for_decoder_scaled(i, q, enabled, 1.0)
+    }
+
     // Keep the high-rate discriminator/filter loop in internal SRAM. Its
     // execution time must not depend on LCD code evicting XIP cache lines.
     #[inline(never)]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
-    pub fn process_for_decoder(&mut self, i: i16, q: i16, enabled: bool) -> AudioFrame {
+    pub fn process_for_decoder_scaled(
+        &mut self, i: i16, q: i16, enabled: bool, multiplex_scale: f32,
+    ) -> AudioFrame {
         let gate_needed=self.gate_threshold>0.0 && !matches!(self.active,ActiveDsp::Wfm(_)|ActiveDsp::Nfm(_));
         if gate_needed {
             let i=f32::from(i)/32768.0;let q=f32::from(q)/32768.0;
@@ -244,7 +251,7 @@ impl ReceiveDsp {
                 AudioFrame {
                     speaker: speaker.map(pcm),
                     usb: usb.map(pcm),
-                    decoder: mpx.map(pcm),
+                    decoder: mpx.map(|value| pcm(value * multiplex_scale)),
                 }
             }
             other => {

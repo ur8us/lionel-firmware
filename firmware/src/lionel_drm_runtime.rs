@@ -135,7 +135,35 @@ pub static PAGE: AtomicU32 = AtomicU32::new(0);
 pub static REPORT: embassy_sync::signal::Signal<CriticalSectionRawMutex, (u32, Status)> =
     embassy_sync::signal::Signal::new();
 pub static AUDIO_GENERATION: AtomicU32 = AtomicU32::new(0);
+pub static SPECTRUM: embassy_sync::signal::Signal<
+    CriticalSectionRawMutex,
+    (u32, astra918_firmware::lionel_analyzer::Spectrum),
+> = embassy_sync::signal::Signal::new();
 static AUDIO_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+#[inline(never)]
+pub fn analyze_spectrum(command: u32, current: &AtomicU32, rate: u32) {
+    let mut analyzer = astra918_firmware::lionel_analyzer::drm::Analyzer::default();
+    let mut next = None;
+    while command == current.load(Ordering::Acquire) {
+        let Some(iq) = dequeue_iq() else {
+            cortex_m::asm::wfe();
+            continue;
+        };
+        if iq.generation != command {
+            continue;
+        }
+        if next.is_some_and(|index| index != iq.index) {
+            analyzer.reset();
+        }
+        next = Some(iq.index + iq.samples.len() as u64);
+        for (i, q) in iq.samples {
+            if let Some(spectrum) = analyzer.push(i, q, rate) {
+                SPECTRUM.signal((command, spectrum));
+            }
+        }
+    }
+}
 
 #[cfg(feature = "drm-hf-audio")]
 pub struct AccessUnit {

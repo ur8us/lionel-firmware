@@ -63,7 +63,14 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if screen == Screen::DeviceInfo {
         return None;
     }
-    if screen == Screen::Decoder {
+    if screen == Screen::FmAnalysis {
+        return match y {
+            460..=531 => Some((550, 40)),
+            548..=619 => Some((550, 130)),
+            _ => None,
+        };
+    }
+    if matches!(screen, Screen::Decoder | Screen::RdsDetails) {
         return match y {
             460..=531 => Some((550, 130)),
             548..=619 => Some((550, 40)),
@@ -364,7 +371,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if panel.screen == Screen::Decoder {
+    if panel.screen == Screen::FmAnalysis {
+        return crate::lionel_analyzer_ui::draw_fm(target, panel, s, true);
+    }
+    if matches!(panel.screen, Screen::Decoder | Screen::RdsDetails) {
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
             crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
@@ -396,7 +406,8 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     let labels: [&str; 6] = match panel.screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
-        Screen::More => ["DECODERS", "SETTINGS", "", "", "", ""],
+        Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
+            if panel.drm_available { "DRM SPECTRUM" } else { "" }, ""],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
         Screen::DecodersMore => [
             "FT4",

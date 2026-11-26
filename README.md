@@ -166,6 +166,16 @@ Use the receive image for the first DRM qualification stage. Both DRM screens re
 
 The host replay tests use the same decoder and codec bridge with a native FDK library. Set `LIONEL_DRM_IQ_DIR` to the external recording directory and `LIONEL_DRM_JOURNALINE_WAV` to a 48 kHz, 16-bit I/Q fixture containing Journaline. Run the two ignored integration tests with `cargo test --release -p astra918-firmware --features drm-hf-audio --test lionel_drm_replay -- --ignored --nocapture`. The KTWG fixture exercises the xHE-AAC and AAC programmes. A separate compressed Journaline fixture exercises page navigation with continuous programme decoding.
 
+### Signal analysis
+
+**More → FM Analysis** measures the received WFM multiplex before de-emphasis. It shows positive and negative peak deviation, RMS deviation, carrier offset, 19 kHz pilot amplitude, stereo difference-band RMS, residual 38 kHz carrier and 57 kHz RDS-band RMS. Measurements are estimates from the receiver's own signal path. For separation, choose **1k Left Only** or **1k Right Only** and apply a 1 kHz tone to that channel at the source. [ITU-R BS.450-4 pilot and subcarrier reference](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.450-4-201910-I%21%21PDF-E.pdf)
+
+**More → RDS** opens the decoded RDS pages. The same pages are accessible from FM Analysis. Both screens use the current WFM tuning.
+
+**More → DRM Spectrum** is available in PSRAM-equipped DRM builds. The landscape screen plots live complex I/Q in dBFS. DRM B shows ±12 kHz and DRM E shows ±60 kHz around the tuned frequency. The E profile is available from 40 MHz. Back restores the receiver mode and the previous screen orientation.
+
+The optional firmware draws a complete frame once in PSRAM and stages the LCD transfer through SRAM. Without PSRAM, it paints in 32-row strips. In the bench's repeated injected-touch walkthrough, median return from More to Home fell from 1,593 ms to 384 ms including probe overhead. [Before](artifacts/drm-bench/menu-redraw-before.log) · [After](artifacts/drm-bench/menu-redraw-after.log)
+
 ### Pluto cable replay
 
 Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled to Lionel. The default TX gain is −60 dB for a direct connection. Use `--gain` to set a different transmitter level. The script uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.

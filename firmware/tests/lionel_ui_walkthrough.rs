@@ -16,6 +16,44 @@ fn tap(panel: &mut Panel, receiver: &mut Receiver, x: u16, y: u16) {
 }
 
 #[test]
+#[cfg(not(feature = "basic-receiver"))]
+fn analysis_screens_keep_the_receiver_and_orientation() {
+    use astra918_firmware::lionel_decoder::DecoderKind;
+    let mut panel = Panel::default();
+    let mut receiver = Receiver::default();
+    let original = receiver.applied();
+    panel.orientation = 3;
+    panel.screen = Screen::More;
+    tap(&mut panel, &mut receiver, 550, 40);
+    assert_eq!(panel.screen, Screen::FmAnalysis);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::FmAnalysis));
+    assert_eq!(panel.display_orientation(), 3);
+    tap(&mut panel, &mut receiver, 550, 40);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Rds));
+    assert_eq!(panel.screen, Screen::RdsDetails);
+    tap(&mut panel, &mut receiver, 50, 140);
+    assert_eq!(panel.screen, Screen::FmAnalysis);
+    tap(&mut panel, &mut receiver, 50, 140);
+    tap(&mut panel, &mut receiver, 200, 140);
+    assert_eq!(panel.screen, Screen::RdsDetails);
+    tap(&mut panel, &mut receiver, 50, 140);
+    assert_eq!(panel.screen, Screen::More);
+    tap(&mut panel, &mut receiver, 350, 140);
+    assert_eq!(panel.screen, Screen::More);
+    panel.drm_available = true;
+    tap(&mut panel, &mut receiver, 350, 140);
+    assert_eq!(panel.screen, Screen::DrmSpectrum);
+    assert_eq!(panel.display_orientation(), 2);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
+    tap(&mut panel, &mut receiver, 350, 20);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumB));
+    tap(&mut panel, &mut receiver, 50, 140);
+    assert_eq!(panel.screen, Screen::More);
+    assert_eq!(panel.display_orientation(), 3);
+    assert_eq!(receiver.applied(), original);
+}
+
+#[test]
 fn timed_decoder_presets_retune_and_stay_selected_on_exit() {
     use astra918_firmware::{controls::RfInput, lionel::Settings, lionel_decoder::DecoderKind};
 

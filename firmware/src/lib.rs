@@ -14,6 +14,8 @@ mod dsp_tables;
 pub mod iq_cal;
 pub mod iq_stream;
 pub mod lionel;
+pub mod lionel_analyzer;
+mod lionel_analyzer_ui;
 pub mod lionel_cat;
 pub mod lionel_clock;
 pub mod lionel_battery;
