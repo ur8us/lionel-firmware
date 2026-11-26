@@ -200,6 +200,60 @@ mod tests {
     use decdrm_embedded_core::dsp::fft::Fft;
 
     #[test]
+    fn linear_qam_costs_match_constellation_search() {
+        use decdrm_embedded_core::{
+            fec::qam::{EqCell, Mapping, MetricKind},
+            tables::{QAM4, QAM16},
+        };
+
+        let cells: alloc::vec::Vec<_> = (0..64)
+            .map(|i| EqCell {
+                sig: Cplx::new(i as f32 * 0.051 - 1.6, i as f32 * 0.035 - 1.1),
+                chan: [0.0, 0.001, 0.5, 3.0, f32::INFINITY, -1.0][i % 6],
+            })
+            .collect();
+        let known: alloc::vec::Vec<_> = (0..2 * cells.len())
+            .map(|i| ((i * 53 + i / 3) >> 1) as u8 & 1)
+            .collect();
+        let mut metrics = alloc::vec::Vec::new();
+        for (mapping, points) in [(Mapping::Qam4, &QAM4[..]), (Mapping::Qam16, &QAM16[..])] {
+            for level in 0..mapping.levels() {
+                let target = 1 << (mapping.levels() - 1 - level);
+                for constrained in [false, true] {
+                    if constrained && mapping == Mapping::Qam4 {
+                        continue;
+                    }
+                    let mut decided = alloc::vec![alloc::vec::Vec::new(); mapping.levels()];
+                    if constrained {
+                        decided[1 - level].clone_from(&known);
+                    }
+                    mapping.metrics(
+                        &cells, level, &decided, true, MetricKind::DreamLinear, &mut metrics,
+                    );
+                    assert_eq!(metrics.len(), 2 * cells.len());
+                    for (index, &metric) in metrics.iter().enumerate() {
+                        let cell = cells[index / 2];
+                        let signal = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
+                        let weight = cell.chan.sqrt();
+                        let mut expected = [f32::INFINITY; 2];
+                        for (i, &point) in points.iter().enumerate() {
+                            if constrained && (i & (3 ^ target) != 0) != (known[index] != 0) {
+                                continue;
+                            }
+                            let cost = (signal - point).abs() * weight;
+                            let hypothesis = usize::from(i & target != 0);
+                            if cost < expected[hypothesis] {
+                                expected[hypothesis] = cost;
+                            }
+                        }
+                        assert_eq!([metric.to0, metric.to1], expected, "{mapping:?} level {level}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_radix_fft_keeps_drm_carrier_order() {
         const FIRST: Cplx = Cplx::new(0.7, 0.2);
         const SECOND: Cplx = Cplx::new(0.1, -0.3);

@@ -236,6 +236,44 @@ impl Mapping {
                 known_count += 1;
             }
         }
+        if kind == MetricKind::DreamLinear {
+            match (self, known_count) {
+                (Self::Qam4, 0) => {
+                    write_linear_axes(cells, order, out, |value, weight, _| {
+                        point_pair(value, weight, tables::QAM4)
+                    });
+                    return;
+                }
+                (Self::Qam16, 0) => {
+                    let target = 1 << target_bit;
+                    let free = target ^ 3;
+                    let [p00, p01, p10, p11] = [
+                        tables::QAM16[0], tables::QAM16[free],
+                        tables::QAM16[target], tables::QAM16[3],
+                    ];
+                    write_linear_axes(cells, order, out, |value, weight, _| BitMetric {
+                        to0: linear_cost((value - p00).abs().min((value - p01).abs()), weight),
+                        to1: linear_cost((value - p10).abs().min((value - p11).abs()), weight),
+                    });
+                    return;
+                }
+                (Self::Qam16, 1) if known_levels[0].1.len() >= count => {
+                    let target = 1 << target_bit;
+                    let (place, bits) = known_levels[0];
+                    // Each preceding decision leaves exactly one PAM point
+                    // for each value of this level's bit.
+                    let points = [
+                        [tables::QAM16[0], tables::QAM16[target]],
+                        [tables::QAM16[place], tables::QAM16[3]],
+                    ];
+                    write_linear_axes(cells, order, out, |value, weight, index| {
+                        point_pair(value, weight, points[usize::from(bits[index] & 1)])
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Per coded position, only the values within the selected levels vary.
         let known = |k: usize| -> (usize, usize) {
             let mut mask = 0usize;
@@ -312,6 +350,39 @@ impl Mapping {
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn linear_cost(distance: f32, weight: f32) -> f32 {
+    // As in the generic minimum, ignore non-finite products such as 0 × ∞.
+    (distance * weight).min(f32::INFINITY)
+}
+
+#[inline]
+fn point_pair(value: f32, weight: f32, points: [f32; 2]) -> BitMetric {
+    BitMetric {
+        to0: linear_cost((value - points[0]).abs(), weight),
+        to1: linear_cost((value - points[1]).abs(), weight),
+    }
+}
+
+fn write_linear_axes(
+    cells: &[EqCell],
+    order: Option<&BitInterleaver>,
+    out: &mut Vec<BitMetric>,
+    metric: impl Fn(f32, f32, usize) -> BitMetric,
+) {
+    let metrics = cells.iter().enumerate().flat_map(|(index, cell)| {
+        let weight = sqrt(cell.chan);
+        [metric(cell.sig.re, weight, 2 * index), metric(cell.sig.im, weight, 2 * index + 1)]
+    });
+    if let Some(order) = order {
+        for (position, value) in metrics.enumerate() {
+            out[order.deinterleaved_position(position)] = value;
+        }
+    } else {
+        out.extend(metrics);
     }
 }
 
