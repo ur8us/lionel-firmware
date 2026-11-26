@@ -9,7 +9,9 @@ use astra918_firmware::lionel_drm::{
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::RefCell,
+    marker::PhantomData,
     mem::MaybeUninit,
+    ops::Range,
     ptr::{NonNull, null_mut},
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
@@ -23,6 +25,8 @@ struct Storage {
     fast: Heap,
     bulk: Heap,
     bulk_base: usize,
+    receive: Heap,
+    receive_range: Range<usize>,
 }
 
 // Small decoder allocations. DRM soft metrics borrow the same linker
@@ -41,9 +45,11 @@ static HEAP: PsramHeap = PsramHeap(critical_section::Mutex::new(RefCell::new(Sto
     fast: Heap::empty(),
     bulk: Heap::empty(),
     bulk_base: crate::lionel_device_info::PSRAM_BASE,
+    receive: Heap::empty(),
+    receive_range: 0..0,
 })));
 
-// SAFETY: A cross-core critical section protects both exclusive heap regions.
+// SAFETY: A cross-core critical section protects all exclusive heap regions.
 unsafe impl GlobalAlloc for PsramHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         critical_section::with(|cs| {
@@ -63,6 +69,12 @@ unsafe impl GlobalAlloc for PsramHeap {
             {
                 return ptr.as_ptr();
             }
+            if !heap.receive_range.is_empty()
+                && embassy_rp::pac::SIO.cpuid().read() == 1
+                && let Ok(ptr) = heap.receive.allocate_first_fit(layout)
+            {
+                return ptr.as_ptr();
+            }
             heap.bulk
                 .allocate_first_fit(layout)
                 .map_or(null_mut(), NonNull::as_ptr)
@@ -73,7 +85,10 @@ unsafe impl GlobalAlloc for PsramHeap {
             critical_section::with(|cs| {
                 let mut heap = self.0.borrow_ref_mut(cs);
                 let psram = heap.bulk_base..heap.bulk_base + heap.bulk.size();
-                let owner = if psram.contains(&ptr.as_ptr().addr()) {
+                let address = ptr.as_ptr().addr();
+                let owner = if heap.receive_range.contains(&address) {
+                    &mut heap.receive
+                } else if psram.contains(&address) {
                     &mut heap.bulk
                 } else {
                     &mut heap.fast
@@ -82,6 +97,41 @@ unsafe impl GlobalAlloc for PsramHeap {
                 unsafe { owner.deallocate(ptr, layout) };
             });
         }
+    }
+}
+
+/// Loans the unused part of the decoder workspace to core 1's heap for a
+/// digital receive session. Its decoder and owned results are dropped first.
+struct ReceiveSram<'a> {
+    _workspace: PhantomData<&'a mut [MaybeUninit<u64>]>,
+}
+
+impl<'a> ReceiveSram<'a> {
+    fn borrow(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        if memory.len() < 4 {
+            return None;
+        }
+        let base = memory.as_mut_ptr().cast::<u8>();
+        let bytes = size_of_val(memory);
+        critical_section::with(|cs| {
+            let mut storage = HEAP.0.borrow_ref_mut(cs);
+            assert!(storage.receive_range.is_empty());
+            // SAFETY: The decoder owns this aligned SRAM until the lease drops.
+            unsafe { storage.receive.init(base, bytes) };
+            storage.receive_range = base.addr()..base.addr() + bytes;
+        });
+        Some(Self { _workspace: PhantomData })
+    }
+}
+
+impl Drop for ReceiveSram<'_> {
+    fn drop(&mut self) {
+        critical_section::with(|cs| {
+            let mut storage = HEAP.0.borrow_ref_mut(cs);
+            assert_eq!(storage.receive.used(), 0);
+            storage.receive = Heap::empty();
+            storage.receive_range = 0..0;
+        });
     }
 }
 
@@ -498,6 +548,18 @@ fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mu
 pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 
+    // Mode A carries the most cells per frame among the <=10 kHz
+    // DRM30 profiles. Standard modulation has two metrics per cell.
+    const HF_METRICS: usize = 2 * 2959;
+    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(HF_METRICS));
+    let mut metrics = metrics_slice(metric_words, HF_METRICS);
+    // Audio builds can send owned access units to core 0. Use the permanent
+    // heaps when such allocations can outlive this decoder session.
+    let _receive_sram = if cfg!(feature = "drm-hf-audio") {
+        None
+    } else {
+        ReceiveSram::borrow(spare)
+    };
     let mut decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
     let mut frontend = HfInput::new();
     let mut input = [0.0f32; 4 * IQ_SAMPLES];
@@ -508,10 +570,6 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
     let mut service = u32::MAX;
     let mut gaps = 0u32;
     let mut peak_decode_us = 0u64;
-    // Mode A carries the most cells per frame among the <=10 kHz
-    // DRM30 profiles. Standard modulation has two metrics per cell.
-    const HF_METRICS: usize = 2 * 2959;
-    let mut metrics = metrics_slice(workspace, HF_METRICS);
     while command == current.load(Ordering::Acquire) {
         if let Some(iq) = dequeue_iq() {
             if iq.generation != command {
@@ -520,6 +578,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             if next.is_some_and(|n| n != iq.index) {
                 gaps += 1;
                 defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", next.unwrap(), iq.index, gaps);
+                drop(decoder);
                 decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
                 frontend = HfInput::new();
                 filled = 0;

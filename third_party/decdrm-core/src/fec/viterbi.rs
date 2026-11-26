@@ -145,6 +145,12 @@ impl ViterbiDecoder {
     /// Returns the decoded information bits (tail removed) in `out` and the final
     /// path metric normalised by the number of coded bits (a reliability measure —
     /// lower is better).
+    // Keep trellis instructions in SRAM while the decoder reads data through XIP.
+    #[cfg_attr(
+        all(target_arch = "arm", target_os = "none"),
+        inline(never),
+        unsafe(link_section = ".data.drm_viterbi")
+    )]
     pub fn decode(
         &mut self,
         metrics: &[BitMetric],
