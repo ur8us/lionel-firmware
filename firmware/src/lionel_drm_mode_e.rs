@@ -40,6 +40,8 @@ pub struct Frontend {
     fir_head: usize,
     half: bool,
     ring: [Cplx; SYMBOL],
+    prefix_products: [Cplx; GUARD],
+    prefix_powers: [f32; GUARD],
     corr: [Cplx; SYMBOL],
     energy: [f32; SYMBOL],
     phase: usize,
@@ -59,6 +61,8 @@ impl Default for Frontend {
             fir_head: 0,
             half: false,
             ring: [ZERO; SYMBOL],
+            prefix_products: [ZERO; GUARD],
+            prefix_powers: [0.0; GUARD],
             corr: [ZERO; SYMBOL],
             energy: [0.0; SYMBOL],
             phase: 0,
@@ -79,6 +83,8 @@ impl Frontend {
         self.fir_head = 0;
         self.half = false;
         self.ring.fill(ZERO);
+        self.prefix_products.fill(ZERO);
+        self.prefix_powers.fill(0.0);
         self.corr.fill(ZERO);
         self.energy.fill(0.0);
         self.phase = 0;
@@ -120,21 +126,26 @@ impl Frontend {
         self.push_decimated(Cplx::new(sum_i as f32 * Q30, sum_q as f32 * Q30))
     }
 
+    #[inline(always)]
     fn push_decimated(&mut self, sample: Cplx) -> bool {
         let phase = self.phase;
-        let delayed = self.ring[(phase + GUARD) % SYMBOL];
-        let tail = self.ring[(phase + N) % SYMBOL];
-        let oldest = self.ring[phase];
-        self.rolling_corr += sample * delayed.conj() - tail * oldest.conj();
-        self.rolling_energy +=
-            sample.norm_sqr() + delayed.norm_sqr() - tail.norm_sqr() - oldest.norm_sqr();
+        let delayed_index = if phase < N { phase + GUARD } else { phase - N };
+        let delayed = self.ring[delayed_index];
+        let slot = phase % GUARD;
+        // The pair leaving the prefix window is the one added GUARD samples ago.
+        let product = sample * delayed.conj();
+        let power = sample.norm_sqr() + delayed.norm_sqr();
+        self.rolling_corr += product - self.prefix_products[slot];
+        self.rolling_energy += power - self.prefix_powers[slot];
+        self.prefix_products[slot] = product;
+        self.prefix_powers[slot] = power;
         self.ring[phase] = sample;
 
         if self.symbols > 0 {
             self.corr[phase] += (self.rolling_corr - self.corr[phase]) * 0.0625;
             self.energy[phase] += (self.rolling_energy - self.energy[phase]) * 0.0625;
         }
-        self.phase = (phase + 1) % SYMBOL;
+        self.phase = if phase + 1 == SYMBOL { 0 } else { phase + 1 };
         if self.phase == 0 {
             self.symbols = self.symbols.saturating_add(1);
             if self.symbols >= 32 && self.symbols % 16 == 0 {
@@ -149,6 +160,8 @@ impl Frontend {
         false
     }
 
+    // Keep the symbol-rate work out of the per-sample register save/restore.
+    #[inline(never)]
     fn update_timing(&mut self) {
         let (mut best, mut peak, mut sum) = (0, 0.0, 0.0);
         for (phase, (corr, &energy)) in self.corr.iter().zip(&self.energy).enumerate() {
@@ -181,6 +194,7 @@ impl Frontend {
         }
     }
 
+    #[inline(never)]
     fn transform(&mut self) {
         self.fft.forward(&self.ring, self.phase, &self.correction, &mut self.carriers);
     }

@@ -3,6 +3,7 @@ use super::N;
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
     fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
+    interleave::CellDeinterleaver,
     mux::sdc::{self, EntityBody, MultiplexDescription},
 };
 use super::msc::{self, ModeEMsc, MscMetrics};
@@ -124,13 +125,20 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
-    decode_payload: bool,
+    // Allocate the large banks before capture starts and reuse them on loss of lock.
+    msc_cells: Option<CellDeinterleaver>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
 }
 
 impl Default for FrameDecoder {
     fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl FrameDecoder {
+    fn new(decode_payload: bool) -> Self {
         Self {
             time_refs: TIME.map(|(_, phase)| phasor(phase)),
             gain_refs: (0..FRAME_SYMBOLS)
@@ -152,7 +160,7 @@ impl Default for FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
-            decode_payload: true,
+            msc_cells: decode_payload.then(msc::new_interleaver),
             multiplex: None,
             msc: None,
         }
@@ -200,7 +208,7 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
 
 impl FrameDecoder {
     pub fn for_metadata() -> Self {
-        Self { decode_payload: false, ..Self::default() }
+        Self::new(false)
     }
 
     pub fn reset(&mut self) {
@@ -298,11 +306,13 @@ impl FrameDecoder {
                     self.sdc_cells.push(equalize(bins, carrier, self.offset, first_gain, channel));
                 }
                 if let Some(msc) = &mut self.multiplex
+                    && let Some(msc_cells) = &mut self.msc_cells
                     && let Some(frame) = self.frame
                     && !(frame == 0 && symbol < 5)
                     && !(frame == 3 && symbol == 39 && afs)
                     && !is_fac(carrier)
                     && let Some(result) = msc.push(
+                        msc_cells,
                         equalize(bins, carrier, self.offset, first_gain, channel),
                         metrics.as_deref_mut(),
                     )
@@ -340,7 +350,7 @@ impl FrameDecoder {
                 let (_, decoder) = self.sdc_decoder.as_mut().unwrap();
                 decoder.decode(&self.sdc_cells, &mut self.bits);
                 self.sdc = ModeESdc::parse(&self.bits);
-                if self.decode_payload && let Some(sdc) = &self.sdc {
+                if self.msc_cells.is_some() && let Some(sdc) = &self.sdc {
                     for entity in sdc::parse_sdc(&sdc.data) {
                         if let EntityBody::Multiplex(mux) = entity.body
                             && !entity.version

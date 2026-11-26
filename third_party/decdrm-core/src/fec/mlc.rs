@@ -553,8 +553,8 @@ impl MlcDecoder {
         for (level, params) in p.levels.iter().enumerate() {
             let shift = p.levels.len() - 1 - level;
             if let Some(order) = params.interleaver.map(|i| &self.interleavers[i]) {
-                for (i, &symbol) in self.hard_symbols.iter().enumerate() {
-                    self.hard_bits[order.deinterleaved_position(i)] = (symbol >> shift) & 1;
+                for (i, &symbol) in order.positions().zip(&self.hard_symbols) {
+                    self.hard_bits[i] = (symbol >> shift) & 1;
                 }
             } else {
                 for (bit, &symbol) in self.hard_bits.iter_mut().zip(&self.hard_symbols) {

@@ -19,81 +19,101 @@ use num_traits::Float;
 /// highest set bit, which differs from the standard only when `size` is itself a
 /// power of two; we follow the standard.
 pub fn permutation(size: usize, t0: usize) -> Vec<usize> {
-    if size == 0 {
-        return Vec::new();
-    }
-    let s = size.next_power_of_two();
-    let q = (s / 4).saturating_sub(1);
-    let mut table = Vec::with_capacity(size);
-    table.push(0);
-    for i in 1..size {
-        let mut v = (t0 * table[i - 1] + q) % s;
-        while v >= size {
-            v = (t0 * v + q) % s;
-        }
-        table.push(v);
-    }
-    table
+    Permutation::new(size, t0).collect()
 }
 
-/// Bit interleaver of one MLC level: two independent blocks (part A of `n1` bits,
-/// part B of `n2` bits), each permuted with [`permutation`].
+#[derive(Debug, Clone)]
+struct Permutation {
+    size: usize,
+    multiplier: usize,
+    mask: usize,
+    addend: usize,
+    remaining: usize,
+    next: usize,
+}
+
+impl Permutation {
+    fn new(size: usize, multiplier: usize) -> Self {
+        let modulo = size.next_power_of_two();
+        Self {
+            size,
+            multiplier,
+            mask: modulo - 1,
+            addend: (modulo / 4).saturating_sub(1),
+            remaining: size,
+            next: 0,
+        }
+    }
+}
+
+impl Iterator for Permutation {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let current = self.next;
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            return Some(current);
+        }
+        let mut value = self.multiplier.wrapping_mul(current).wrapping_add(self.addend) & self.mask;
+        while value >= self.size {
+            value = self.multiplier.wrapping_mul(value).wrapping_add(self.addend) & self.mask;
+        }
+        self.next = value;
+        Some(current)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+/// Bit interleaver of one MLC level, with two independent permutation blocks.
 #[derive(Debug, Clone)]
 pub struct BitInterleaver {
-    table_a: Vec<usize>,
-    table_b: Vec<usize>,
+    n1: usize,
+    n2: usize,
+    t0: usize,
 }
 
 impl BitInterleaver {
     pub fn new(n1: usize, n2: usize, t0: usize) -> Self {
-        Self {
-            table_a: permutation(n1, t0),
-            table_b: permutation(n2, t0),
-        }
+        Self { n1, n2, t0 }
     }
 
     pub fn len(&self) -> usize {
-        self.table_a.len() + self.table_b.len()
+        self.n1 + self.n2
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Coded position after removing transmit bit interleaving.
-    pub(crate) fn deinterleaved_position(&self, position: usize) -> usize {
-        let part_a = self.table_a.len();
-        if position < part_a {
-            self.table_a[position]
-        } else {
-            part_a + self.table_b[position - part_a]
-        }
+    /// Iterate transmitted positions' indices in the decoder's bit order.
+    pub(crate) fn positions(&self) -> impl Iterator<Item = usize> {
+        let start = self.n1;
+        Permutation::new(start, self.t0)
+            .chain(Permutation::new(self.n2, self.t0).map(move |v| start + v))
     }
 
     /// Transmit direction: `out[i] = in[Π(i)]` within each block.
     pub fn interleave<T: Copy>(&self, data: &mut [T]) {
-        let (a, b) = data.split_at_mut(self.table_a.len());
-        permute_forward(a, &self.table_a);
-        permute_forward(&mut b[..self.table_b.len()], &self.table_b);
+        let data = &mut data[..self.len()];
+        let tmp: Vec<T> = self.positions().map(|i| data[i]).collect();
+        data.copy_from_slice(&tmp);
     }
 
     /// Receive direction: `out[Π(i)] = in[i]` within each block.
     pub fn deinterleave<T: Copy>(&self, data: &mut [T]) {
-        let (a, b) = data.split_at_mut(self.table_a.len());
-        permute_inverse(a, &self.table_a);
-        permute_inverse(&mut b[..self.table_b.len()], &self.table_b);
-    }
-}
-
-fn permute_forward<T: Copy>(data: &mut [T], table: &[usize]) {
-    let tmp: Vec<T> = table.iter().map(|&j| data[j]).collect();
-    data.copy_from_slice(&tmp);
-}
-
-fn permute_inverse<T: Copy>(data: &mut [T], table: &[usize]) {
-    let src = data.to_vec();
-    for (i, &j) in table.iter().enumerate() {
-        data[j] = src[i];
+        let data = &mut data[..self.len()];
+        let source = data.to_vec();
+        for (i, value) in self.positions().zip(source) {
+            data[i] = value;
+        }
     }
 }
 

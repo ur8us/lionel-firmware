@@ -338,6 +338,7 @@ impl Mapping {
             MetricKind::DreamLinear | MetricKind::HuberAmplitude(_) => sqrt(power),
             _ => power,
         };
+        let mut positions = order.map(BitInterleaver::positions);
         let mut push = |a: f32, weight: f32, table: &[f32], delta: f32, k: usize| {
             let (mask, val) = known(k);
             let mut best = [f32::INFINITY; 2];
@@ -363,11 +364,8 @@ impl Mapping {
                 to0: best[0],
                 to1: best[1],
             };
-            if let Some(order) = order {
-                out[order.deinterleaved_position(k)] = metric;
-            } else {
-                out[k] = metric;
-            }
+            let position = positions.as_mut().and_then(Iterator::next).unwrap_or(k);
+            out[position] = metric;
         };
 
         match axis {
@@ -417,8 +415,8 @@ fn write_linear_axes(
         [metric(cell.sig.re, weight, 2 * index), metric(cell.sig.im, weight, 2 * index + 1)]
     });
     if let Some(order) = order {
-        for (position, value) in metrics.enumerate() {
-            out[order.deinterleaved_position(position)] = value;
+        for (position, value) in order.positions().zip(metrics) {
+            out[position] = value;
         }
     } else {
         for (slot, value) in out.iter_mut().zip(metrics) {
