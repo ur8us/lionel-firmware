@@ -181,12 +181,19 @@ fn main() {
             let layout = layout
                 .replace("4M - 8K", "16M - 8K")
                 .replace(ram, "RAM   : ORIGIN = 0x20000000, LENGTH = 520K");
+            // In the optional image the DSP configuration call alone can
+            // reserve 24 KiB, before driver frames and nested interrupts.
+            let stack_kib = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some() {
+                32
+            } else {
+                48
+            };
             format!(
                 "{layout}\n\
-                 _stack_end = _stack_start - 32K;\n\
+                 _stack_end = _stack_start - {stack_kib}K;\n\
                  __decoder_workspace_start = ALIGN(__euninit, 8);\n\
                  __decoder_workspace_end = _stack_end;\n\
-                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires 32 KiB for the core-0 stack\");\n"
+                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n"
             )
         } else {
             layout
