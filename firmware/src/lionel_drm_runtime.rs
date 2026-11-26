@@ -173,7 +173,7 @@ fn queue_audio(
 }
 
 pub fn receive(command: u32, current: &AtomicU32) {
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::for_firmware();
     let mut input = [0.0f32; 512];
     let mut filled = 0;
     let mut next = None;
@@ -186,7 +186,7 @@ pub fn receive(command: u32, current: &AtomicU32) {
                 continue;
             }
             if next.is_some_and(|n| n != iq.index) {
-                decoder = Decoder::default();
+                decoder = Decoder::for_firmware();
                 filled = 0;
                 service = u32::MAX;
                 previous = Status::default();
@@ -217,10 +217,11 @@ pub fn receive(command: u32, current: &AtomicU32) {
             let page = PAGE.load(Ordering::Relaxed);
             decoder.services.page = page as u16;
             decoder.services.offset = (page >> 16) as u16;
+            let stage = decoder.services.stage();
             decoder.push(&input, |id, params, data, crc| {
                 queue_audio(command, current, id, &params.type9_bytes, data, crc);
             });
-            if iq.index.saturating_sub(last_report) >= 24_000 {
+            if stage != decoder.services.stage() || iq.index.saturating_sub(last_report) >= 24_000 {
                 last_report = iq.index;
                 let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
                 if status != previous {
@@ -427,7 +428,7 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
     let mut decoder = FrameDecoder::default();
-    let mut services = Services::default();
+    let mut services = Services::for_firmware();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
     let mut last_fac = None;
@@ -453,12 +454,15 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
             last_fac = None;
             AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
             AUDIO_GENERATION.store(0, Ordering::Release);
+            previous = Status::default();
+            REPORT.signal((command, Status::default()));
         }
         next = Some(iq.index + iq.samples.len() as u64);
         let started = Instant::now();
         let (i, q) = iq.samples[0];
         power_sum += u64::from(i32::from(i).unsigned_abs().pow(2))
             + u64::from(i32::from(q).unsigned_abs().pow(2));
+        let stage = services.stage();
         for (i, q) in iq.samples {
             if frontend.push(i, q) {
                 if let Some(frame) = decoder.push_symbol(frontend.carriers()) {
@@ -493,7 +497,7 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
         }
         bucket_us += started.elapsed().as_micros();
         report_blocks += 1;
-        if report_blocks == REPORT_BLOCKS {
+        if stage != services.stage() || report_blocks == REPORT_BLOCKS {
             let page = PAGE.load(Ordering::Relaxed);
             services.page = page as u16;
             services.offset = (page >> 16) as u16;
@@ -521,6 +525,9 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
                 previous = status.clone();
                 REPORT.signal((command, status));
             }
+        }
+        if report_blocks == REPORT_BLOCKS {
+            let timing = frontend.timing();
             let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
             let power = (power_sum / REPORT_BLOCKS as u64) as u32;
             let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);

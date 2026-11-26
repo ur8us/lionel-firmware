@@ -70,6 +70,15 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
             _ => None,
         };
     }
+    if screen == Screen::Drm {
+        if !(5..167).contains(&x) { return None; }
+        return match y {
+            316..=371 => Some((160, 130)),
+            380..=451 => Some((330, 130)),
+            460..=531 => Some((550, 130)),
+            _ => None,
+        };
+    }
     if matches!(screen, Screen::DrmServices | Screen::DrmJournaline) {
         let local = y.checked_sub(105)?;
         let index = local / 80;
@@ -487,6 +496,15 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drm_controls_follow_the_portrait_buttons() {
+        assert_eq!(logical(Screen::Drm, 80, 345), Some((160, 130)));
+        assert_eq!(logical(Screen::Drm, 80, 416), Some((330, 130)));
+        assert_eq!(logical(Screen::Drm, 80, 494), Some((550, 130)));
+        assert_eq!(logical(Screen::Drm, 80, 554), None);
+        assert_eq!(logical(Screen::Drm, 2, 416), None);
+    }
     #[test]
     fn portrait_audio_sliders_run_bottom_to_top_with_separate_hit_areas() {
         let screen = Screen::Audio;

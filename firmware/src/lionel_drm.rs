@@ -46,12 +46,23 @@ pub struct Service {
     pub id: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DigitalStream {
+    pub fac: u32,
+    pub sdc: u32,
+    pub msc: u32,
+    pub modulation: &'static str,
+    pub streams: u8,
+    pub bitrate: u32,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Status {
     pub lock: Lock,
     pub mode: char,
     pub bandwidth_hz: u32,
     pub mer_db: Option<i16>,
+    pub digital: DigitalStream,
     pub selected: Option<u8>,
     pub services: heapless::Vec<Service, 4>,
     pub journaline: bool,
@@ -66,7 +77,7 @@ pub struct Status {
 
 impl Status {
     pub fn stereo(&self) -> bool {
-        self.services
+        self.audio_backend && self.services
             .iter()
             .any(|s| Some(s.id) == self.selected && s.channels > 1)
     }
@@ -74,7 +85,7 @@ impl Status {
 
 #[cfg(feature = "drm-hf")]
 pub mod receiver {
-    use super::{Lock, Service, Status};
+    use super::{DigitalStream, Lock, Service, Status};
     use alloc::{collections::BTreeMap, vec::Vec};
     use decdrm_embedded_core::{
         drm_data::{
@@ -82,6 +93,7 @@ pub mod receiver {
             nml::{NmlBody, NmlObject},
             packet::PacketDemux,
         },
+        fac::{Fac, MscMode},
         mux::{LogicalFrame, sdc::{ApplicationInfo, StreamLengths}},
     };
     use decdrm_embedded_core::{
@@ -122,6 +134,8 @@ pub mod receiver {
     #[derive(Default)]
     pub struct Services {
         ensemble: Ensemble,
+        digital: DigitalStream,
+        digital_only: bool,
         requested_service: Option<u8>,
         program: Program,
         pub frames: u32,
@@ -133,21 +147,44 @@ pub mod receiver {
     }
 
     impl Services {
+        pub fn for_firmware() -> Self {
+            Self { digital_only: !cfg!(feature = "drm-hf-audio"), ..Self::default() }
+        }
+
+        pub fn stage(&self) -> (bool, bool, bool) {
+            (self.digital.fac != 0, self.digital.sdc != 0, self.digital.msc != 0)
+        }
+
+        fn update_fac(&mut self, fac: &Fac) {
+            self.digital.fac = self.digital.fac.saturating_add(1);
+            self.digital.modulation = match fac.channel.msc_mode {
+                MscMode::Qam16Sm => "16-QAM",
+                MscMode::Qam64Sm => "64-QAM",
+                MscMode::Qam64HmMix => "64-HMmix",
+                MscMode::Qam64HmSym => "64-HMsym",
+            };
+            self.ensemble.update_fac(fac);
+        }
+
         pub fn update_mode_e_fac(&mut self, fac: crate::lionel_drm_mode_e::ModeEFac) {
             if let Some((audio, data)) =
                 decdrm_embedded_core::fac::decode_num_services(u32::from(fac.service_count_code))
             {
+                self.digital.fac = self.digital.fac.saturating_add(1);
+                self.digital.modulation = if fac.msc_bits_per_cell == 4 { "16-QAM" } else { "4-QAM" };
                 self.ensemble
                     .update_mode_e_fac(&fac.services, audio + data, fac.reconfiguration);
             }
         }
 
         pub fn update_sdc(&mut self, data: &[u8]) {
+            self.digital.sdc = self.digital.sdc.saturating_add(1);
             self.ensemble.update_sdc(data);
         }
 
         pub fn reset(&mut self) {
             self.ensemble.reset();
+            self.digital = DigitalStream::default();
             self.program = Program::default();
             self.journaline = None;
             self.pages.clear();
@@ -159,15 +196,12 @@ pub mod receiver {
 
         fn selected(&self) -> Option<u8> {
             self.requested_service
-                .filter(|id| {
-                    self.ensemble
-                        .service(*id)
-                        .is_some_and(|s| s.audio.is_some())
-                })
+                .filter(|id| self.ensemble.service(*id).is_some())
                 .or_else(|| {
                     self.ensemble
                         .services()
                         .find(|s| s.audio.is_some())
+                        .or_else(|| self.ensemble.services().next())
                         .map(|s| s.short_id)
                 })
         }
@@ -179,11 +213,20 @@ pub mod receiver {
             audio: &mut impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
             self.frames = self.frames.saturating_add(1);
+            self.digital.msc = self.digital.msc.saturating_add(1);
             let Some(multiplex) = self.ensemble.multiplex() else {
                 return;
             };
+            if self.digital_only && !self.ensemble.services().any(|s| {
+                s.applications.iter().any(|a| a.packet_mode && a.user_app_id() == Some(0x44a))
+            }) {
+                return;
+            }
             let mut logical = demultiplex(frame, multiplex);
             self.feed_data(&logical);
+            if self.digital_only {
+                return;
+            }
             let Some(id) = self.selected() else { return };
             let Some(params) = self.ensemble.service(id).and_then(|s| s.audio.as_ref()) else {
                 return;
@@ -294,6 +337,13 @@ pub mod receiver {
         }
 
         pub fn status(&self, mut result: Status) -> Status {
+            let lengths = self.ensemble.stream_lengths();
+            let block_bytes: usize = lengths.iter().map(|s| s.part_a + s.part_b).sum();
+            result.digital = DigitalStream {
+                streams: lengths.len() as u8,
+                bitrate: block_bytes as u32 * if result.mode == 'E' { 80 } else { 20 },
+                ..self.digital
+            };
             result.selected = self.selected();
             result.journaline_view = (self.page, self.offset);
             for service in self.ensemble.services() {
@@ -301,12 +351,12 @@ pub mod receiver {
                     .applications
                     .iter()
                     .any(|a| a.user_app_id() == Some(0x44a));
+                let mut label = StringLabel::from_label(service.label.as_deref());
+                if label.is_empty() {
+                    use core::fmt::Write;
+                    let _ = write!(label, "Service {}", service.short_id + 1);
+                }
                 if let Some(params) = service.audio.as_ref() {
-                    let mut label = StringLabel::from_label(service.label.as_deref());
-                    if label.is_empty() {
-                        use core::fmt::Write;
-                        let _ = write!(label, "Service {}", service.short_id + 1);
-                    }
                     let _ = result.services.push(Service {
                         id: service.short_id,
                         label,
@@ -325,6 +375,13 @@ pub mod receiver {
                             params.sample_rate_hz
                         },
                         channels: if params.mode == AudioMode::Mono { 1 } else { 2 },
+                    });
+                } else {
+                    let _ = result.services.push(Service {
+                        id: service.short_id,
+                        label,
+                        codec: if service.is_data() { "Data" } else { "Awaiting SDC" },
+                        ..Service::default()
                     });
                 }
             }
@@ -391,6 +448,10 @@ pub mod receiver {
     }
 
     impl Decoder {
+        pub fn for_firmware() -> Self {
+            Self { services: Services::for_firmware(), ..Self::default() }
+        }
+
         /// Feed 48 ksample/s interleaved I/Q, normalized to ±1.
         pub fn push(
             &mut self,
@@ -400,7 +461,7 @@ pub mod receiver {
             for event in self.rx.push(input) {
                 match event {
                     ReceiverEvent::Fac(fac) => {
-                        self.services.ensemble.update_fac(&fac);
+                        self.services.update_fac(&fac);
                     }
                     ReceiverEvent::Sdc(sdc) if sdc.crc_ok => self.services.update_sdc(&sdc.data),
                     ReceiverEvent::Restarted => self.services.reset(),
@@ -705,6 +766,27 @@ pub fn draw<
                 let _ = write!(line, "MER {mer} dB");
                 Text::new(&line, Point::new(x, heading_y + 75), text).draw(target)?;
             }
+            let stream = status.digital;
+            if stream.fac != 0 {
+                line.clear();
+                let count = |n: u32| if n > 999 { "+" } else { "" };
+                let _ = write!(line, "F{}{} S{}{} M{}{}",
+                    stream.fac.min(999), count(stream.fac),
+                    stream.sdc.min(999), count(stream.sdc),
+                    stream.msc.min(999), count(stream.msc));
+                Text::new(&line, Point::new(x, heading_y + 94), text).draw(target)?;
+                let (dx, dy) = if portrait { (x, 554) } else { (520, 39) };
+                Text::new(stream.modulation, Point::new(dx, dy), accent).draw(target)?;
+                if stream.streams > 0 {
+                    line.clear();
+                    let _ = write!(line, "{} streams", stream.streams);
+                    Text::new(&line, Point::new(dx, dy + 23), text).draw(target)?;
+                    line.clear();
+                    let _ = write!(line, "{}.{:02} kbps", stream.bitrate / 1000,
+                        stream.bitrate % 1000 / 10);
+                    Text::new(&line, Point::new(dx, dy + 46), text).draw(target)?;
+                }
+            }
             if let Some(service) = status
                 .services
                 .iter()
@@ -716,28 +798,18 @@ pub fn draw<
                     &service.label,
                     sx,
                     sy,
-                    if portrait { 15 } else { 28 },
-                    2,
+                    if portrait { 15 } else { 18 },
+                    if portrait { 2 } else { 1 },
                 )?;
                 line.clear();
-                let _ = write!(
-                    line,
-                    "{}\n{} Hz {}\n{}",
-                    service.codec,
-                    service.rate_hz,
-                    if service.channels == 1 {
-                        "Mono"
-                    } else {
-                        "Stereo"
-                    },
-                    if status.audio {
-                        "Audio playing"
-                    } else if !status.audio_backend {
-                        "Audio disabled"
-                    } else {
-                        "Audio waiting"
+                let _ = line.push_str(service.codec);
+                if service.rate_hz != 0 {
+                    let channels = if service.channels == 1 { "Mono" } else { "Stereo" };
+                    let _ = write!(line, "\n{} Hz {}", service.rate_hz, channels);
+                    if status.audio_backend {
+                        let _ = line.push_str(if status.audio { "\nAudio playing" } else { "\nAudio waiting" });
                     }
-                );
+                }
                 draw_decoder_text(
                     target,
                     &line,
@@ -771,15 +843,13 @@ pub fn draw<
             }
         }
         Screen::DrmServices => {
-            Text::new("Audio services", Point::new(x, heading_y), accent).draw(target)?;
+            Text::new("Services", Point::new(x, heading_y), accent).draw(target)?;
             for (i, service) in status.services.iter().enumerate() {
                 let mut description = String::<24>::new();
-                let _ = write!(
-                    description,
-                    "{} {:.1}k",
-                    service.codec,
-                    service.rate_hz as f32 / 1000.0
-                );
+                let _ = description.push_str(service.codec);
+                if service.rate_hz != 0 {
+                    let _ = write!(description, " {:.1}k", service.rate_hz as f32 / 1000.0);
+                }
                 let label = label_prefix(&service.label, 15);
                 button(
                     i,

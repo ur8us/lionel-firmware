@@ -309,10 +309,11 @@ mod tests {
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
         let mut fac = FrameDecoder::default();
-        let mut services = crate::lionel_drm::receiver::Services::default();
+        let mut services = crate::lionel_drm::receiver::Services::for_firmware();
         let mut crc_good = 0;
         let mut sdc_good = 0;
         let mut msc_frames = 0;
+        let mut signalling_before_payload = false;
         let mut access_units = 0;
         let mut offered_units = 0;
         #[cfg(feature = "drm-hf-audio")]
@@ -336,6 +337,8 @@ mod tests {
                 }
                 if let Some(sdc) = fac.take_sdc() {
                     services.update_sdc(&sdc.data);
+                    let (fac_ready, sdc_ready, msc_ready) = services.stage();
+                    signalling_before_payload |= fac_ready && sdc_ready && !msc_ready;
                     if sdc_good < 2 {
                         std::println!("Mode E SDC entities {:?}", decdrm_embedded_core::mux::parse_sdc(&sdc.data));
                     }
@@ -390,13 +393,20 @@ mod tests {
         std::println!("Mode E multiplex frames {msc_frames}, AAC units {access_units}, CRC-checked text messages {messages}");
         assert!(crc_good >= 10);
         assert!(sdc_good >= 2);
+        assert!(signalling_before_payload);
         assert!(msc_frames >= 10);
         assert!(access_units >= 10);
         assert!(messages >= 1);
-        assert_eq!(offered_units, access_units);
+        assert_eq!(offered_units, if cfg!(feature = "drm-hf-audio") { access_units } else { 0 });
         #[cfg(feature = "drm-hf-audio")]
         assert!(nonzero_pcm >= 12_000, "recovered {nonzero_pcm} nonzero PCM samples");
-        let info = services.status(crate::lionel_drm::Status::default());
+        let info = services.status(crate::lionel_drm::Status { mode: 'E', ..Default::default() });
+        assert_eq!(info.digital.fac, crc_good);
+        assert_eq!(info.digital.sdc, sdc_good);
+        assert_eq!(info.digital.msc, msc_frames);
+        assert_eq!(info.digital.modulation, "16-QAM");
+        assert_eq!(info.digital.streams, 1);
+        assert_eq!(info.digital.bitrate, 122_400);
         let service = &info.services[0];
         assert_eq!(info.selected, Some(0));
         assert_eq!(service.label, "Magnifico -");

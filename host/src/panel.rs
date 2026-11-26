@@ -429,7 +429,7 @@ fn panel_coordinate(panel: &Panel, point: Point) -> Option<(u16, u16)> {
 }
 
 fn render_drm_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use astra918_firmware::lionel_drm::{Lock, Service, Status};
+    use astra918_firmware::lionel_drm::{DigitalStream, Lock, Service, Status};
     std::fs::create_dir_all(directory)?;
     let mut panel = Panel::default();
     panel.drm_available = true;
@@ -447,6 +447,7 @@ fn render_drm_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         mer_db: Some(54),
         selected: Some(0),
         audio: true,
+        audio_backend: true,
         ..Status::default()
     };
     for (id, name, codec, rate_hz) in [
@@ -463,6 +464,12 @@ fn render_drm_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         service.label.push_str(name).unwrap();
         ktwg.services.push(service).unwrap();
     }
+    let digital = Status {
+        digital: DigitalStream { fac: 18, sdc: 6, msc: 12, modulation: "64-QAM", streams: 3, bitrate: 17_460 },
+        audio: false,
+        audio_backend: false,
+        ..ktwg.clone()
+    };
     let mut news = ktwg.clone();
     news.services.clear();
     let mut service = Service {
@@ -504,6 +511,7 @@ fn render_drm_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         ),
         ("02-searching", Screen::Drm, Status::default(), 0),
         ("03-locked", Screen::Drm, ktwg.clone(), 0),
+        ("03-digital-lock", Screen::Drm, digital, 0),
         ("04-audio-services", Screen::DrmServices, ktwg, 0),
         ("05-journaline-ready", Screen::Drm, news.clone(), 0),
         ("06-journaline-menu", Screen::DrmJournaline, news, 0),

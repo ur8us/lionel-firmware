@@ -1,9 +1,8 @@
-#![cfg(feature = "drm-hf-audio")]
+#![cfg(feature = "drm-hf")]
 
-use astra918_firmware::{
-    lionel_drm::{Channel, Lock, Status, receiver::Decoder},
-    lionel_drm_audio::Audio,
-};
+use astra918_firmware::lionel_drm::{Lock, receiver::Decoder};
+#[cfg(feature = "drm-hf-audio")]
+use astra918_firmware::{lionel_drm::{Channel, Status}, lionel_drm_audio::Audio};
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
@@ -44,6 +43,7 @@ fn samples(file: &Path) -> BufReader<File> {
     }
 }
 
+#[cfg(feature = "drm-hf-audio")]
 fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
     let mut input = samples(file);
     let mut decoder = Decoder::default();
@@ -113,6 +113,7 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
 }
 
 #[test]
+#[cfg(feature = "drm-hf-audio")]
 #[ignore = "requires the owner's external I/Q recordings"]
 fn supplied_hf_iq_decodes_both_programmes() {
     let root = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
@@ -132,10 +133,49 @@ fn supplied_hf_iq_decodes_both_programmes() {
 }
 
 #[test]
+#[cfg(feature = "drm-hf-audio")]
 #[ignore = "requires a generated Mode B recording with Journaline"]
 fn journaline_navigation_keeps_audio_decoding() {
     let fixture = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
     let status = replay(&fixture, 24, true);
     assert!(status.journaline);
     assert_eq!(status.journaline_view, (1, 0));
+}
+
+#[test]
+#[cfg(not(feature = "drm-hf-audio"))]
+#[ignore = "requires the owner's external I/Q recordings"]
+fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {
+    let root = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
+    for (name, label, codec, rate) in [
+        ("Magnifico-Pegica-ModeB-IQ.wav", "Magnifico -", "AAC", 24_000),
+        ("ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav", "KTWG xhe", "xHE-AAC", 32_000),
+    ] {
+        let mut input = samples(&root.join(name));
+        let mut decoder = Decoder::for_firmware();
+        let mut captured = [0; 256];
+        let mut normalized = [0.0; 128];
+        let mut metadata_before_payload = false;
+        for _ in 0..(8 * 750) {
+            input.read_exact(&mut captured).unwrap();
+            for (bytes, sample) in captured.chunks_exact(2).zip(&mut normalized) {
+                *sample = f32::from(i16::from_le_bytes(bytes.try_into().unwrap())) / 32768.0;
+            }
+            decoder.push(&normalized, |_, _, _, _| panic!("receive-only audio callback"));
+            let (fac, sdc, msc) = decoder.services.stage();
+            metadata_before_payload |= fac && sdc && !msc;
+        }
+        let status = decoder.status(false);
+        assert!(metadata_before_payload);
+        assert_eq!(status.lock, Lock::Locked);
+        assert_eq!(status.mode, 'B');
+        assert_eq!(status.digital.modulation, "64-QAM");
+        assert!(status.digital.fac > 0 && status.digital.sdc > 0 && status.digital.msc > 0);
+        assert!(status.digital.bitrate > 0);
+        assert_eq!(decoder.services.access_units, 0);
+        assert_eq!(status.services[0].label, label);
+        assert_eq!(status.services[0].codec, codec);
+        assert_eq!(status.services[0].rate_hz, rate);
+        println!("{name}: {:?} {} {} Hz", status.digital, codec, rate);
+    }
 }
