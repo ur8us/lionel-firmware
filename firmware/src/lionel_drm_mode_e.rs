@@ -13,29 +13,22 @@ const GUARD: usize = 30;
 const SYMBOL: usize = N + GUARD;
 const INPUT_RATE: u32 = 240_000;
 const OUTPUT_RATE: f32 = INPUT_RATE as f32 / 2.0;
-const FILTER_TAPS: usize = 63;
+const FILTER_TAPS: usize = 35;
 const ZERO: Cplx = Cplx::new(0.0, 0.0);
 
-// Symmetric Kaiser-windowed half-band FIR (63 taps, beta 6). Every other tap
-// except the center is zero. At 48 kHz the gain is -0.001 dB, and at 72 kHz
-// (the start of the image that aliases into ±48 kHz) it is -75 dB.
-const HALF_BAND: [f32; 16] = [
-    -1.527_296_3e-4,
-    4.052_021_5e-4,
-    -8.206_875e-4,
-    1.454_729_2e-3,
-    -2.372_874_2e-3,
-    3.652_961_7e-3,
-    -5.389_866_4e-3,
-    7.705_013e-3,
-    -1.076_531e-2,
-    1.482_167_1e-2,
-    -2.029_181_2e-2,
-    2.795_564_4e-2,
-    -3.948_736_6e-2,
-    5.926_528e-2,
-    -1.034_187_7e-1,
-    3.174_237e-1,
+// Symmetric Kaiser-windowed half-band FIR (35 taps, beta 5), following the
+// CMX918's 100 kHz channel filter. Ripple is under ±0.02 dB to 48 kHz.
+// The image band starts at 72 kHz and is rejected by at least 54 dB here.
+const HALF_BAND: [f32; 9] = [
+    6.873_788e-4,
+    -2.292_990_6e-3,
+    5.260_160_3e-3,
+    -1.021_600_2e-2,
+    1.810_137_6e-2,
+    -3.067_045_6e-2,
+    5.227_921e-2,
+    -9.892_69e-2,
+    3.158_575_6e-1,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +54,7 @@ pub struct Frontend {
     rolling_energy: f32,
     timing: Option<Timing>,
     fft: Fft,
+    correction: [Cplx; N],
     carriers: [Cplx; N],
 }
 
@@ -79,6 +73,7 @@ impl Default for Frontend {
             rolling_energy: 0.0,
             timing: None,
             fft: Fft::new(N),
+            correction: [ZERO; N],
             carriers: [ZERO; N],
         }
     }
@@ -119,9 +114,9 @@ impl Frontend {
             return false;
         }
         let samples = &self.fir[self.fir_head..][..FILTER_TAPS];
-        let mut filtered = samples[31] * 0.500_003_5;
+        let mut filtered = samples[FILTER_TAPS / 2] * 0.5;
         for (tap, &gain) in HALF_BAND.iter().enumerate() {
-            filtered += (samples[2 * tap] + samples[62 - 2 * tap]) * gain;
+            filtered += (samples[2 * tap] + samples[FILTER_TAPS - 1 - 2 * tap]) * gain;
         }
         self.push_decimated(filtered)
     }
@@ -148,10 +143,8 @@ impl Frontend {
             }
         }
 
-        if let Some(timing) = self.timing
-            && phase == timing.phase
-        {
-            self.transform(timing.offset_hz);
+        if self.timing.is_some_and(|timing| phase == timing.phase) {
+            self.transform();
             return true;
         }
         false
@@ -178,15 +171,23 @@ impl Frontend {
         } else {
             None
         };
+        if let Some(timing) = self.timing {
+            let step = -core::f32::consts::TAU * timing.offset_hz / OUTPUT_RATE;
+            let rotation = Cplx::new(libm::cosf(step), libm::sinf(step));
+            let mut phasor = Cplx::new(1.0, 0.0);
+            for value in &mut self.correction {
+                *value = phasor;
+                phasor *= rotation;
+            }
+        }
     }
 
-    fn transform(&mut self, offset_hz: f32) {
-        let step = -core::f32::consts::TAU * offset_hz / OUTPUT_RATE;
-        let rotation = Cplx::new(libm::cosf(step), libm::sinf(step));
-        let mut phasor = Cplx::new(1.0, 0.0);
-        for (i, carrier) in self.carriers.iter_mut().enumerate() {
-            *carrier = self.ring[(self.phase + GUARD + i) % SYMBOL] * phasor;
-            phasor *= rotation;
+    fn transform(&mut self) {
+        let start = (self.phase + GUARD) % SYMBOL;
+        let (prefix, suffix) = self.ring.split_at(start);
+        let samples = suffix.iter().chain(prefix);
+        for ((carrier, &sample), &correction) in self.carriers.iter_mut().zip(samples).zip(&self.correction) {
+            *carrier = sample * correction;
         }
         self.fft.forward(&mut self.carriers);
     }
