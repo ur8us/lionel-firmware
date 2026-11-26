@@ -191,12 +191,21 @@ fn main() {
             } else {
                 48
             };
+            // The SRAM receiver borrows a 172 × 640 RGB565 frame plus its
+            // orientation and clipping metadata from the decoder arena.
+            let display_minimum = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_none()
+                && env::var_os("CARGO_FEATURE_DRM_HF").is_none()
+            {
+                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 220192, \"Lionel requires room for the shared LCD frame\");\n"
+            } else {
+                ""
+            };
             format!(
                 "{layout}\n\
                  _stack_end = _stack_start - {stack_kib}K;\n\
                  __decoder_workspace_start = ALIGN(__euninit, 8);\n\
                  __decoder_workspace_end = _stack_end;\n\
-                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n"
+                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n{display_minimum}"
             )
         } else {
             layout

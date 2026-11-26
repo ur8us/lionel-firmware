@@ -149,6 +149,7 @@ pub enum Screen {
     FmAnalysis,
     RdsDetails,
     DrmSpectrum,
+    TouchTest,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -198,6 +199,7 @@ pub struct Panel {
     pub recording: bool,
     pub ready: bool,
     pub seeking: bool,
+    pub touch_test: crate::lionel_touch::TouchTest,
     time_action: Option<crate::lionel_rtc::Action>,
 }
 
@@ -322,6 +324,9 @@ impl Panel {
     }
 
     fn key(&self, x: u16, y: u16) -> Option<u8> {
+        if self.screen == Screen::TouchTest {
+            return None;
+        }
         if self.screen == Screen::Home {
             return hit(x, y).map(|action| action as u8);
         }
@@ -594,6 +599,7 @@ impl Panel {
                         self.spectrum_e = settings.frequency >= 40_000_000;
                         self.screen = Screen::DrmSpectrum;
                     }
+                    5 => self.screen = Screen::TouchTest,
                     _ => {}
                 },
                 Screen::FmAnalysis if index == 2 => self.open_rds_details(true),
@@ -1645,9 +1651,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         return Ok(());
     }
     let labels = match screen {
-        Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
+        Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", "TOUCH TEST"],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            if panel.drm_available { "DRM SPECTRUM" } else { "" }, ""],
+            if panel.drm_available { "DRM SPECTRUM" } else { "" }, "TOUCH TEST"],
         Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
         Screen::DecodersMore => [
             "FT4",
@@ -1715,7 +1721,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::Squelch => unreachable!(),
         Screen::Frequency => unreachable!(),
         Screen::Home => unreachable!(),
-        Screen::Splash => unreachable!(),
+        Screen::Splash | Screen::TouchTest => unreachable!(),
     };
     let highlighted = panel.highlighted_choice(settings, &labels);
     for (index, label) in labels.into_iter().enumerate() {
@@ -1764,6 +1770,50 @@ pub(crate) fn draw_splash<D: DrawTarget<Color = Rgb565>>(
     Image::new(&subsection, visible.top_left).draw(target)
 }
 
+#[inline(never)]
+fn draw_touch_test<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+) -> Result<(), D::Error> {
+    use crate::lionel_touch::display_point;
+    let state = panel.touch_test;
+    let orientation = panel.display_orientation();
+    let down = state.down.map(|point| display_point(point, orientation));
+    let up = state.up.map(|point| display_point(point, orientation));
+    let press_color = Rgb565::GREEN;
+    let lift_color = Rgb565::CYAN;
+    let bounds = target.bounding_box();
+    target.fill_solid(&bounds, Rgb565::BLACK)?;
+    if let Some(p) = down {
+        let center = Point::new(p.x.into(), p.y.into());
+        target.fill_solid(&Rectangle::new(center - Point::new(8, 1), Size::new(17, 3)), press_color)?;
+        target.fill_solid(&Rectangle::new(center - Point::new(1, 8), Size::new(3, 17)), press_color)?;
+    }
+    if let Some(p) = up {
+        let center = Point::new(p.x.into(), p.y.into());
+        Rectangle::new(center - Point::new(11, 11), Size::new(23, 23))
+            .into_styled(PrimitiveStyle::with_stroke(lift_color, 2))
+            .draw(target)?;
+    }
+    let normal = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    Text::new("TOUCH TEST", Point::new(5, 19), normal).draw(target)?;
+    for (label, point, color, y) in [("DOWN", down, press_color, 42), ("UP", up, lift_color, 63)] {
+        let mut line = String::<17>::new();
+        let _ = write!(line, "{label:<4} ");
+        if let Some(p) = point {
+            let _ = write!(line, "{:3}, {:3}", p.x, p.y);
+        } else {
+            let _ = line.push_str("---, ---");
+        }
+        Text::new(&line, Point::new(5, y), MonoTextStyle::new(&FONT_10X20, color)).draw(target)?;
+    }
+    let mut line = String::<17>::new();
+    let _ = write!(line, "CONTACTS {}", state.contacts);
+    Text::new(&line, Point::new(5, 84), normal).draw(target)?;
+    Text::new("RESET TO EXIT", Point::new(5, 105), normal).draw(target)?;
+    Ok(())
+}
+
 /// Render the current screen with a visible outline while a key is held.
 #[inline(never)]
 #[cfg_attr(all(target_arch = "arm", not(feature = "drm-hf")), unsafe(link_section = ".data.ram_func"))]
@@ -1775,6 +1825,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::Splash {
         let clip = target.bounding_box();
         return draw_splash(target, &clip);
+    }
+    if panel.screen == Screen::TouchTest {
+        return draw_touch_test(target, panel);
     }
     let target = &mut ThemeTarget::new(target, settings.theme);
     if panel.display_orientation() % 2 == 1 {

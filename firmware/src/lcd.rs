@@ -18,7 +18,7 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 static DMA_ERROR: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "basic-receiver"))]
-const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 32 } else { 160 };
+const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 32 } else { 40 };
 #[cfg(not(feature = "basic-receiver"))]
 const LCD_TILE_BYTES: usize = NATIVE_WIDTH * LCD_TILE_ROWS * 2;
 #[cfg(not(feature = "basic-receiver"))]
@@ -273,10 +273,82 @@ impl Display {
         status: astra918_firmware::lionel_ui::ReceiverStatus,
         rows: Option<core::ops::Range<usize>>,
     ) -> bool {
+        #[cfg(not(feature = "drm-hf"))]
+        if let Some(mut workspace) = crate::Workspace::try_acquire()
+            && let Some((frame, valid)) = workspace.lcd_frame()
+        {
+            return self.redraw_sram(frame, valid, panel, settings, level, recording, status, rows).await;
+        }
         let pixels = self.tile.take().unwrap();
         let ok = self.redraw_tile(panel, settings, level, recording, status, rows, pixels).await;
         self.tile = Some(pixels);
         ok
+    }
+
+    #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+    async fn redraw_sram(
+        &mut self,
+        frame: &mut astra918_firmware::lionel_display::Frame,
+        valid: bool,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        level: u8,
+        recording: bool,
+        status: astra918_firmware::lionel_ui::ReceiverStatus,
+        rows: Option<core::ops::Range<usize>>,
+    ) -> bool {
+        use astra918_firmware::{lionel_portrait, lionel_ui::{self, ReceiverStatus, Screen, ThemeTarget}};
+        let started = Instant::now();
+        let orientation = panel.display_orientation();
+        let rows = rows.filter(|_| valid);
+        let status_only = panel.screen == Screen::Home
+            && rows.as_ref() == Some(&(224..640)) && panel.pressed_bounds().is_none();
+        let native_rows = rows.map(|rows| match orientation {
+            1 if panel.screen == Screen::Home => 0..280,
+            3 if panel.screen == Screen::Home => 360..640,
+            1 | 3 => 0..640,
+            2 => 640 - rows.end..640 - rows.start,
+            _ => rows,
+        }).unwrap_or(0..640);
+        let end = native_rows.end;
+        frame.set_orientation(orientation);
+        frame.set_native_rows(native_rows);
+        if !status_only {
+            let _ = lionel_ui::draw(frame, panel, settings);
+        }
+        if panel.screen == Screen::Home {
+            let mut target = ThemeTarget::new(frame, settings.theme);
+            if orientation % 2 == 0 {
+                let status = if panel.seeking { ReceiverStatus::Searching } else { status };
+                let _ = lionel_ui::draw_receive_status(&mut target, panel, settings, level, recording, status);
+            } else if status_only {
+                let _ = lionel_portrait::draw_receive_status(&mut target, panel, settings, recording);
+            }
+        }
+        crate::LCD_DRAW_US_MAX.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
+        self.send_sram_pixels(frame.pixels(), end, started).await
+    }
+
+    #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+    async fn send_sram_pixels(&mut self, pixels: &[u8], end: usize, started: Instant) -> bool {
+        if end == 0 {
+            return true;
+        }
+        let transfer = with_timeout(Duration::from_millis(50), async {
+            // Restart RAMWR at zero, even when only a prefix changed.
+            self.begin_pixels(end).await;
+            self.send_strip(&pixels[..end * NATIVE_WIDTH * 2]).await?;
+            self.drain().await;
+            self.cs.set_high();
+            Ok::<(), ()>(())
+        }).await;
+        if !matches!(transfer, Ok(Ok(()))) {
+            crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.recover();
+            return false;
+        }
+        crate::LCD_FRAME_US_MAX.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
+        true
     }
 
     #[cfg(not(feature = "basic-receiver"))]

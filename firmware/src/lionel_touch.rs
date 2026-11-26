@@ -72,6 +72,47 @@ fn slots(data: &[u8]) -> Option<heapless::Vec<Slot, MAX_POINTS>> {
     Some(slots)
 }
 
+/// The controller reports used by the reset-only diagnostic screen.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TouchTest {
+    pub down: Option<Point>,
+    pub up: Option<Point>,
+    pub contacts: u8,
+    pub down_count: u32,
+    pub up_count: u32,
+}
+
+impl TouchTest {
+    pub fn observe(&mut self, report: &[u8]) {
+        let Some(slots) = slots(report) else { return; };
+        self.contacts = 0;
+        for slot in slots {
+            self.contacts += u8::from(slot.event != Event::Up);
+            match slot.event {
+                Event::Down => {
+                    self.down = slot.point;
+                    self.down_count = self.down_count.saturating_add(1);
+                }
+                Event::Up => {
+                    self.up = slot.point;
+                    self.up_count = self.up_count.saturating_add(1);
+                }
+                Event::Move => {}
+            }
+        }
+    }
+}
+
+/// Convert controller coordinates to the displayed orientation.
+pub fn display_point(point: Point, orientation: u8) -> Point {
+    match orientation {
+        1 => Point { x: point.y, y: 639 - point.x },
+        2 => Point { x: 639 - point.x, y: 171 - point.y },
+        3 => Point { x: 171 - point.y, y: point.x },
+        _ => point,
+    }
+}
+
 /// Decode the active points in a single report, without tracking a gesture.
 pub fn decode(data: &[u8]) -> Contact {
     let Some(slots) = slots(data) else { return Contact::Invalid; };
@@ -91,18 +132,49 @@ pub fn no_new_report(data: &[u8]) -> bool {
     })
 }
 
-/// Track the controller's primary finger from a report interrupt through lift.
+const LOST_CONTACT_US: u64 = 350_000;
+const MULTITOUCH_REARM_US: u64 = 70_000;
+
+/// Track an unambiguous single-finger gesture through lift.
 #[derive(Default)]
 pub struct SingleTouch {
     primary: Option<(u8, Point, u64)>,
     ignored: u16,
+    blocked_at: Option<u64>,
+    rearm_at: u64,
 }
 
 impl SingleTouch {
-    pub fn active(&self) -> bool { self.primary.is_some() }
+    pub fn active(&self) -> bool {
+        self.primary.is_some() || self.blocked_at.is_some()
+    }
 
     pub fn read(&mut self, data: &[u8], irq: bool, now: u64) -> Option<Contact> {
         let Some(slots) = slots(data) else { return None; };
+        let active = slots.iter().filter(|slot| slot.event != Event::Up).count();
+        if self.blocked_at.is_some() {
+            if active == 0 && (irq || !slots.is_empty()) {
+                self.blocked_at = None;
+                self.ignored = 0;
+                self.rearm_at = now + MULTITOUCH_REARM_US;
+            } else if active != 0 && irq {
+                self.blocked_at = Some(now);
+            }
+            return None;
+        }
+        if active > 1 {
+            self.primary = None;
+            self.blocked_at = Some(now);
+            return Some(Contact::Multiple);
+        }
+        if self.primary.is_none() && now < self.rearm_at {
+            // A contact immediately after an ambiguous lift can be the same
+            // ghost point being rediscovered. Require its lift as well.
+            if irq && active != 0 {
+                self.blocked_at = Some(now);
+            }
+            return None;
+        }
         if slots.is_empty() {
             if irq {
                 self.ignored = 0;
@@ -160,8 +232,12 @@ impl SingleTouch {
 
     /// Clear an abandoned outline even if the controller lost the lift.
     pub fn expire(&mut self, now: u64) -> Option<Contact> {
+        if self.blocked_at.is_some_and(|at| now.saturating_sub(at) >= LOST_CONTACT_US) {
+            self.blocked_at = None;
+            self.ignored = 0;
+        }
         let (_, _, last) = self.primary?;
-        if now.saturating_sub(last) < 350_000 {
+        if now.saturating_sub(last) < LOST_CONTACT_US {
             return None;
         }
         self.primary = None;
@@ -184,6 +260,7 @@ pub async fn read<I: I2c>(bus: &mut I) -> Result<Contact, I::Error> {
 #[derive(Default)]
 pub struct PresentedView {
     shown: Option<(Screen, u8, u64)>,
+    navigation_lift: Option<(Point, u64)>,
 }
 
 impl PresentedView {
@@ -195,6 +272,7 @@ impl PresentedView {
 
     pub fn clear(&mut self) {
         self.shown = None;
+        self.navigation_lift = None;
     }
 
     pub fn is_current(&self, screen: Screen, rotation: u8) -> bool {
@@ -204,6 +282,17 @@ impl PresentedView {
     pub fn accepts(&self, screen: Screen, rotation: u8, pressed_at: u64) -> bool {
         self.shown.is_some_and(|(shown, view, at)| {
             (shown, view) == (screen, rotation) && pressed_at >= at
+        })
+    }
+
+    pub fn left_view_at(&mut self, point: Point, lifted_at: u64) {
+        self.navigation_lift = Some((point, lifted_at));
+    }
+
+    pub fn is_navigation_rebound(&self, point: Point, pressed_at: u64) -> bool {
+        self.navigation_lift.is_some_and(|(last, lifted_at)| {
+            pressed_at.saturating_sub(lifted_at) < 100_000
+                && last.x.abs_diff(point.x) <= 12 && last.y.abs_diff(point.y) <= 12
         })
     }
 }
@@ -465,9 +554,9 @@ mod tests {
     #[test]
     fn primary_lift_preserves_its_coordinates_and_secondary_finger_cannot_take_over() {
         let mut reader = SingleTouch::default();
-        let down = report(&[(1, 0, 400, 107), (0, 2, 557, 61)]);
+        let down = report(&[(1, 0, 400, 107)]);
         assert_eq!(reader.read(&down, true, 0), Some(Contact::Pressed(Point { x: 399, y: 107 })));
-        let movement = report(&[(0, 2, 557, 61), (1, 2, 401, 108)]);
+        let movement = report(&[(1, 2, 401, 108)]);
         assert_eq!(reader.read(&movement, true, 50_000), Some(Contact::Single(Point { x: 400, y: 108 })));
         let lift = report(&[(1, 1, 402, 109), (0, 2, 557, 61)]);
         assert_eq!(reader.read(&lift, true, 80_000), Some(Contact::Lifted(Point { x: 401, y: 109 })));
@@ -475,6 +564,71 @@ mod tests {
         assert_eq!(reader.read(&report(&[(0, 1, 557, 61)]), true, 100_000), None);
         assert_eq!(reader.read(&report(&[(0, 0, 557, 61)]), true, 180_000),
             Some(Contact::Pressed(Point { x: 556, y: 61 })));
+    }
+
+    #[test]
+    fn physical_two_point_rebound_cannot_open_mode() {
+        let mut reader = SingleTouch::default();
+        let mode = (0, 0, 557, 57);
+        let stray = (1, 2, 502, 65);
+        let lift_mode = (0, 1, 557, 57);
+        let lift_stray = (1, 1, 502, 65);
+        assert_eq!(reader.read(&report(&[mode, stray]), true, 0), Some(Contact::Multiple));
+        assert_eq!(reader.read(&report(&[lift_mode, lift_stray]), true, 534_000), None);
+        assert_eq!(reader.read(&report(&[mode, (1, 0, 502, 65)]), true, 550_000), Some(Contact::Multiple));
+        assert_eq!(reader.read(&report(&[lift_mode, lift_stray]), true, 579_000), None);
+        assert_eq!(reader.read(&report(&[mode]), true, 598_000), None);
+        assert_eq!(reader.read(&report(&[lift_mode]), true, 718_000), None);
+        assert_eq!(reader.read(&report(&[mode]), true, 820_000),
+            Some(Contact::Pressed(Point { x: 556, y: 57 })));
+    }
+
+    #[test]
+    fn touch_test_keeps_the_actual_down_and_up_coordinates() {
+        let mut test = TouchTest::default();
+        test.observe(&report(&[(0, 0, 557, 57), (1, 2, 502, 65)]));
+        assert_eq!(test.contacts, 2);
+        assert_eq!(test.down, Some(Point { x: 556, y: 57 }));
+        test.observe(&report(&[(0, 1, 555, 59)]));
+        assert_eq!(test.contacts, 0);
+        assert_eq!(test.up, Some(Point { x: 554, y: 59 }));
+        assert_eq!(test.down, Some(Point { x: 556, y: 57 }));
+        assert_eq!(display_point(test.up.unwrap(), 2), Point { x: 85, y: 112 });
+    }
+
+    #[test]
+    fn touch_test_opens_from_more_and_has_no_touch_exit() {
+        use crate::lionel::Settings;
+        use crate::lionel_ui::Panel;
+        for (view, x, y) in [(0, 550, 130), (1, 142, 80), (2, 89, 41), (3, 497, 91)] {
+            let mut panel = Panel::default();
+            panel.screen = Screen::More;
+            panel.orientation = view;
+            let mut tracker = Tracker::default();
+            let settings = Settings::default();
+            let point = Point { x, y };
+            tracker.update(&mut panel, Contact::Pressed(point), settings);
+            tracker.update(&mut panel, Contact::Lifted(point), settings);
+            assert_eq!(panel.screen, Screen::TouchTest, "view {view}");
+            for (x, y) in [(50, 140), (589, 31), (10, 80), (90, 30), (40, 140), (600, 20)] {
+                let point = Point { x, y };
+                tracker.update(&mut panel, Contact::Pressed(point), settings);
+                tracker.update(&mut panel, Contact::Lifted(point), settings);
+                assert_eq!(panel.screen, Screen::TouchTest);
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_finger_cancels_a_captured_button() {
+        let mut reader = SingleTouch::default();
+        let down = report(&[(0, 0, 557, 57)]);
+        assert!(matches!(reader.read(&down, true, 0), Some(Contact::Pressed(_))));
+        let overlap = report(&[(0, 2, 557, 57), (1, 0, 502, 65)]);
+        assert_eq!(reader.read(&overlap, true, 20_000), Some(Contact::Multiple));
+        assert_eq!(reader.read(&report(&[(0, 1, 557, 57), (1, 2, 502, 65)]), true, 81_000), None);
+        assert_eq!(reader.read(&report(&[(1, 1, 502, 65)]), true, 98_000), None);
+        assert!(matches!(reader.read(&down, true, 200_000), Some(Contact::Pressed(_))));
     }
 
     #[test]
@@ -564,6 +718,15 @@ mod tests {
         assert!(shown.accepts(Screen::Mode, 1, 99));
         shown.clear();
         assert!(!shown.accepts(Screen::Mode, 1, 99));
+    }
+
+    #[test]
+    fn a_navigation_rebound_does_not_block_a_tap_on_another_button() {
+        let mut shown = PresentedView::default();
+        shown.left_view_at(Point { x: 555, y: 57 }, 1_000_000);
+        assert!(shown.is_navigation_rebound(Point { x: 556, y: 59 }, 1_063_000));
+        assert!(!shown.is_navigation_rebound(Point { x: 502, y: 65 }, 1_063_000));
+        assert!(!shown.is_navigation_rebound(Point { x: 556, y: 59 }, 1_101_000));
     }
 
     #[test]

@@ -188,7 +188,7 @@ static DSP_BLOCK_US_TOTAL: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_FULL_SCALE: AtomicU32 = AtomicU32::new(0);
 static USB_FULL_SCALE: AtomicU32 = AtomicU32::new(0);
 static LCD_STRIP_US_MAX: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "basic-receiver")]
+#[cfg(any(feature = "basic-receiver", not(feature = "drm-hf")))]
 static LCD_DRAW_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FRAME_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FAULTS: AtomicU32 = AtomicU32::new(0);
@@ -247,6 +247,8 @@ static FM_SEEK_NOISE: AtomicU32 = AtomicU32::new(4000);
 static FM_SEEK_DC: AtomicI32 = AtomicI32::new(2000);
 static TOUCH_READY: AtomicBool = AtomicBool::new(false);
 static TOUCH_IRQ: Signal<CriticalSectionRawMutex, u64> = Signal::new();
+static TOUCH_TEST_STATE: Shared<Option<astra918_firmware::lionel_touch::TouchTest>> =
+    Mutex::new(RefCell::new(None));
 #[cfg(feature = "basic-receiver")]
 static LCD_TOUCH_BUS: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()> =
     embassy_sync::mutex::Mutex::new(());
@@ -361,6 +363,69 @@ fn decoder_stream_boundary() {
 unsafe extern "C" {
     static mut __decoder_workspace_start: MaybeUninit<u64>;
     static __decoder_workspace_end: u8;
+}
+
+// Each decoder selection owns the arena until it stops. The LCD can borrow it
+// between selections, keeping the transfer tile available during decoding.
+static WORKSPACE_IN_USE: AtomicBool = AtomicBool::new(false);
+#[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+static WORKSPACE_FRAME_VALID: AtomicBool = AtomicBool::new(false);
+
+struct Workspace;
+
+impl Workspace {
+    fn try_acquire() -> Option<Self> {
+        WORKSPACE_IN_USE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| Self)
+    }
+
+    fn words(&mut self) -> &mut [MaybeUninit<u64>] {
+        let start = &raw mut __decoder_workspace_start;
+        let end = (&raw const __decoder_workspace_end).addr();
+        let words = (end - start.addr()) / size_of::<MaybeUninit<u64>>();
+        // SAFETY: The linker reserves aligned storage below the protected
+        // core-0 stack. The guard gives this borrow exclusive access.
+        unsafe { core::slice::from_raw_parts_mut(start, words) }
+    }
+
+    fn decoder(&mut self) -> &mut [MaybeUninit<u64>] {
+        #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+        WORKSPACE_FRAME_VALID.store(false, Ordering::Relaxed);
+        self.words()
+    }
+
+    #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
+    fn lcd_frame(&mut self) -> Option<(&mut astra918_firmware::lionel_display::Frame, bool)> {
+        use astra918_firmware::lionel_display::Frame;
+        let words = self.words();
+        if size_of_val(words) < size_of::<Frame>() {
+            return None;
+        }
+        const _: () = {
+            assert!(align_of::<Frame>() <= align_of::<u64>());
+            assert!(size_of::<Frame>() <= 220_192); // Linker minimum in build.rs.
+        };
+        // SAFETY: The arena is exclusive, aligned, and large enough for Frame.
+        let storage = unsafe { &mut *words.as_mut_ptr().cast::<MaybeUninit<Frame>>() };
+        let valid = WORKSPACE_FRAME_VALID.load(Ordering::Relaxed);
+        if !valid {
+            Frame::initialize(storage);
+            WORKSPACE_FRAME_VALID.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: The frame was initialized above or by a previous LCD
+        // borrower, with no decoder writes since then.
+        Some((unsafe { storage.assume_init_mut() }, valid))
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        WORKSPACE_IN_USE.store(false, Ordering::Release);
+        // Wake core 1 if its decoder was selected during an LCD transfer.
+        if DECODER_COMMAND.load(Ordering::Acquire) & DECODER_MASK != 0 {
+            cortex_m::asm::sev();
+        }
+    }
 }
 
 struct TimedSession<'a> {
@@ -495,15 +560,44 @@ fn observe_decoder_utc(clock: Option<astra918_firmware::lionel_rtc::Time>, reset
 }
 
 fn decoder_core() -> ! {
-    let start = &raw mut __decoder_workspace_start;
-    let end = (&raw const __decoder_workspace_end).addr();
-    let words = (end - start.addr()) / size_of::<MaybeUninit<u64>>();
-    // SAFETY: The linker bounds this workspace between static data and the
-    // protected core-0 stack. Only this core-1 entry point creates the slice.
-    let workspace = unsafe { core::slice::from_raw_parts_mut(start, words) };
     DECODER_CORE_READY.store(true, Ordering::Release);
-    let mut configured = 0;
-    let mut announcement_pending = false;
+    loop {
+        let command = DECODER_COMMAND.load(Ordering::Acquire);
+        if let Some(kind) = DecoderKind::from_code(command & DECODER_MASK)
+            && let Some(mut workspace) = Workspace::try_acquire()
+        {
+            decode_selection(workspace.decoder(), command, kind);
+        } else {
+            // SIO interrupts still support the flash driver's pause/resume handshake.
+            cortex_m::asm::wfe();
+        }
+    }
+}
+
+fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind) {
+    #[cfg(feature = "drm-hf")]
+    if kind.uses_drm_iq() {
+        match kind {
+            DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
+            DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
+                command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
+            ),
+            DecoderKind::DrmSpectrumB => {
+                lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 48_000)
+            }
+            DecoderKind::DrmSpectrumE => {
+                lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 240_000)
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    #[cfg(feature = "freedv")]
+    if kind.is_freedv() {
+        lionel_freedv_runtime::receive(workspace, command, kind);
+        return;
+    }
+    let mut announcement_pending = true;
     let mut stream = StreamTracker::default();
     let mut previous_minute: Option<u32> = None;
     let mut dcf_packets = 0u32;
@@ -512,7 +606,7 @@ fn decoder_core() -> ! {
     let mut efr_packets = 0u32;
     let mut last_efr_time: Option<lionel_dcf77::DateTime> = None;
     let mut last_page = u32::MAX;
-    let mut session = DecoderSession::Idle;
+    let mut session = DecoderSession::new(workspace, kind);
     let mut timed_head = 0usize;
     let mut timed_len = 0usize;
     let mut timed_slot: Option<u64> = None;
@@ -520,59 +614,7 @@ fn decoder_core() -> ! {
     let mut timed_result_ready = false;
     let mut timed_wrong_mode = false;
     let mut last_report = 0u32;
-    loop {
-        let command = DECODER_COMMAND.load(Ordering::Acquire);
-        let Some(kind) = DecoderKind::from_code(command & DECODER_MASK) else {
-            session = DecoderSession::Idle;
-            // Sleep until a selection arrives; SIO interrupts still support
-            // the flash driver's pause/resume handshake.
-            cortex_m::asm::wfe();
-            continue;
-        };
-        #[cfg(feature = "drm-hf")]
-        if kind.uses_drm_iq() {
-            session = DecoderSession::Idle;
-            match kind {
-                DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
-                DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
-                    command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
-                ),
-                DecoderKind::DrmSpectrumB => {
-                    lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 48_000)
-                }
-                DecoderKind::DrmSpectrumE => {
-                    lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, 240_000)
-                }
-                _ => unreachable!(),
-            }
-            continue;
-        }
-        #[cfg(feature = "freedv")]
-        if kind.is_freedv() {
-            session = DecoderSession::Idle;
-            lionel_freedv_runtime::receive(workspace, command, kind);
-            continue;
-        }
-        if configured != command {
-            previous_minute = None;
-            dcf_packets = 0;
-            last_dcf_time = None;
-            previous_efr = None;
-            efr_packets = 0;
-            last_efr_time = None;
-            last_page = u32::MAX;
-            last_report = 0;
-            timed_head = 0;
-            timed_len = 0;
-            timed_slot = None;
-            timed_collecting = false;
-            timed_wrong_mode = false;
-            timed_result_ready = false;
-            session = DecoderSession::Idle;
-            session = DecoderSession::new(workspace, kind);
-            configured = command;
-            announcement_pending = true;
-        }
+    while command == DECODER_COMMAND.load(Ordering::Acquire) {
         if announcement_pending {
             announcement_pending = DECODER_RESULTS
                 .try_send(DecoderResult::placeholder(command, kind))
@@ -1317,6 +1359,13 @@ async fn touch_task(mut bus: touch_bus::Bus) {
                     word.store(u32::from_le_bytes(padded), Ordering::Relaxed);
                 }
                 TOUCH_POLLS.fetch_add(1, Ordering::Relaxed);
+                if edge_at.is_some() {
+                    TOUCH_TEST_STATE.lock(|state| {
+                        if let Some(test) = state.borrow_mut().as_mut() {
+                            test.observe(&report);
+                        }
+                    });
+                }
                 if lionel_touch::no_new_report(&report) {
                     TOUCH_BUSY.fetch_add(1, Ordering::Relaxed);
                     None
@@ -1460,7 +1509,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             continue;
         }
         if panel.screen == astra918_firmware::lionel_ui::Screen::Splash {
-            panel.screen = astra918_firmware::lionel_ui::Screen::Home;
+            panel.screen = if TOUCH_TEST_STATE.lock(|state| state.borrow().is_some()) {
+                Screen::TouchTest
+            } else {
+                Screen::Home
+            };
             panel.decoder = None; selected_decoder = None;
             tracker = Tracker::default();
             dirty = true;
@@ -1468,6 +1521,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             TOUCH_READY.store(display_ready, Ordering::Release);
         }
         PANEL_STAGE.store(1, Ordering::Relaxed);
+        if panel.screen == Screen::TouchTest
+            && let Some(test) = TOUCH_TEST_STATE.lock(|state| *state.borrow())
+        {
+            dirty |= panel.touch_test != test;
+            panel.touch_test = test;
+        }
         let desired_decoder = panel.active_decoder();
         #[cfg(not(feature = "basic-receiver"))]
         if panel.screen == Screen::FmAnalysis
@@ -1818,6 +1877,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     break;
                 };
                 touch_quiet_at = Instant::now() + Duration::from_millis(350);
+                if panel.screen == Screen::TouchTest {
+                    continue;
+                }
                 // Preserve complete gestures queued during a redraw.
                 let handled = Instant::now().as_micros();
                 let queue_us = handled.saturating_sub(stamp);
@@ -1829,7 +1891,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     continue;
                 }
                 PANEL_STAGE.store(3, Ordering::Relaxed);
-                if matches!(contact, Contact::Pressed(_)) {
+                if let Contact::Pressed(point) = contact {
                     if let Some(edit) = slider_edit.take() {
                         UI_REQUESTS.send(UiRequest::Edit(edit)).await;
                         let _ = UI_REPLY.wait().await;
@@ -1842,7 +1904,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         defmt::info!("touch ignored: view not presented event_us={=u64} screen={} view={}",
                             stamp, panel.screen as u8, panel.display_orientation());
                         tracker.cancel(&mut panel);
-                        dirty = true;
+                        continue;
+                    }
+                    if presented.is_navigation_rebound(point, stamp) {
+                        defmt::info!("touch ignored: navigation rebound event_us={=u64}", stamp);
+                        tracker.cancel(&mut panel);
                         continue;
                     }
                 }
@@ -1861,7 +1927,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     continue; // This touch restores sound; it does not activate another control.
                 }
                 let released = contact.is_release() && was_down;
-                let cancelled = matches!(contact, Contact::Multiple | Contact::Invalid) && was_down;
                 was_down = started || (was_down && matches!(contact, Contact::Single(_)));
                 let is_home = panel.screen == astra918_firmware::lionel_ui::Screen::Home;
                 let old_press = panel.pressed_bounds();
@@ -1902,7 +1967,16 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 audio_hold.observe(stamp, panel.audio_held());
                 hold.observe(stamp, panel.tuning_direction());
                 let screen_changed = panel.screen != old_screen;
-                if screen_changed { dirty=true; press_rows=None; }
+                if screen_changed {
+                    if let Contact::Lifted(point) = contact {
+                        presented.left_view_at(point, stamp);
+                    }
+                    dirty = true;
+                    press_rows = None;
+                    if panel.screen == Screen::TouchTest {
+                        TOUCH_TEST_STATE.lock(|state| *state.borrow_mut() = Some(Default::default()));
+                    }
+                }
                 let new_press = panel.pressed_bounds();
                 if started || released {
                     defmt::info!("panel touch: {} view={} screen={}->{} captured={} saving={} event_us={=u64} queue_us={=u64} handler_us={=u64}",
@@ -1916,7 +1990,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     && (old_press.is_none() || old_tuning.is_some())
                     && (new_press.is_none() || panel.tuning_direction().is_some());
                 tuning_feedback |= tuning_outline_changed;
-                if old_press != new_press && !released && !cancelled && !tuning_outline_changed {
+                if old_press != new_press && !screen_changed && !tuning_outline_changed {
                     if panel.orientation % 2 == 1 || panel.is_choice_screen() {
                         dirty = true;
                     } else {
@@ -1925,7 +1999,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         );
                     }
                 }
-                dirty |= !tuning_outline_changed && (started || released || cancelled);
+                // A button can change visible data outside its outline (for
+                // example the frequency entry). Motion or a cancelled gesture
+                // changes only its outline.
+                dirty |= released && old_press.is_some() && !tuning_outline_changed
+                    && panel.screen == Screen::Frequency;
                 if screen_changed || (started && new_press.is_some() && display_ready
                     && TOUCH_EVENTS.is_empty())
                 {
@@ -1938,7 +2016,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             if let Some(edit) = slider_edit {
                 PANEL_STAGE.store(4, Ordering::Relaxed);
                 UI_REQUESTS.send(UiRequest::Edit(edit)).await;
-                let _ = UI_REPLY.wait().await;
+                paint_press |= UI_REPLY.wait().await;
             }
             if paint_press {
                 continue 'panel;
