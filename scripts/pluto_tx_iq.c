@@ -78,8 +78,12 @@ int main(int argc, char **argv) {
         || iio_channel_attr_write_double(radio, "hardwaregain", gain) < 0) goto restore;
 
     long long readback;
-    if (iio_channel_attr_read_longlong(radio, "sampling_frequency", &readback) < 0 || readback != rate) {
-        fprintf(stderr, "Pluto did not apply the requested rate\n");
+    if (iio_channel_attr_read_longlong(radio, "sampling_frequency", &readback) < 0) {
+        fprintf(stderr, "Could not read the Pluto sample rate\n");
+        goto restore;
+    }
+    if (llabs(readback - rate) > rate / 1000000) {
+        fprintf(stderr, "Pluto selected %lld Hz for the requested %lld Hz rate\n", readback, rate);
         goto restore;
     }
     iio_channel_enable(i);
@@ -96,7 +100,7 @@ int main(int argc, char **argv) {
     if (pushed != length) { fprintf(stderr, "Pluto TX push: %zd\n", pushed); goto restore; }
     if (stop || !set(lo, "powerdown", 0)) goto restore;
     printf("Repeating %zu samples at %lld Hz, LO %lld Hz, gain %.1f dB\n",
-           samples, rate, frequency, gain);
+           samples, readback, frequency, gain);
     fflush(stdout);
     struct timespec span = { .tv_sec = seconds };
     nanosleep(&span, NULL);

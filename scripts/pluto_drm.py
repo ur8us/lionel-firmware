@@ -3,6 +3,7 @@
 import argparse
 import math
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,10 @@ def prepare(args, output):
     return len(iq)
 
 
+def stop_requested(_signal, _frame):
+    raise KeyboardInterrupt
+
+
 def main():
     args = arguments()
     with tempfile.TemporaryDirectory(prefix="lionel-pluto-") as folder:
@@ -123,11 +128,15 @@ def main():
             command = [str(sender), args.uri, str(args.lo_hz), str(args.rate), str(iq),
                        str(args.gain), str(args.seconds), str(args.bandwidth)]
             with subprocess.Popen(command) as tx:
+                previous = signal.signal(signal.SIGTERM, stop_requested)
                 try:
                     return tx.wait()
                 except KeyboardInterrupt:
-                    tx.terminate()
+                    if tx.poll() is None:
+                        tx.terminate()
                     return tx.wait()
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
         except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"Pluto replay failed. {error}", file=sys.stderr)
             return 1
