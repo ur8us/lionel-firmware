@@ -192,6 +192,9 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
         .unwrap();
 
     tap(&mut panel, &mut receiver, 210, 140);
+    assert_eq!(panel.drm_channel, Channel::Mix);
+    panel.drm.audio_backend = true;
+    tap(&mut panel, &mut receiver, 210, 140);
     assert_eq!(panel.drm_channel, Channel::Left);
     tap(&mut panel, &mut receiver, 360, 140);
     assert_eq!(panel.screen, Screen::DrmServices);
