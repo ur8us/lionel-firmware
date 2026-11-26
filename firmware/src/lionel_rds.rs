@@ -30,6 +30,12 @@ impl Framer {
     fn push(&mut self, value: bool) -> Option<[u16; 4]> {
         self.shift = ((self.shift << 1) | u32::from(value)) & 0x03ff_ffff;
         if self.block == 0 {
+            if self.remaining != 0 {
+                self.remaining -= 1;
+                if self.remaining != 0 {
+                    return None;
+                }
+            }
             if syndrome(self.shift) == OFFSET[0] {
                 self.words[0] = (self.shift >> 10) as u16;
                 self.block = 1;
@@ -56,6 +62,9 @@ impl Framer {
         self.block += 1;
         if self.block == 4 {
             self.block = 0;
+            // After a valid group, the next A block is 26 bits away. A
+            // sliding search here could mistake part of that block for A.
+            self.remaining = 26;
             return Some(self.words);
         }
         self.remaining = 26;

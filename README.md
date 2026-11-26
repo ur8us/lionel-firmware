@@ -208,7 +208,9 @@ The connected Pluto reports a TX LO range of 46,875,001 Hz to 6 GHz and accepted
 
 Use `--channel right` for the opposite FM isolation measurement. The stereo reference has a 7.5 kHz pilot deviation and uses the same nominal 75 kHz full-scale deviation on both channels. With `--rds` the service name is `LIONEL` and the PI is `1234`.
 
-Run `python3 scripts/measure_cpu_load.py` with the debug probe free to sample CPU load on both cores. It samples the processors' sleep and debug states without halting them. Leave the receiver on the desired screen for the whole measurement.
+Run `python3 scripts/measure_cpu_load.py` with the debug probe free to sample both cores' awake time without halting them. Add `--elf` with the matching Lionel ELF to also measure the share of time inside the core 0 receive DSP. Leave the receiver on the desired screen for the whole measurement.
+
+Use `--output-iq` with the FM generator to save fixtures without transmitting. Generate `fm-left.iq` and `fm-right.iq` with the matching `--channel`, `--rds` and `--rate 480000`. Point `LIONEL_FM_IQ_DIR` at that directory and run `cargo test -p astra918-firmware --test lionel_fm_replay -- --ignored --nocapture` on the host.
 
 ### DRM diagnostic screens
 

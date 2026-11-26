@@ -37,12 +37,15 @@ def arguments():
         options.add_argument("--gain", type=float, default=-60,
                              help="Pluto TX gain in dB, default -60 for a direct cable")
         options.add_argument("--seconds", type=int, default=10, help="duration of transmission")
+        options.add_argument("--output-iq", type=Path,
+                             help="save raw signed 16-bit little-endian I/Q and exit without transmitting")
     args = parser.parse_args()
     args.lo_hz = args.rf_hz if args.lo_hz is None else args.lo_hz
     args.offset = args.rf_hz - args.lo_hz
     args.rate = args.rate or (61_440_000 if args.offset and args.command != "fm" else 2_304_000)
     args.bandwidth = args.bandwidth or max(1_500_000, 2 * (abs(args.offset) + 500_000))
-    if not (args.rf_hz > 0 and args.lo_hz > 0 and 2_083_333 <= args.rate <= 61_440_000):
+    minimum_rate = 480_000 if args.output_iq else 2_083_333
+    if not (args.rf_hz > 0 and args.lo_hz > 0 and minimum_rate <= args.rate <= 61_440_000):
         parser.error("frequency and sample rate are out of range")
     if not (200_000 <= args.bandwidth <= 40_000_000 and -89.75 <= args.gain <= 0.0
             and 1 <= args.seconds <= 3600):
@@ -178,6 +181,16 @@ def stop_requested(_signal, _frame):
 
 def main():
     args = arguments()
+    if args.output_iq:
+        try:
+            if args.output_iq.exists():
+                raise FileExistsError(args.output_iq)
+            frames = prepare(args, args.output_iq)
+            print(f"Saved {frames} complex samples at {args.rate} Hz to {args.output_iq}")
+            return 0
+        except (ImportError, OSError, ValueError) as error:
+            print(f"I/Q generation failed. {error}", file=sys.stderr)
+            return 1
     with tempfile.TemporaryDirectory(prefix="lionel-pluto-") as folder:
         root = Path(folder)
         iq, sender = root / "waveform.iq", root / "pluto_tx_iq"
