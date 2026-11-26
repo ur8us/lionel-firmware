@@ -11,7 +11,7 @@ use embedded_graphics::{
 };
 
 pub const NATIVE_WIDTH: usize = 172;
-pub const STRIP_ROWS: usize = 8;
+pub const STRIP_ROWS: usize = 32;
 pub const STRIP_BYTES: usize = NATIVE_WIDTH * STRIP_ROWS * 2;
 pub const FRAME_BYTES: usize = NATIVE_WIDTH * 640 * 2;
 
@@ -25,6 +25,18 @@ pub struct Frame {
 impl Frame {
     pub const fn new() -> Self {
         Self { pixels: [0; FRAME_BYTES], orientation: 0, clip: None }
+    }
+
+    #[cfg(feature = "drm-hf")]
+    pub fn initialize(storage: &mut core::mem::MaybeUninit<Self>) {
+        let frame = storage.as_mut_ptr();
+        // SAFETY: Each field is initialized directly in exclusive storage.
+        // A temporary frame would exceed the processor's stack budget.
+        unsafe {
+            core::ptr::addr_of_mut!((*frame).pixels).write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*frame).orientation).write(0);
+            core::ptr::addr_of_mut!((*frame).clip).write(None);
+        }
     }
 
     pub fn set_orientation(&mut self, orientation: u8) {
@@ -443,7 +455,7 @@ mod tests {
             &RawU16::from(Rgb565::RED).into_inner().to_be_bytes()
         );
         let mut bytes = [0; STRIP_BYTES];
-        let mut strip = Strip::rotated(632, &mut bytes, true).unwrap();
+        let mut strip = Strip::rotated(640 - STRIP_ROWS, &mut bytes, true).unwrap();
         strip
             .draw_iter([Pixel(Point::new(639, 0), Rgb565::GREEN)])
             .unwrap();

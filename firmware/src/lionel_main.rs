@@ -190,7 +190,6 @@ static USB_FULL_SCALE: AtomicU32 = AtomicU32::new(0);
 static LCD_STRIP_US_MAX: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "basic-receiver")]
 static LCD_DRAW_US_MAX: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "basic-receiver")]
 static LCD_FRAME_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FAULTS: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_DMA_STALLS: AtomicU32 = AtomicU32::new(0);
@@ -1032,13 +1031,14 @@ async fn diagnostics_task() {
             (q.underruns, q.overruns)
         });
         defmt::info!(
-            "rx stats: iq_blocks={} iq_faults={} max_iq_backlog={} max_dsp_block_us={} dsp_slice_wall_permille={} max_lcd_strip_us={} lcd_faults={}",
+            "rx stats: iq_blocks={} iq_faults={} max_iq_backlog={} max_dsp_block_us={} dsp_slice_wall_permille={} max_lcd_strip_us={} max_lcd_frame_us={} lcd_faults={}",
             IQ_BLOCKS.load(Ordering::Relaxed),
             IQ_FAULTS.load(Ordering::Relaxed),
             IQ_BACKLOG_MAX.load(Ordering::Relaxed),
             DSP_BLOCK_US_MAX.load(Ordering::Relaxed),
             slice_permille,
             LCD_STRIP_US_MAX.load(Ordering::Relaxed),
+            LCD_FRAME_US_MAX.load(Ordering::Relaxed),
             LCD_FAULTS.load(Ordering::Relaxed)
         );
         defmt::info!(
@@ -2651,6 +2651,14 @@ async fn main(spawner: Spawner) {
         p.PWM_SLICE10,
         Irqs,
     );
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    let display = {
+        let mut display = display;
+        if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
+            display.enable_external_frame();
+        }
+        display
+    };
     let touch = touch_bus::Bus::new(p.I2C0, p.PIN_33, p.PIN_32);
     let touch_ready = Input::new(p.PIN_11, Pull::Up);
     realtime.spawn(touch_irq_task(touch_ready).unwrap());

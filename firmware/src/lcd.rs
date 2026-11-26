@@ -1,5 +1,9 @@
 //! AXS15231B quad-SPI display driver for the Waveshare 3.49-inch board.
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+extern crate alloc;
 use astra918_firmware::lionel_display::{STRIP_BYTES as BYTES, STRIP_ROWS as ROWS, Strip};
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+use {alloc::boxed::Box, astra918_firmware::lionel_display::Frame};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_rp::{
     Peri, dma,
@@ -43,6 +47,8 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::DMA_IRQ_0> for DmaInter
 pub struct Display {
     #[cfg(feature = "basic-receiver")]
     frame: &'static mut astra918_firmware::lionel_display::Frame,
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    external_frame: Option<Box<Frame>>,
     _common: pio::Common<'static, PIO1>,
     _program: pio::LoadedProgram<'static, PIO1>,
     _pins: [pio::Pin<'static, PIO1>; 5],
@@ -106,6 +112,8 @@ impl Display {
         Self {
             #[cfg(feature = "basic-receiver")]
             frame: FRAME.take(),
+            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            external_frame: None,
             _common: common,
             _program: program,
             _pins: [clk, d0, d1, d2, d3],
@@ -224,7 +232,7 @@ impl Display {
         }
     }
 
-    async fn send_strip(&mut self, pixels: &[u8; BYTES]) -> Result<(), ()> {
+    async fn send_strip(&mut self, pixels: &[u8]) -> Result<(), ()> {
         DMA_ERROR.store(false, Ordering::Release);
         self.sm.tx().dma_push(&mut self.dma, pixels, false).await;
         let hardware_error = pac::DMA.ch(1).ctrl_trig().read().ahb_error();
@@ -233,6 +241,14 @@ impl Display {
             return Err(());
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    pub fn enable_external_frame(&mut self) {
+        let mut storage = Box::<Frame>::new_uninit();
+        Frame::initialize(&mut storage);
+        // SAFETY: Frame::initialize wrote every field in place.
+        self.external_frame = Some(unsafe { storage.assume_init() });
     }
 
     #[cfg(not(feature = "basic-receiver"))]
@@ -245,6 +261,7 @@ impl Display {
         status: astra918_firmware::lionel_ui::ReceiverStatus,
         rows: Option<core::ops::Range<usize>>,
     ) -> bool {
+        let redraw_started = Instant::now();
         let mut pixels = [0u8; BYTES];
         let status = if panel.seeking { astra918_firmware::lionel_ui::ReceiverStatus::Searching } else { status };
         let orientation = panel.display_orientation();
@@ -281,6 +298,19 @@ impl Display {
         if rows.is_empty() {
             return true;
         }
+        #[cfg(feature = "drm-hf")]
+        if let Some(frame) = &mut self.external_frame {
+            use astra918_firmware::lionel_ui;
+            frame.set_orientation(orientation);
+            frame.set_native_rows(rows.clone());
+            let _ = lionel_ui::draw(frame.as_mut(), panel, settings);
+            if panel.screen == lionel_ui::Screen::Home && orientation % 2 == 0 {
+                let _ = lionel_ui::draw_receive_status(
+                    &mut lionel_ui::ThemeTarget::new(frame.as_mut(), settings.theme),
+                    panel, settings, level, recording, status,
+                );
+            }
+        }
         if with_timeout(Duration::from_millis(50), self.begin_pixels(rows.end))
             .await
             .is_err()
@@ -291,22 +321,30 @@ impl Display {
         }
         for row in (0..rows.end).step_by(ROWS) {
             let started = Instant::now();
-            pixels.fill(0);
-            let mut target = Strip::oriented(row, &mut pixels, orientation).unwrap();
-            target.draw_panel(panel, settings);
-            if panel.screen == astra918_firmware::lionel_ui::Screen::Home && orientation % 2 == 0 {
-                let _ = astra918_firmware::lionel_ui::draw_receive_status(
-                    &mut astra918_firmware::lionel_ui::ThemeTarget::new(
-                        &mut target,
-                        settings.theme,
-                    ),
-                    panel, settings, level,
-                    recording,
-                    status,
-                );
+            let bytes = (rows.end - row).min(ROWS) * (BYTES / ROWS);
+            #[cfg(feature = "drm-hf")]
+            let external_pixels = self.external_frame.as_ref().map(|frame| {
+                let offset = row * (BYTES / ROWS);
+                &frame.pixels()[offset..offset + bytes]
+            });
+            #[cfg(not(feature = "drm-hf"))]
+            let external_pixels: Option<&[u8]> = None;
+            if let Some(source) = external_pixels {
+                pixels[..bytes].copy_from_slice(source);
+            } else {
+                use astra918_firmware::lionel_ui;
+                pixels.fill(0);
+                let mut target = Strip::oriented(row, &mut pixels, orientation).unwrap();
+                target.draw_panel(panel, settings);
+                if panel.screen == lionel_ui::Screen::Home && orientation % 2 == 0 {
+                    let _ = lionel_ui::draw_receive_status(
+                        &mut lionel_ui::ThemeTarget::new(&mut target, settings.theme),
+                        panel, settings, level, recording, status,
+                    );
+                }
             }
             if !matches!(
-                with_timeout(Duration::from_millis(50), self.send_strip(&pixels)).await,
+                with_timeout(Duration::from_millis(50), self.send_strip(&pixels[..bytes])).await,
                 Ok(Ok(()))
             ) {
                 crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +366,7 @@ impl Display {
             return false;
         }
         self.cs.set_high();
+        crate::LCD_FRAME_US_MAX.fetch_max(redraw_started.elapsed().as_micros() as u32, Ordering::Relaxed);
         true
     }
 
