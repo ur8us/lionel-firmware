@@ -58,6 +58,24 @@ pub struct DataApplication {
     pub packet_mode: bool,
 }
 
+impl DataApplication {
+    pub const fn label(self) -> &'static str {
+        // ETSI TS 101 968 and TS 101 756 define separate ID domains.
+        match (self.domain, self.id) {
+            (0, Some(0x0000)) => "DRM-TMC",
+            (1, Some(0x002)) => "SlideShow",
+            (1, Some(0x004)) => "TPEG",
+            (1, Some(0x007)) => "SPI",
+            (1, Some(0x009)) => "DMB",
+            (1, Some(0x00d)) => "Filecasting",
+            (1, Some(0x00e)) => "FIS",
+            (1, Some(0x44a)) => "Journaline",
+            _ if self.packet_mode => "Data packets",
+            _ => "Data stream",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ScanStage {
     #[default]
@@ -405,7 +423,10 @@ pub mod receiver {
                             }
                             AudioCodec::Aac if params.sbr => "HE-AAC",
                             AudioCodec::Aac => "AAC",
-                            _ => "Unknown",
+                            AudioCodec::Opus => "Opus",
+                            AudioCodec::Dac => "DAC",
+                            AudioCodec::Encodec => "EnCodec",
+                            AudioCodec::Reserved => "Unknown",
                         },
                         rate_hz: if params.sbr {
                             2 * params.sample_rate_hz

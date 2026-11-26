@@ -228,6 +228,9 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
         Text::new(&line, Point::new(142, 43), text).draw(target)?;
         line.clear();
         let _ = write!(line, "FAC {}  SDC {}", stream.fac, stream.sdc);
+        if let Some(mer) = status.mer_db {
+            let _ = write!(line, "  MER {mer} dB");
+        }
         Text::new(&line, Point::new(142, 59), text).draw(target)?;
     }
     if let Some(service) = status.services.get(panel.scan_service) {
@@ -251,8 +254,7 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
         }
         for (index, app) in service.applications.iter().enumerate() {
             line.clear();
-            let name = if app.id == Some(0x44a) { "Journaline" }
-                else if app.packet_mode { "Data packets" } else { "Data stream" };
+            let name = app.label();
             let _ = write!(line, "{name} S{}", app.stream);
             if let Some(id) = app.id {
                 let _ = write!(line, " {:X}:{id:04X}", app.domain);

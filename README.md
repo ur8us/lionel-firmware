@@ -216,6 +216,8 @@ Use `--output-iq` with the FM generator to save fixtures without transmitting. G
 
 With the DRM receive build and 8 MiB of detected PSRAM, **More… → DRM Test** opens a landscape spectrum. Choose **DRM B** or **DRM E** for the narrow or VHF channel profile. **Info** records four contiguous seconds of I/Q into PSRAM and then reads the FAC and SDC control channels. It reports the station's advertised service names, codec, sample rate, channel count, service ID, programme type, and announced data applications. **Next** advances through the services and **Rescan** starts a new recording. The info scan works independently of the live audio decoder.
 
+The screen displays names such as Journaline, SlideShow, SPI (Service and Programme Information), and TPEG when the multiplex announces one of their registered IDs. [DRM data applications directory](https://www.etsi.org/deliver/etsi_ts/101900_101999/101968/01.04.01_60/ts_101968v010401p.pdf) · [DAB registered tables](https://www.etsi.org/deliver/etsi_ts/101700_101799/101756/02.05.01_60/ts_101756v020501p.pdf)
+
 The cable test through the 40 dB attenuator showed a repeatable rise in received power around 29.5 MHz when Pluto transmitted. The test did not resolve the narrow carrier. Pluto's internal digital loopback verified the frequency shift before the analog stages.
 
 On a direct cable the received audio level rose substantially during 29.5 MHz tests at −60 and −48 dB TX gain. Across three receiver tuning offsets, the test found no narrow tone that tracked tuning. Two AM trials also failed to recover their commanded tones. Live HF DRM reception remains unverified. The VHF example uses Lionel's separate VHF input.
