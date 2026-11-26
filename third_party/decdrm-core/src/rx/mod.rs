@@ -95,13 +95,15 @@ const SRO_ACQ_THRESHOLD: Real = 600e-6;
 /// (nearly independent: the estimate averages over 0.5 s) must agree.
 const SRO_ACQ_BLOCK: usize = 40;
 
-/// Complex baseband sample rate. The half-rate path is for channel layouts
-/// whose occupied carriers fit inside ±12 kHz around the DRM DC carrier.
+/// Complex baseband sample rate. Reduced rates require the complete tuned
+/// channel and its frequency offset to fit inside Nyquist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SampleRate {
     #[default]
     Hz48000,
     Hz24000,
+    /// Pre-filtered input for narrow channels up to 10 kHz.
+    Hz12000,
 }
 
 impl SampleRate {
@@ -109,6 +111,7 @@ impl SampleRate {
         match self {
             Self::Hz48000 => 1,
             Self::Hz24000 => 2,
+            Self::Hz12000 => 4,
         }
     }
 

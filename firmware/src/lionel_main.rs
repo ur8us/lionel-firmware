@@ -601,9 +601,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 lionel_drm_runtime::analyze_spectrum(command, &DECODER_COMMAND, profile)
             }
             DecoderKind::DrmInfoB => {
-                lionel_drm_runtime::scan_metadata(
-                    command, &DECODER_COMMAND, lionel_drm_runtime::HF_RATE.hz(),
-                )
+                lionel_drm_runtime::scan_hf_live(command, &DECODER_COMMAND)
             }
             DecoderKind::DrmInfoE => {
                 lionel_drm_runtime::scan_mode_e_live(command, &DECODER_COMMAND)
@@ -2701,7 +2699,7 @@ async fn apply(
             #[cfg(feature = "drm-hf")]
             {
                 config.bandwidth = lionel_drm_runtime::HF_BANDWIDTH;
-                config.rate = lionel_drm_runtime::HF_RATE.hz();
+                config.rate = lionel_drm_runtime::HF_CAPTURE_RATE;
                 config = config.validate()?;
             }
         }

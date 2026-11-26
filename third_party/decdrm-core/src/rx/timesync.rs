@@ -165,12 +165,16 @@ impl TimeSync {
         // Pass ±4.5 kHz, stop from 7.5 kHz (aliases of 7.5–12 kHz land outside ±4.5 kHz
         // after decimation to 12 kHz).
         let rate_divisor = rate.divisor();
-        let lpf = FirDecimator::lowpass(
-            96 / rate_divisor + 1,
-            6000.0 / rate.hz() as Real,
-            60.0,
-            DEC / rate_divisor,
-        );
+        let lpf = if rate_divisor == DEC {
+            FirDecimator::new(vec![1.0], 1)
+        } else {
+            FirDecimator::lowpass(
+                96 / rate_divisor + 1,
+                6000.0 / rate.hz() as Real,
+                60.0,
+                DEC / rate_divisor,
+            )
+        };
         let lpf_delay = lpf.delay();
         let mut s = Self {
             mode,
@@ -330,7 +334,11 @@ impl TimeSync {
                 self.dec_active = true;
             }
             self.buf.extend_from_slice(samples);
-            self.lpf.process(samples, &mut self.dec);
+            if self.rate_divisor == DEC {
+                self.dec.extend_from_slice(samples);
+            } else {
+                self.lpf.process(samples, &mut self.dec);
+            }
             self.evaluate(&mut events);
         } else {
             self.dec_active = false;

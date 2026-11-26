@@ -1,9 +1,10 @@
 extern crate alloc;
 
+#[cfg(feature = "drm-hf-audio")]
 use alloc::vec::Vec;
 use astra918_firmware::lionel_drm::{
     ScanStage, Status,
-    receiver::{Decoder, HfSampleRate, ModeEInfo, scan_hf_at_rate},
+    receiver::{Decoder, HfSampleRate, ModeEInfo},
 };
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -12,7 +13,9 @@ use core::{
     ptr::{NonNull, null_mut},
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+#[cfg(feature = "drm-hf-audio")]
+use embassy_sync::channel::Channel;
 use linked_list_allocator::Heap;
 use decdrm_embedded_core::fec::BitMetric;
 
@@ -100,15 +103,64 @@ pub fn init(base: usize, bytes: u32) {
 }
 
 pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;
-pub const HF_RATE: HfSampleRate = HfSampleRate::Hz24000;
+pub const HF_CAPTURE_RATE: u32 = 24_000;
 pub const HF_BANDWIDTH: u32 = 10_000;
+const HF_DECODE_RATE: HfSampleRate = HfSampleRate::Hz12000;
+const IQ_SAMPLES: usize = 64;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Iq {
     pub generation: u32,
     pub index: u64,
-    pub samples: [(i16, i16); 64],
+    pub samples: [(i16, i16); IQ_SAMPLES],
+}
+
+// 63-tap Kaiser half-band filter (beta 6.2), from the CMX918's 24 ksps
+// stream to 12 ksps. On a centred 10 kHz channel the edge loss is below
+// 0.01 dB and the first images at ±7 kHz are rejected by more than 80 dB.
+// Only the 16 symmetric Q15 tap pairs and the centre are nonzero.
+const HF_HALF_BAND: [i32; 16] = [
+    -4, 12, -24, 44, -73, 113, -169, 244, -344, 477, -656, 908, -1287, 1937, -3385,
+    10400,
+];
+const HF_TAPS: usize = 63;
+
+struct HfInput {
+    // Mirrored history leaves one contiguous convolution window across wrap.
+    history: [(i16, i16); 2 * HF_TAPS],
+    head: usize,
+}
+
+impl HfInput {
+    fn new() -> Self {
+        Self { history: [(0, 0); 2 * HF_TAPS], head: 0 }
+    }
+
+    fn decimate(&mut self, samples: &[(i16, i16); IQ_SAMPLES], output: &mut [f32]) {
+        for (pair, converted) in samples.chunks_exact(2).zip(output.chunks_exact_mut(2)) {
+            for &sample in pair {
+                self.history[self.head] = sample;
+                self.history[self.head + HF_TAPS] = sample;
+                self.head += 1;
+                if self.head == HF_TAPS {
+                    self.head = 0;
+                }
+            }
+            let window = &self.history[self.head..][..HF_TAPS];
+            let (i, q) = window[HF_TAPS / 2];
+            let mut sum_i = i32::from(i) * 16384;
+            let mut sum_q = i32::from(q) * 16384;
+            let symmetric = window.iter().step_by(2).zip(window.iter().rev().step_by(2));
+            for (&tap, (left, right)) in HF_HALF_BAND.iter().zip(symmetric) {
+                sum_i += (i32::from(left.0) + i32::from(right.0)) * tap;
+                sum_q += (i32::from(left.1) + i32::from(right.1)) * tap;
+            }
+            const Q30: f32 = 1.0 / (1 << 30) as f32;
+            converted[0] = sum_i as f32 * Q30;
+            converted[1] = sum_q as f32 * Q30;
+        }
+    }
 }
 
 const IQ_BLOCKS: usize = 128;
@@ -235,66 +287,88 @@ pub fn analyze_spectrum(
     }
 }
 
-/// Capture a finite contiguous HF recording before decoding its metadata.
+/// Decode HF station information as samples arrive and show it when verified.
 #[inline(never)]
-pub fn scan_metadata(command: u32, current: &AtomicU32, rate: u32) {
+pub fn scan_hf_live(command: u32, current: &AtomicU32) {
     use embassy_time::{Duration, Instant};
-    const SNAPSHOT_SECONDS: usize = 4;
-    let cap = rate as usize * SNAPSHOT_SECONDS;
-    let mut samples = Vec::<(i16, i16)>::new();
-    let mut outcome = ScanStage::NoMemory;
+    const MAX_SAMPLES: u64 = 4 * HF_CAPTURE_RATE as u64;
+
+    let started = Instant::now();
+    let mut decoder = Decoder::for_metadata_at_rate(HF_DECODE_RATE);
+    let mut frontend = HfInput::new();
+    let mut input = [0.0f32; 4 * IQ_SAMPLES];
+    let mut filled = 0;
     let mut status = Status::default();
-    if samples.try_reserve_exact(cap).is_ok() {
-        SCAN.signal((command, ScanStage::Capturing, Status::default()));
-        let started = Instant::now();
-        let mut next = None;
-        let mut restarts = 0u32;
-        while command == current.load(Ordering::Acquire)
-            && started.elapsed() < Duration::from_secs(10)
-            && samples.len() < cap
-        {
-            let Some(iq) = dequeue_iq() else {
-                cortex_m::asm::wfe();
-                continue;
-            };
-            if iq.generation != command {
-                continue;
-            }
-            if next.is_some_and(|index| index != iq.index) {
-                samples.clear();
-                restarts += 1;
-            }
-            next = Some(iq.index + iq.samples.len() as u64);
-            let remaining = cap - samples.len();
-            samples.extend_from_slice(&iq.samples[..remaining.min(iq.samples.len())]);
+    let mut first_info = None;
+    let mut start = None;
+    let mut next = None;
+    let mut received = 0;
+    let mut gaps = 0;
+    SCAN.signal((command, ScanStage::Decoding, Status::default()));
+    while received < MAX_SAMPLES
+        && started.elapsed() < Duration::from_secs(12)
+        && command == current.load(Ordering::Acquire)
+    {
+        let Some(iq) = dequeue_iq() else {
+            cortex_m::asm::wfe();
+            continue;
+        };
+        if iq.generation != command {
+            continue;
         }
-        if command != current.load(Ordering::Acquire) {
-            return;
+        if next.is_some_and(|index| index != iq.index) {
+            gaps += 1;
+            decoder = Decoder::for_metadata_at_rate(HF_DECODE_RATE);
+            frontend = HfInput::new();
+            filled = 0;
+            start = Some(iq.index);
         }
-        SCAN_CAPTURED.store(command, Ordering::Release);
-        outcome = ScanStage::CaptureInterrupted;
-        if samples.len() == cap {
-            SCAN.signal((command, ScanStage::Decoding, Status::default()));
-            let decoding = Instant::now();
-            status = scan_hf_at_rate(&samples, HF_RATE, || command == current.load(Ordering::Acquire));
-            outcome = ScanStage::Complete;
-            defmt::info!(
-                "DRM scan rate={} samples={} capture_us={=u64} decode_us={=u64} restarts={} FAC={} SDC={} services={}",
-                rate, cap, (decoding - started).as_micros(), decoding.elapsed().as_micros(),
-                restarts, status.digital.fac, status.digital.sdc, status.services.len(),
-            );
-            for service in &status.services {
-                defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));
+        let first = *start.get_or_insert(iq.index);
+        let end = iq.index + iq.samples.len() as u64;
+        received = end - first;
+        next = Some(end);
+        frontend.decimate(&iq.samples, &mut input[filled..filled + IQ_SAMPLES]);
+        filled += IQ_SAMPLES;
+        if filled != input.len() {
+            continue;
+        }
+        filled = 0;
+        let previous = decoder.metadata_progress();
+        decoder.push(&input, |_, _, _, _| {});
+        let progress = decoder.metadata_progress();
+        if progress != previous && progress.1 != 0 {
+            status = decoder.status(false);
+            if !status.services.is_empty() {
+                first_info.get_or_insert_with(|| started.elapsed().as_micros());
+                SCAN.signal((command, ScanStage::Decoding, status.clone()));
             }
-        } else {
-            defmt::warn!("DRM scan incomplete: rate={} collected={} restarts={}", rate, samples.len(), restarts);
+            if decoder.metadata_complete(&status) {
+                break;
+            }
         }
+    }
+    if command != current.load(Ordering::Acquire) {
+        return;
     }
     SCAN_CAPTURED.store(command, Ordering::Release);
-    drop(samples);
-    if command == current.load(Ordering::Acquire) {
-        SCAN.signal((command, outcome, status));
+    if first_info.is_none() {
+        status = decoder.status(false);
     }
+    drop(decoder);
+    let outcome = if first_info.is_some() || received >= MAX_SAMPLES {
+        ScanStage::Complete
+    } else {
+        ScanStage::CaptureInterrupted
+    };
+    defmt::info!(
+        "DRM HF Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={}",
+        received, started.elapsed().as_micros(), first_info.unwrap_or(0), gaps,
+        status.digital.fac, status.digital.sdc, status.services.len(),
+    );
+    for service in &status.services {
+        defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));
+    }
+    SCAN.signal((command, outcome, status));
     while command == current.load(Ordering::Acquire) {
         cortex_m::asm::wfe();
     }
@@ -424,8 +498,9 @@ fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mu
 pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 
-    let mut decoder = Decoder::for_firmware_at_rate(HF_RATE);
-    let mut input = [0.0f32; 512];
+    let mut decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+    let mut frontend = HfInput::new();
+    let mut input = [0.0f32; 4 * IQ_SAMPLES];
     let mut filled = 0;
     let mut next = None;
     let mut last_report = 0u64;
@@ -445,7 +520,8 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             if next.is_some_and(|n| n != iq.index) {
                 gaps += 1;
                 defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", next.unwrap(), iq.index, gaps);
-                decoder = Decoder::for_firmware_at_rate(HF_RATE);
+                decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+                frontend = HfInput::new();
                 filled = 0;
                 service = u32::MAX;
                 previous = Status::default();
@@ -454,15 +530,9 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
                 last_report = iq.index;
                 REPORT.signal((command, Status::default()));
             }
-            next = Some(iq.index + 64);
-            for (pair, (i, q)) in input[filled..filled + 128]
-                .chunks_exact_mut(2)
-                .zip(iq.samples)
-            {
-                pair[0] = i as f32 / 32768.0;
-                pair[1] = q as f32 / 32768.0;
-            }
-            filled += 128;
+            next = Some(iq.index + IQ_SAMPLES as u64);
+            frontend.decimate(&iq.samples, &mut input[filled..filled + IQ_SAMPLES]);
+            filled += IQ_SAMPLES;
             if filled != input.len() {
                 continue;
             }
@@ -483,14 +553,14 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             });
             peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
             if stage != decoder.services.stage()
-                || iq.index.saturating_sub(last_report) >= u64::from(HF_RATE.hz())
+                || iq.index.saturating_sub(last_report) >= u64::from(HF_CAPTURE_RATE)
             {
                 last_report = iq.index;
                 let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
                 let queued = IQ.pending() + IQ_SPILL.pending();
                 defmt::info!(
-                    "DRM HF rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={}",
-                    HF_RATE.hz(), iq.index, status.digital.fac, status.digital.sdc, status.digital.msc,
+                    "DRM HF capture_rate={} decode_rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={}",
+                    HF_CAPTURE_RATE, HF_DECODE_RATE.hz(), iq.index, status.digital.fac, status.digital.sdc, status.digital.msc,
                     peak_decode_us, queued, gaps,
                 );
                 peak_decode_us = 0;

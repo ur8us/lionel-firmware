@@ -79,10 +79,8 @@ impl DataApplication {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ScanStage {
     #[default]
-    Capturing,
     Decoding,
     Complete,
-    NoMemory,
     CaptureInterrupted,
 }
 
@@ -527,6 +525,19 @@ pub mod receiver {
 
         pub fn for_metadata_at_rate(rate: HfSampleRate) -> Self {
             Self { metadata_only: true, ..Self::for_firmware_at_rate(rate) }
+        }
+
+        pub fn metadata_progress(&self) -> (u32, u32) {
+            (self.services.digital.fac, self.services.digital.sdc)
+        }
+
+        pub fn metadata_complete(&self, status: &Status) -> bool {
+            let Some(channel) = self.services.ensemble.channel() else {
+                return false;
+            };
+            let expected = usize::from(channel.num_audio + channel.num_data);
+            status.digital.sdc != 0 && expected != 0 && status.services.len() == expected
+                && status.services.iter().all(|service| service.codec != "Awaiting SDC")
         }
 
         /// Feed interleaved I/Q at the decoder's configured rate, normalized to ±1.
