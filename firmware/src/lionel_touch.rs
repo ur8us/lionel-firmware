@@ -125,7 +125,7 @@ impl SingleTouch {
                 }
                 // A release belongs to the captured finger. Use its final
                 // coordinates, so a missed motion sample cannot select a key.
-                return Some(up.point.map_or(Contact::Released, Contact::Lifted));
+                return Some(up.point.map_or(Contact::Invalid, Contact::Lifted));
             }
             if let Some(contact) = contact {
                 let point = if irq && contact.event == Event::Move {
@@ -209,7 +209,14 @@ impl PresentedView {
 pub struct Tracker {
     last: Option<Point>,
     origin: Option<Point>,
+    previous_native: Option<Point>,
     blocked: bool,
+}
+
+fn displaced(a: Point, b: Point) -> bool {
+    let dx = u32::from(a.x.abs_diff(b.x));
+    let dy = u32::from(a.y.abs_diff(b.y));
+    dx > 45 || dy > 45 || dx * dx + dy * dy > 45 * 45
 }
 
 impl Tracker {
@@ -217,6 +224,7 @@ impl Tracker {
         panel.cancel();
         self.last = None;
         self.origin = None;
+        self.previous_native = None;
         self.blocked = true;
     }
 
@@ -231,22 +239,24 @@ impl Tracker {
             panel.cancel();
             self.last = None;
             self.origin = Some(point);
+            self.previous_native = Some(point);
             self.blocked = false;
             true
         } else {
             false
         };
-        if let Contact::Lifted(point) = contact
-            && let Some(origin) = self.origin
-            && !panel.slider_captured()
-        {
-            let dx = u32::from(origin.x.abs_diff(point.x));
-            let dy = u32::from(origin.y.abs_diff(point.y));
-            // A single tap on a button should not span a large part of the
-            // display. Sliders are continuous and can travel the full track.
-            if dx > 45 || dy > 45 || dx * dx + dy * dy > 45 * 45 {
+        let mut jumped = false;
+        if let Contact::Single(point) | Contact::Lifted(point) = contact {
+            jumped = self.previous_native.is_some_and(|last| displaced(last, point));
+            if matches!(contact, Contact::Lifted(_))
+                && self.origin.is_some_and(|origin| displaced(origin, point))
+                && !panel.slider_captured()
+            {
                 self.cancel(panel);
                 return None;
+            }
+            if self.previous_native.is_some() {
+                self.previous_native = Some(point);
             }
         }
         let lift = matches!(contact, Contact::Lifted(_));
@@ -295,6 +305,7 @@ impl Tracker {
                 };
                 self.last = None;
                 self.origin = None;
+                self.previous_native = None;
                 self.blocked = false;
                 candidate
             }
@@ -306,7 +317,14 @@ impl Tracker {
                 if self.last.is_none() {
                     panel.down(point.x, point.y);
                 } else {
+                    let inside = panel.pressed_key().is_some();
                     panel.move_to(point.x, point.y);
+                    // A corrupted movement within a wide button can be
+                    // followed by an apparently valid lift at the origin.
+                    if jumped && inside && panel.pressed_key().is_some() && !panel.slider_captured() {
+                        self.cancel(panel);
+                        return None;
+                    }
                 }
                 self.last = Some(point);
                 if point.x == u16::MAX { None } else { panel.slider_drag(point.x,settings) }
@@ -387,6 +405,42 @@ mod tests {
             assert_eq!(settings.mode, Mode::Am);
             assert_eq!(panel.screen, Screen::Home);
         }
+    }
+
+    #[test]
+    fn malformed_release_does_not_click_the_last_position() {
+        let mut sensor = SingleTouch::default();
+        let mut panel = crate::lionel_ui::Panel::default();
+        panel.screen = Screen::Mode;
+        let mut tracker = Tracker::default();
+        let settings = crate::lionel::Settings::default();
+        for (raw, now) in [
+            (report(&[(0, 0, 556, 59)]), 0),
+            (report(&[(0, 1, 4095, 4095)]), 40_000),
+        ] {
+            let event = sensor.read(&raw, true, now).unwrap();
+            assert!(tracker.update(&mut panel, event, settings).is_none());
+        }
+        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(panel.screen, Screen::Mode);
+    }
+
+    #[test]
+    fn a_jump_inside_cw_cancels_even_if_the_lift_returns_to_the_origin() {
+        let mut panel = crate::lionel_ui::Panel::default();
+        panel.screen = Screen::Mode;
+        let mut tracker = Tracker::default();
+        let settings = crate::lionel::Settings::default();
+        let origin = Point { x: 555, y: 59 };
+        for event in [
+            Contact::Pressed(origin),
+            Contact::Single(Point { x: 603, y: 49 }),
+            Contact::Lifted(origin),
+        ] {
+            assert!(tracker.update(&mut panel, event, settings).is_none());
+        }
+        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(panel.screen, Screen::Mode);
     }
 
     #[test]

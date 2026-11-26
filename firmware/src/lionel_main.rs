@@ -225,6 +225,7 @@ static TOUCH_RELEASES: AtomicU32 = AtomicU32::new(0);
 static TOUCH_ERRORS: AtomicU32 = AtomicU32::new(0);
 static TOUCH_BUSY: AtomicU32 = AtomicU32::new(0);
 static TOUCH_LAST_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static TOUCH_LAST_EDGE_MS: AtomicU32 = AtomicU32::new(0);
 static PANEL_SCREEN: AtomicU32 = AtomicU32::new(0);
 static PANEL_STAGE: AtomicU32 = AtomicU32::new(0);
 static POWER_STANDBY_REQUEST: AtomicBool = AtomicBool::new(false);
@@ -1222,7 +1223,9 @@ async fn touch_irq_task(mut ready: Input<'static>) {
     loop {
         ready.wait_for_rising_edge().await;
         if TOUCH_READY.load(Ordering::Acquire) {
-            TOUCH_IRQ.signal(Instant::now().as_micros());
+            let now = Instant::now();
+            TOUCH_LAST_EDGE_MS.store(now.as_millis() as u32, Ordering::Relaxed);
+            TOUCH_IRQ.signal(now.as_micros());
         }
     }
 }
@@ -1888,27 +1891,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 && Instant::now() >= save_at
                 && Instant::now() >= touch_quiet_at
                 && TOUCH_LAST_ACTIVE.load(Ordering::Relaxed) == 0
+                && (Instant::now().as_millis() as u32)
+                    .wrapping_sub(TOUCH_LAST_EDGE_MS.load(Ordering::Relaxed)) >= 350
             {
                 panel.save_started();
-                // Paint progress before the cooperative flash transaction.
-                // Reception, DMA and USB continue between its short slices.
-                if display_ready && shows_save_status {
-                    let status = receiver_status(
-                        READY.load(Ordering::Acquire),
-                        SPEAKER_PRIMED.load(Ordering::Acquire),
-                        RX_FAULT.load(Ordering::Acquire),
-                    );
-                    display_ready = display
-                        .redraw(
-                            &panel,
-                            &settings,
-                            SIGNAL_LEVEL.load(Ordering::Relaxed) as u8,
-                            panel.recording,
-                            status,
-                            None,
-                        )
-                        .await;
-                }
+                // Do not draw between the last touch check and the save request.
+                // The next pass can paint the status from the background task.
                 UI_REQUESTS.send(UiRequest::Save).await;
                 if !UI_REPLY.wait().await {panel.save_completed(false);}
                 save_at = Instant::now() + Duration::from_secs(30);
