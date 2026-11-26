@@ -1,8 +1,8 @@
 extern crate alloc;
 
-#[cfg(feature = "drm-hf-audio")]
 use alloc::vec::Vec;
 use astra918_firmware::lionel_drm::{Status, receiver::Decoder};
+use decdrm_embedded_core::fec::BitMetric;
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::RefCell,
@@ -19,11 +19,12 @@ struct Storage {
     bulk_base: usize,
 }
 
-// Keep room for the largest timed decoder and its one-second PCM pre-roll.
+// Shared on-chip memory for timed decoders, I/Q transport and hot Mode E
+// metrics. Combined FreeDV builds retain the smaller arena.
 const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") {
     80 * 1024
 } else {
-    90 * 1024
+    218 * 1024
 };
 #[unsafe(link_section = ".uninit.drm_heap")]
 static mut FAST_HEAP: MaybeUninit<[u64; FAST_HEAP_BYTES / 8]> = MaybeUninit::uninit();
@@ -67,6 +68,20 @@ unsafe impl GlobalAlloc for PsramHeap {
                 unsafe { owner.deallocate(ptr, layout) };
             });
         }
+    }
+}
+
+fn reserve_mode_e_metrics(capacity: usize) -> Vec<BitMetric> {
+    let layout = Layout::array::<BitMetric>(capacity).expect("Mode E metric layout");
+    let pointer = critical_section::with(|cs| {
+        HEAP.0.borrow_ref_mut(cs).fast.allocate_first_fit(layout).ok()
+    });
+    if let Some(pointer) = pointer {
+        // SAFETY: The reservation belongs to the global allocator's fast
+        // heap. Vec starts empty and will release the original layout to it.
+        unsafe { Vec::from_raw_parts(pointer.cast::<BitMetric>().as_ptr(), 0, capacity) }
+    } else {
+        Vec::with_capacity(capacity)
     }
 }
 
@@ -427,7 +442,7 @@ pub fn receive_mode_e(command: u32, current: &AtomicU32, dropped: &AtomicU32) {
 
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = FrameDecoder::with_msc_metrics(reserve_mode_e_metrics);
     let mut services = Services::for_firmware();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);

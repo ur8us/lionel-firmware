@@ -1,8 +1,9 @@
 //! DRM Mode E frame acquisition and fast-access channel (ETSI ES 201 980).
 use super::N;
+use alloc::vec::Vec;
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
-    fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
+    fec::{BitMetric, crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
     mux::sdc::{self, EntityBody, MultiplexDescription},
 };
 use super::msc::{self, ModeEMsc};
@@ -124,6 +125,7 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
+    allocate_msc_metrics: fn(usize) -> Vec<BitMetric>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
 }
@@ -151,6 +153,7 @@ impl Default for FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
+            allocate_msc_metrics: Vec::with_capacity,
             multiplex: None,
             msc: None,
         }
@@ -193,6 +196,10 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
 }
 
 impl FrameDecoder {
+    pub fn with_msc_metrics(allocate: fn(usize) -> Vec<BitMetric>) -> Self {
+        Self { allocate_msc_metrics: allocate, ..Self::default() }
+    }
+
     pub fn reset(&mut self) {
         self.symbol = None;
         self.filled = 0;
@@ -327,7 +334,10 @@ impl FrameDecoder {
                                 old.bits_per_cell != fac.msc_bits_per_cell || old.multiplex != mux
                             })
                         {
-                            self.multiplex = msc::Decoder::new(fac.msc_bits_per_cell, mux);
+                            drop(self.multiplex.take());
+                            self.multiplex = msc::Decoder::new(
+                                fac.msc_bits_per_cell, mux, self.allocate_msc_metrics,
+                            );
                         }
                     }
                 }

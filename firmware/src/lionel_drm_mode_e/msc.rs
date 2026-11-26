@@ -1,7 +1,7 @@
 //! Mode E multiplex cell deinterleaving and multilevel decoding.
 use alloc::vec::Vec;
 use decdrm_embedded_core::{
-    fec::{mlc::{MlcDecoder, MlcParams}, qam::{EqCell, Mapping}},
+    fec::{BitMetric, mlc::{MlcDecoder, MlcParams}, qam::{EqCell, Mapping}},
     interleave::CellDeinterleaver,
     mux::sdc::MultiplexDescription,
     rx::MscFrame,
@@ -25,17 +25,22 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(bits_per_cell: u8, multiplex: MultiplexDescription) -> Option<Self> {
+    pub fn new(
+        bits_per_cell: u8,
+        multiplex: MultiplexDescription,
+        allocate_metrics: fn(usize) -> Vec<BitMetric>,
+    ) -> Option<Self> {
         let mapping = if bits_per_cell == 4 { Mapping::Qam16 } else { Mapping::Qam4 };
         let params = MlcParams::msc_mode_e(
             mapping, multiplex.protection(false), multiplex.part_a_bytes(false),
         )?;
+        let metrics = allocate_metrics(mapping.coded_bits_per_level(CELLS));
         Some(Self {
             multiplex, bits_per_cell,
             position: 4 * CELLS,
             blocks: 0,
             interleaver: CellDeinterleaver::new(CELLS, DEPTH),
-            decoder: MlcDecoder::new(params, 1),
+            decoder: MlcDecoder::new(params, 1).with_metrics(metrics),
         })
     }
 

@@ -498,6 +498,12 @@ impl MlcDecoder {
         &self.params
     }
 
+    /// Supply reusable storage for the soft metrics, for example from SRAM.
+    pub fn with_metrics(mut self, storage: Vec<BitMetric>) -> Self {
+        self.metrics = storage;
+        self
+    }
+
     /// Decode `params.cells` equalised cells into `params.total_bits()` bits
     /// (energy dispersal removed).
     pub fn decode(&mut self, cells: &[EqCell], out: &mut Vec<u8>) -> MlcDecodeInfo {
