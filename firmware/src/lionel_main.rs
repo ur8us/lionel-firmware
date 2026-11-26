@@ -2703,7 +2703,7 @@ async fn main(spawner: Spawner) {
     let (flash_bytes, psram_bytes) = lionel_device_info::memory_sizes();
     let flash_support = lionel_flash::FlashSupport::probe();
     defmt::info!("settings flash: jedec={:x} cooperative={}", lionel_flash::JEDEC_ID.load(Ordering::Relaxed), flash_support.supported());
-    #[cfg(any(not(feature = "basic-receiver"), feature = "drm-hf"))]
+    #[cfg(feature = "drm-hf")]
     let psram_window = psram_bytes.map(|bytes| {
         // Reserve one frame at the end of PSRAM. Any decoder heap occupies
         // the preceding bytes and can never hand the display memory out.
@@ -2780,7 +2780,7 @@ async fn main(spawner: Spawner) {
         p.PWM_SLICE10,
         Irqs,
     );
-    #[cfg(not(feature = "basic-receiver"))]
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     let display = {
         let mut display = display;
         if let Some((base, decoder_bytes)) = psram_window {

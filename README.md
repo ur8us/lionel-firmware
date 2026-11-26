@@ -174,7 +174,7 @@ The host replay tests use the same decoder and codec bridge with a native FDK li
 
 **More → DRM Spectrum** is available in PSRAM-equipped DRM builds. The landscape screen plots live complex I/Q in dBFS. DRM B shows ±12 kHz and DRM E shows ±60 kHz around the tuned frequency. The E profile is available from 40 MHz. Back restores the receiver mode and the previous screen orientation.
 
-The optional firmware reserves one display frame in PSRAM and stages the LCD transfer through SRAM. Without PSRAM, it paints in 32-row strips. In the bench's repeated injected-touch walkthrough, median return from More to Home fell from 1,593 ms to 384 ms including probe overhead. [Before](artifacts/drm-bench/menu-redraw-before.log) · [After](artifacts/drm-bench/menu-redraw-after.log)
+The DRM build reserves one display frame in PSRAM and stages the LCD transfer through SRAM. Without PSRAM, that build paints in 32-row strips. The DRM-disabled diagnostic build paints through one 160-row SRAM tile. In the earlier PSRAM bench, median return from More to Home fell from 1,593 ms to 384 ms including probe overhead. [Before](artifacts/drm-bench/menu-redraw-before.log) · [After](artifacts/drm-bench/menu-redraw-after.log)
 
 Use `LIONEL_DRM=off LIONEL_BASIC_RECEIVER=0 python3 scripts/build_firmware.py` to build the full receiver with FM Analysis, RDS and the other decoders while isolating DRM. It writes `artifacts/lionel-full/lionel.uf2`. The decoder core constructs one mode state at a time. Timed modes, DRM and FreeDV borrow the same SRAM workspace when their decoders run.
 

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const PSRAM_BASE: usize = 0x1d00_0000;
 const PSRAM_CS_PIN: usize = 19;
 
-#[cfg(any(not(feature = "basic-receiver"), feature = "drm-hf"))]
+#[cfg(feature = "drm-hf")]
 pub fn psram_mapped_base(bytes: u32, cooperative_flash: bool) -> usize {
     const CACHED_PSRAM: usize = 0x1100_0000;
     // The fallback ROM writer invalidates the whole cache. Use the cached

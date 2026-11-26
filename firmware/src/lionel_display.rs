@@ -167,19 +167,29 @@ pub fn press_damage(
 
 pub struct Strip<'a> {
     first_row: usize,
+    rows: usize,
     orientation: u8,
-    pixels: &'a mut [u8; STRIP_BYTES],
+    pixels: &'a mut [u8],
 }
 
 impl<'a> Strip<'a> {
     pub fn new(first_row: usize, pixels: &'a mut [u8; STRIP_BYTES]) -> Option<Self> {
-        if first_row % STRIP_ROWS != 0 || first_row + STRIP_ROWS > 640 {
+        Self::tile(first_row, pixels, 0)
+    }
+
+    pub fn tile(first_row: usize, pixels: &'a mut [u8], orientation: u8) -> Option<Self> {
+        let row_bytes = NATIVE_WIDTH * 2;
+        let rows = pixels.len() / row_bytes;
+        if rows == 0 || !pixels.len().is_multiple_of(row_bytes)
+            || !first_row.is_multiple_of(rows) || first_row.checked_add(rows)? > 640
+        {
             return None;
         }
         Some(Self {
             first_row,
+            rows,
             pixels,
-            orientation: 0,
+            orientation: orientation.min(3),
         })
     }
 
@@ -195,19 +205,17 @@ impl<'a> Strip<'a> {
         pixels: &'a mut [u8; STRIP_BYTES],
         orientation: u8,
     ) -> Option<Self> {
-        let mut strip = Self::new(first_row, pixels)?;
-        strip.orientation = orientation.min(3);
-        Some(strip)
+        Self::tile(first_row, pixels, orientation)
     }
 
     fn logical_bounds(&self) -> Rectangle {
         let start = self.first_row as i32;
-        let end = 640 - start - STRIP_ROWS as i32;
+        let end = 640 - start - self.rows as i32;
         match self.orientation {
-            1 => Rectangle::new(Point::new(0, start), Size::new(172, STRIP_ROWS as u32)),
-            2 => Rectangle::new(Point::new(start, 0), Size::new(STRIP_ROWS as u32, 172)),
-            3 => Rectangle::new(Point::new(0, end), Size::new(172, STRIP_ROWS as u32)),
-            _ => Rectangle::new(Point::new(end, 0), Size::new(STRIP_ROWS as u32, 172)),
+            1 => Rectangle::new(Point::new(0, start), Size::new(172, self.rows as u32)),
+            2 => Rectangle::new(Point::new(start, 0), Size::new(self.rows as u32, 172)),
+            3 => Rectangle::new(Point::new(0, end), Size::new(172, self.rows as u32)),
+            _ => Rectangle::new(Point::new(end, 0), Size::new(self.rows as u32, 172)),
         }
     }
 
@@ -259,7 +267,7 @@ impl DrawTarget for Strip<'_> {
                 continue;
             }
             let (row, column) = self.native_position(point);
-            if row < self.first_row || row >= self.first_row + STRIP_ROWS {
+            if row < self.first_row || row >= self.first_row + self.rows {
                 continue;
             }
             let index = ((row - self.first_row) * NATIVE_WIDTH + column) * 2;
@@ -321,6 +329,29 @@ mod tests {
                         "{screen:?}, orientation {orientation}, row {row}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn splash_edges_and_large_tiles_match_the_full_frame() {
+        let mut panel = Panel::default();
+        panel.screen = Screen::Splash;
+        let settings = Settings::default();
+        let mut frame = Frame::new();
+        frame.set_orientation(panel.display_orientation());
+        lionel_ui::draw(&mut frame, &panel, &settings).unwrap();
+        let row_bytes = 2 * NATIVE_WIDTH;
+        let background = &frame.pixels()[..2];
+        for row in frame.pixels().chunks_exact(row_bytes) {
+            assert_eq!(&row[..2], background);
+            assert_eq!(&row[row_bytes - 2..], background);
+        }
+        for start in (0..640).step_by(160) {
+            let mut bytes = [0; NATIVE_WIDTH * 160 * 2];
+            Strip::tile(start, &mut bytes, panel.display_orientation())
+                .unwrap()
+                .draw_panel(&panel, &settings);
+            assert_eq!(&frame.pixels()[start * row_bytes..(start + 160) * row_bytes], &bytes);
         }
     }
 

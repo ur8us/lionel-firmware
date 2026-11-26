@@ -2,7 +2,7 @@
 use embedded_graphics::{
     image::{Image, ImageRawBE},
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
-    pixelcolor::Rgb565,
+    pixelcolor::{Rgb565, raw::RawU16},
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
     text::Text,
@@ -1751,13 +1751,14 @@ pub(crate) fn draw_splash<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     clip: &Rectangle,
 ) -> Result<(), D::Error> {
-    const ART: ImageRawBE<Rgb565> =
-        ImageRawBE::new(include_bytes!("splash/lionel-tagline.rgb565"), 512);
+    const ART_BYTES: &[u8] = include_bytes!("splash/lionel-tagline.rgb565");
+    const ART: ImageRawBE<Rgb565> = ImageRawBE::new(ART_BYTES, 512);
+    let background = Rgb565::from(RawU16::new(u16::from_be_bytes([ART_BYTES[0], ART_BYTES[1]])));
     let position = Point::new(
         (640 - ART.size().width as i32) / 2,
         (172 - ART.size().height as i32) / 2,
     );
-    target.fill_solid(clip, Rgb565::new(4, 2, 1))?;
+    target.fill_solid(clip, background)?;
     let visible = clip.intersection(&Rectangle::new(position, ART.size()));
     let subsection = ART.sub_image(&Rectangle::new(visible.top_left - position, visible.size));
     Image::new(&subsection, visible.top_left).draw(target)
@@ -1765,7 +1766,7 @@ pub(crate) fn draw_splash<D: DrawTarget<Color = Rgb565>>(
 
 /// Render the current screen with a visible outline while a key is held.
 #[inline(never)]
-#[cfg_attr(all(target_arch = "arm", feature = "basic-receiver"), unsafe(link_section = ".data.ram_func"))]
+#[cfg_attr(all(target_arch = "arm", not(feature = "drm-hf")), unsafe(link_section = ".data.ram_func"))]
 pub fn draw<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
