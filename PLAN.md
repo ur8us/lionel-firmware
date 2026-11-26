@@ -355,9 +355,9 @@ A QEMU Cortex-M33 instruction-count replay of the same Lionel front-end code too
 
 The 150 MHz RP2350 replay fed recorded I/Q directly to the decoder using the detected 8 MiB PSRAM on GPIO19. The normal display and analogue receiver tasks ran on core 0. The replay counted compressed audio units and excluded AAC decoding, audio playback and the live DRM I/Q capture path.
 
-| Recording | I/Q duration | Baseline processing | Optimized processing | Recovered payloads in both runs |
-| --- | ---: | ---: | ---: | --- |
-| Mode E, 240 ksps | 2.00 s | 8.70 s | 7.21 s | 19 FAC, 4 SDC, 6 MSC, 15 AAC units |
-| Mode B, 48 ksps | 6.00 s | 56.81 s | 43.01 s | 7 MSC, 70 AAC units |
+| Recording | I/Q duration | Baseline processing | First optimization pass | With FFT and Viterbi changes | Recovered payloads in all runs |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Mode E, 240 ksps | 2.00 s | 8.70 s | 7.21 s | 6.93 s | 19 FAC, 4 SDC, 6 MSC, 15 AAC units |
+| Mode B, 48 ksps | 6.00 s | 56.81 s | 43.01 s | 43.32 s | 7 MSC, 70 AAC units |
 
-The optimized measurement combines the shorter Mode E half-band filter, fewer PSRAM copies and the revised Mode B timing search. The timing image also used a shorter experimental PSRAM chip-select idle interval. The standard image retains the validated interval. Both measured configurations still exceed real time. Mode E's optimized run spent 2.36 s on the front end and 4.66 s on symbol demodulation and multiplex processing. Its costliest symbol took 556 ms. The Mode B run took up to 2.31 s for an input block and 375 ms for one that delivered MSC. The later Viterbi and FFT changes need a separate target measurement.
+The first optimization pass combines the shorter Mode E half-band filter, fewer PSRAM copies and the revised Mode B timing search. Both optimized timing images used a shorter experimental PSRAM chip-select idle interval. The standard image retains the validated interval. All measured configurations exceeded real time. The latest Mode E run spent 2.04 s on the front end and 4.69 s on symbol demodulation and multiplex processing. Its costliest symbol took 559 ms. The latest Mode B run took up to 2.33 s for an input block and 376 ms for one that delivered MSC.
