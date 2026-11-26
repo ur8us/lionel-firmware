@@ -193,6 +193,7 @@ pub(super) struct SymbolChain {
     sf_synced: bool,
     msc: Option<MscDecoder>,
     msc_iterations: usize,
+    complete_msc_only: bool,
     /// A diversity branch: hand the MSC cells out per multiplex frame instead of
     /// decoding them (`ReceiverConfig::diversity_branch`).
     cells_out: bool,
@@ -226,7 +227,7 @@ impl SymbolChain {
         );
         sdc_dec.metric = cfg.metric;
         Some(Self {
-            ofdm: OfdmDemod::new(&map),
+            ofdm: OfdmDemod::at_rate(&map, cfg.sample_rate),
             frame: FrameSync::new(&map),
             chanest: ChannelEstimator::new(Rc::clone(&map)),
             history: super::scatter::ChannelHistory::new(&map),
@@ -253,6 +254,7 @@ impl SymbolChain {
             sf_synced: false,
             msc: None,
             msc_iterations: cfg.msc_iterations,
+            complete_msc_only: cfg.complete_msc_only,
             cells_out: cfg.diversity_branch,
             tracking: false,
             timing_tracking: false,
@@ -308,7 +310,7 @@ impl SymbolChain {
             && let Some(map) = CellMap::new(self.map.mode(), fac.channel.occupancy)
         {
             let map = Rc::new(map);
-            self.ofdm = OfdmDemod::new(&map);
+            self.ofdm = OfdmDemod::at_rate(&map, cfg.sample_rate);
             self.frame.reconfigure(&map);
             self.chanest = ChannelEstimator::new(Rc::clone(&map));
             if self.tracking {
@@ -368,6 +370,7 @@ impl SymbolChain {
                 // combiner decodes.
                 self.msc = (!self.cells_out).then(|| {
                     MscDecoder::new(c, self.map.msc_cells_per_frame, self.msc_iterations, metric)
+                        .complete_only(self.complete_msc_only)
                 });
             }
         }
@@ -627,7 +630,7 @@ impl SymbolChain {
                 if self.msc_collecting {
                     self.msc_cells.push(cells[c as usize]);
                     if self.msc_cells.len() == n_mux {
-                        let frame = core::mem::take(&mut self.msc_cells);
+                        let mut frame = core::mem::take(&mut self.msc_cells);
                         if self.cells_out {
                             let gap = core::mem::replace(&mut self.msc_gap, false);
                             let index = pos / n_mux;
@@ -639,8 +642,12 @@ impl SymbolChain {
                                 carriers,
                                 kmin: map.kmin,
                             });
-                        } else if let Some(m) = self.decode_msc(frame) {
-                            events.push(ChainEvent::Msc(m));
+                        } else {
+                            if let Some(m) = self.decode_msc(&frame) {
+                                events.push(ChainEvent::Msc(m));
+                            }
+                            frame.clear();
+                            self.msc_cells = frame;
                         }
                     }
                 }
@@ -736,9 +743,9 @@ impl SymbolChain {
         }
     }
 
-    fn decode_msc(&mut self, frame: Vec<EqCell>) -> Option<MscFrame> {
+    fn decode_msc(&mut self, frame: &[EqCell]) -> Option<MscFrame> {
         let gap = core::mem::replace(&mut self.msc_gap, false);
-        self.msc.as_mut()?.decode(&frame, gap)
+        self.msc.as_mut()?.decode(frame, gap)
     }
 }
 

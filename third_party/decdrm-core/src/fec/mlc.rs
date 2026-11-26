@@ -469,6 +469,8 @@ pub struct MlcDecoder {
     decided: Vec<Vec<u8>>,
     metrics: Vec<BitMetric>,
     info: Vec<Vec<u8>>,
+    hard_symbols: Vec<u8>,
+    hard_bits: Vec<u8>,
 }
 
 impl MlcDecoder {
@@ -491,6 +493,8 @@ impl MlcDecoder {
             decided: vec![Vec::new(); n],
             metrics: Vec::new(),
             info: vec![Vec::new(); n],
+            hard_symbols: Vec::new(),
+            hard_bits: Vec::new(),
         }
     }
 
@@ -501,9 +505,12 @@ impl MlcDecoder {
     /// Decode `params.cells` equalised cells into `params.total_bits()` bits
     /// (energy dispersal removed).
     pub fn decode(&mut self, cells: &[EqCell], out: &mut Vec<u8>) -> MlcDecodeInfo {
+        if let Some(info) = self.try_exact_constellation(cells, out) {
+            return info;
+        }
         let mut metrics = core::mem::take(&mut self.metrics);
         metrics.resize(self.params.mapping.coded_bits_per_level(cells.len()), BitMetric::ERASURE);
-        let info = self.decode_with_metrics(cells, out, &mut metrics);
+        let info = self.decode_soft(cells, out, &mut metrics);
         self.metrics = metrics;
         info
     }
@@ -511,6 +518,69 @@ impl MlcDecoder {
     /// Decode using an exclusive, reusable soft metric buffer supplied by
     /// the caller. Its length is the mapping's coded bit count per level.
     pub fn decode_with_metrics(
+        &mut self,
+        cells: &[EqCell],
+        out: &mut Vec<u8>,
+        metrics: &mut [BitMetric],
+    ) -> MlcDecodeInfo {
+        self.try_exact_constellation(cells, out)
+            .unwrap_or_else(|| self.decode_soft(cells, out, metrics))
+    }
+
+    /// If every sliced level forms a codeword, it simultaneously minimises
+    /// every per-bit metric. Soft metrics and re-encoding cannot improve it.
+    fn try_exact_constellation(&mut self, cells: &[EqCell], out: &mut Vec<u8>) -> Option<MlcDecodeInfo> {
+        let p = &self.params;
+        let mapping = p.mapping;
+        if cells.is_empty() || cells.len() != p.cells
+            || !matches!(mapping, Mapping::Qam4 | Mapping::Qam16 | Mapping::Qam64Sm)
+            || !matches!(self.metric, MetricKind::DreamLinear | MetricKind::Euclidean)
+        {
+            return None;
+        }
+        self.hard_symbols.clear();
+        for cell in cells {
+            if !(cell.chan.is_finite() && cell.chan > 0.0
+                && cell.sig.re.is_finite() && cell.sig.im.is_finite())
+            {
+                return None;
+            }
+            self.hard_symbols.push(mapping.standard_hard_index(cell.sig.re) as u8);
+            self.hard_symbols.push(mapping.standard_hard_index(cell.sig.im) as u8);
+        }
+        let count = self.hard_symbols.len();
+        self.hard_bits.resize(count, 0);
+        for (level, params) in p.levels.iter().enumerate() {
+            let shift = p.levels.len() - 1 - level;
+            if let Some(order) = params.interleaver.map(|i| &self.interleavers[i]) {
+                for (i, &symbol) in self.hard_symbols.iter().enumerate() {
+                    self.hard_bits[order.deinterleaved_position(i)] = (symbol >> shift) & 1;
+                }
+            } else {
+                for (bit, &symbol) in self.hard_bits.iter_mut().zip(&self.hard_symbols) {
+                    *bit = (symbol >> shift) & 1;
+                }
+            }
+            if !ViterbiDecoder::verify_hard(&self.hard_bits, &self.masks[level], &mut self.info[level]) {
+                return None;
+            }
+        }
+
+        let error = cells.iter().zip(self.hard_symbols.chunks_exact(2)).map(|(cell, pair)| {
+            let i = (cell.sig.re - mapping.standard_pam(usize::from(pair[0]))).abs();
+            let q = (cell.sig.im - mapping.standard_pam(usize::from(pair[1]))).abs();
+            if self.metric == MetricKind::Euclidean {
+                (i * i + q * q) * cell.chan
+            } else {
+                (i + q) * crate::dsp::sqrt(cell.chan)
+            }
+        }).sum::<f32>() / count as f32;
+        p.departition(&self.info, out);
+        dispersal::apply(out, p.bits_vspp);
+        Some(MlcDecodeInfo { path_metrics: vec![error; p.levels.len()] })
+    }
+
+    fn decode_soft(
         &mut self,
         cells: &[EqCell],
         out: &mut Vec<u8>,

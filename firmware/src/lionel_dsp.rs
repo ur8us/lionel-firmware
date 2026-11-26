@@ -922,7 +922,7 @@ pub struct Cw {
 
 impl Cw {
     pub fn new(width: u16, pitch: u16) -> Option<Self> {
-        if ![250, 500, 800].contains(&width) || ![500, 700, 900].contains(&pitch) {
+        if ![250, 500, 800].contains(&width) || !crate::lionel::CW_PITCHES.contains(&pitch) {
             return None;
         }
         Some(Self {

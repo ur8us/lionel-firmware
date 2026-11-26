@@ -36,7 +36,8 @@ def arguments():
         options.add_argument("--bandwidth", type=int, help="Pluto TX filter bandwidth in Hz")
         options.add_argument("--gain", type=float, default=-60,
                              help="Pluto TX gain in dB, default -60 for a direct cable")
-        options.add_argument("--seconds", type=int, default=10, help="duration of transmission")
+        options.add_argument("--seconds", type=int,
+                             help="limit transmission length (default: whole recording or 10 s for cyclic TX)")
         options.add_argument("--output-iq", type=Path,
                              help="save raw signed 16-bit little-endian I/Q and exit without transmitting")
     args = parser.parse_args()
@@ -48,7 +49,7 @@ def arguments():
     if not (args.rf_hz > 0 and args.lo_hz > 0 and minimum_rate <= args.rate <= 61_440_000):
         parser.error("frequency and sample rate are out of range")
     if not (200_000 <= args.bandwidth <= 40_000_000 and -89.75 <= args.gain <= 0.0
-            and 1 <= args.seconds <= 3600):
+            and (args.seconds is None or 1 <= args.seconds <= 3600)):
         parser.error("bandwidth, gain, or duration is out of range")
     occupied_half_width = args.am_tone if args.command == "carrier" else 140_000
     if not (0 <= occupied_half_width and 2 * (abs(args.offset) + occupied_half_width)
@@ -175,17 +176,87 @@ def prepare(args, output):
     return len(iq)
 
 
+def prepare_recording(args, output):
+    """Convert the entire recording in blocks without FIR or RF phase jumps."""
+    import numpy as np
+    from scipy.io import wavfile
+    from scipy.signal import resample_poly
+
+    try:
+        source_rate, wav = wavfile.read(args.wav, mmap=True)
+    except ValueError:
+        source_rate, wav = wavfile.read(args.wav)
+    if wav.ndim != 2 or wav.shape[1] != 2:
+        raise ValueError("expected a stereo I/Q WAV")
+    wav = wav[int(args.start * source_rate):]
+    if args.seconds is not None:
+        wav = wav[:args.seconds * source_rate]
+    if len(wav) < (source_rate + 99) // 100:
+        raise ValueError("the selected recording contains less than 10 ms of data")
+
+    common = math.gcd(args.rate, source_rate)
+    up, down = args.rate // common, source_rate // common
+    block = down * max(1, 262144 // up)
+    # scipy's default FIR has a half length of 10*max(up, down) at the
+    # intermediate rate. Round the overlap to whole polyphase periods.
+    overlap = down * math.ceil(10 * max(up, down) / (up * down))
+
+    def segments():
+        for start in range(0, len(wav), block):
+            end = min(start + block, len(wav))
+            left = max(0, start - overlap)
+            part = wav[left:min(len(wav), end + overlap)]
+            pcm = part[:, 0].astype(np.complex64)
+            pcm.imag = part[:, 1]
+            if wav.dtype.kind == "u":
+                bias = 1 << (wav.dtype.itemsize * 8 - 1)
+                pcm -= complex(bias, bias)
+            if args.conjugate:
+                np.conjugate(pcm, out=pcm)
+            pcm = resample_poly(pcm, up, down)
+            offset = (start - left) * up // down
+            count = ((end - start) * up + down - 1) // down
+            yield start * up // down, pcm[offset:offset + count]
+
+    peak = 0.
+    for _, pcm in segments():
+        block_peak = np.max(np.abs(pcm)) if args.offset else max(
+            np.max(np.abs(pcm.real)), np.max(np.abs(pcm.imag)))
+        if not math.isfinite(block_peak):
+            raise ValueError("the WAV contains invalid I/Q data")
+        peak = max(peak, float(block_peak))
+    if peak <= 0:
+        raise ValueError("the WAV contains silent I/Q data")
+
+    frames = 0
+    with output.open("wb") as raw:
+        for position, pcm in segments():
+            if args.offset:
+                phase = (position * args.offset) % args.rate
+                phase = phase + args.offset * np.arange(len(pcm), dtype=np.int64)
+                pcm *= np.exp(2j * np.pi / args.rate * phase)
+            pcm *= 0.86 / peak
+            iq = np.empty((len(pcm), 2), dtype="<i2")
+            iq[:, 0] = np.rint(pcm.real * 32767)
+            iq[:, 1] = np.rint(pcm.imag * 32767)
+            iq.tofile(raw)
+            frames += len(iq)
+    return frames
+
+
 def stop_requested(_signal, _frame):
     raise KeyboardInterrupt
 
 
 def main():
     args = arguments()
+    stream = args.command == "replay" and args.segment is None
+    generate = prepare_recording if stream else prepare
     if args.output_iq:
         try:
             if args.output_iq.exists():
                 raise FileExistsError(args.output_iq)
-            frames = prepare(args, args.output_iq)
+            frames = generate(args, args.output_iq)
             print(f"Saved {frames} complex samples at {args.rate} Hz to {args.output_iq}")
             return 0
         except (ImportError, OSError, ValueError) as error:
@@ -195,29 +266,34 @@ def main():
         root = Path(folder)
         iq, sender = root / "waveform.iq", root / "pluto_tx_iq"
         try:
-            frames = prepare(args, iq)
+            if stream:
+                print(f"Preparing I/Q from {args.wav.name}", flush=True)
+            frames = generate(args, iq)
             subprocess.run(
-                ["cc", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O2",
+                ["cc", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_FILE_OFFSET_BITS=64", "-O2",
                  str(Path(__file__).with_name("pluto_tx_iq.c")), "-liio", "-o", str(sender)],
                 check=True,
             )
-            print(f"Uploading {frames / args.rate:.3f} s of I/Q for {args.rf_hz:,} Hz RF", flush=True)
+            print(f"Prepared {frames / args.rate:.3f} s of I/Q for {args.rf_hz:,} Hz RF", flush=True)
             command = [str(sender), args.uri, str(args.lo_hz), str(args.rate), str(iq),
-                       str(args.gain), str(args.seconds), str(args.bandwidth)]
+                       str(args.gain), str(args.seconds or 10), str(args.bandwidth)]
+            if stream:
+                command.append("--stream")
             with subprocess.Popen(command) as tx:
-                previous = signal.signal(signal.SIGTERM, stop_requested)
                 try:
                     return tx.wait()
                 except KeyboardInterrupt:
                     if tx.poll() is None:
                         tx.terminate()
                     return tx.wait()
-                finally:
-                    signal.signal(signal.SIGTERM, previous)
         except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"Pluto replay failed. {error}", file=sys.stderr)
             return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    signal.signal(signal.SIGTERM, stop_requested)
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

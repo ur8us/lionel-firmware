@@ -354,6 +354,7 @@ fn gain_and_input_controls_apply_independently() {
 }
 
 #[test]
+#[cfg(not(feature = "basic-receiver"))]
 fn decoder_navigation_opens_each_window_and_returns_to_menu() {
     use astra918_firmware::lionel_decoder::DecoderKind;
     let mut panel = Panel::default();
@@ -380,6 +381,7 @@ fn decoder_navigation_opens_each_window_and_returns_to_menu() {
 }
 
 #[test]
+#[cfg(not(feature = "basic-receiver"))]
 fn rds_more_cycles_all_pages_and_back_stops_selection() {
     use astra918_firmware::lionel_decoder::DecoderKind;
     let mut p = Panel::default();
@@ -397,6 +399,7 @@ fn rds_more_cycles_all_pages_and_back_stops_selection() {
 }
 
 #[test]
+#[cfg(not(feature = "basic-receiver"))]
 fn ft8_more_uses_reported_page_count() {
     let mut p = Panel::default();
     let mut rx = Receiver::default();

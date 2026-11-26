@@ -174,36 +174,56 @@ fn journaline_navigation_keeps_audio_decoding() {
 #[cfg(not(feature = "drm-hf-audio"))]
 #[ignore = "requires the owner's external I/Q recordings"]
 fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {
+    use astra918_firmware::lionel_drm::receiver::HfSampleRate;
+    use decdrm_embedded_core::{Cplx, dsp::fir::FirDecimator};
     let root = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
-    for (name, label, codec, rate) in [
+    for (name, label, codec, audio_rate) in [
         ("Magnifico-Pegica-ModeB-IQ.wav", "Magnifico -", "AAC", 24_000),
         ("ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav", "KTWG xhe", "xHE-AAC", 32_000),
     ] {
-        let mut input = samples(&root.join(name));
-        let mut decoder = Decoder::for_firmware();
-        let mut captured = [0; 256];
-        let mut normalized = [0.0; 128];
-        let mut metadata_before_payload = false;
-        for _ in 0..(8 * 750) {
-            input.read_exact(&mut captured).unwrap();
-            for (bytes, sample) in captured.chunks_exact(2).zip(&mut normalized) {
-                *sample = f32::from(i16::from_le_bytes(bytes.try_into().unwrap())) / 32768.0;
+        for rate in [HfSampleRate::Hz48000, HfSampleRate::Hz24000] {
+            let mut input = samples(&root.join(name));
+            let mut decoder = Decoder::for_firmware_at_rate(rate);
+            let mut captured = [0; 256];
+            let mut normalized = [0.0; 128];
+            let mut filter = FirDecimator::lowpass(97, 9000.0 / 48_000.0, 80.0, 2);
+            let mut decimated = Vec::with_capacity(32);
+            let mut complex = [Cplx::default(); 64];
+            let mut metadata_before_payload = false;
+            for _ in 0..(8 * 750) {
+                input.read_exact(&mut captured).unwrap();
+                for (bytes, sample) in captured.chunks_exact(2).zip(&mut normalized) {
+                    *sample = f32::from(i16::from_le_bytes(bytes.try_into().unwrap())) / 32768.0;
+                }
+                let normalized = if rate == HfSampleRate::Hz24000 {
+                    for (x, pair) in complex.iter_mut().zip(normalized.chunks_exact(2)) {
+                        *x = Cplx::new(pair[0], pair[1]);
+                    }
+                    decimated.clear();
+                    filter.process(&complex, &mut decimated);
+                    for (pair, x) in normalized.chunks_exact_mut(2).zip(&decimated) {
+                        pair.copy_from_slice(&[x.re, x.im]);
+                    }
+                    &normalized[..2 * decimated.len()]
+                } else {
+                    &normalized[..]
+                };
+                decoder.push(normalized, |_, _, _, _| panic!("receive-only audio callback"));
+                let (fac, sdc, msc) = decoder.services.stage();
+                metadata_before_payload |= fac && sdc && !msc;
             }
-            decoder.push(&normalized, |_, _, _, _| panic!("receive-only audio callback"));
-            let (fac, sdc, msc) = decoder.services.stage();
-            metadata_before_payload |= fac && sdc && !msc;
+            let status = decoder.status(false);
+            assert!(metadata_before_payload);
+            assert_eq!(status.lock, Lock::Locked);
+            assert_eq!(status.mode, 'B');
+            assert_eq!(status.digital.modulation, "64-QAM");
+            assert!(status.digital.fac > 0 && status.digital.sdc > 0 && status.digital.msc > 0);
+            assert!(status.digital.bitrate > 0);
+            assert_eq!(decoder.services.access_units, 0);
+            assert_eq!(status.services[0].label, label);
+            assert_eq!(status.services[0].codec, codec);
+            assert_eq!(status.services[0].rate_hz, audio_rate);
+            println!("{name} at {rate:?}: {:?} {} {} Hz", status.digital, codec, audio_rate);
         }
-        let status = decoder.status(false);
-        assert!(metadata_before_payload);
-        assert_eq!(status.lock, Lock::Locked);
-        assert_eq!(status.mode, 'B');
-        assert_eq!(status.digital.modulation, "64-QAM");
-        assert!(status.digital.fac > 0 && status.digital.sdc > 0 && status.digital.msc > 0);
-        assert!(status.digital.bitrate > 0);
-        assert_eq!(decoder.services.access_units, 0);
-        assert_eq!(status.services[0].label, label);
-        assert_eq!(status.services[0].codec, codec);
-        assert_eq!(status.services[0].rate_hz, rate);
-        println!("{name}: {:?} {} {} Hz", status.digital, codec, rate);
     }
 }

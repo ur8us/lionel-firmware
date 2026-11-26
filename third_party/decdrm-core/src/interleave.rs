@@ -81,6 +81,17 @@ impl CellDeinterleaver {
         self.d
     }
 
+    pub(crate) fn reset(&mut self, erase_incomplete: bool) {
+        for (index, bank) in self.cur.iter_mut().enumerate() {
+            *bank = index;
+        }
+        if erase_incomplete {
+            for frame in &mut self.mem {
+                frame.fill(EqCell::default());
+            }
+        }
+    }
+
     /// Store one cell of a received multiplex frame in transmission order.
     pub fn store_cell(&mut self, index: usize, cell: EqCell) {
         let bank = self.cur[index % self.d];

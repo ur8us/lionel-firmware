@@ -73,14 +73,13 @@ pub async fn set_utc<I: I2c>(
 }
 
 /// Adjust one register only, so ticking seconds are not overwritten when
-/// changing the hour or minute. Resetting seconds clears the OS flag.
+/// changing the hour or minute of an already valid clock.
 pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Error> {
     let mut raw = [0; 3];
     bus.write_read(ADDRESS, &[4], &mut raw).await?;
-    // A newly powered RTC can contain invalid BCD. Each control remains
-    // usable so the user can establish a valid time without resetting date.
-    let hour = decimal(raw[2] & 0x3f, 23).unwrap_or(0);
-    let minute = decimal(raw[1] & 0x7f, 59).unwrap_or(0);
+    let valid = decode(raw).filter(|time| time.valid);
+    let hour = valid.map_or(0, |time| time.hour);
+    let minute = valid.map_or(0, |time| time.minute);
     let (register, value) = match action {
         Action::HourDown => (6, (hour + 23) % 24),
         Action::HourUp => (6, (hour + 1) % 24),
@@ -88,7 +87,15 @@ pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Erro
         Action::MinuteUp => (5, (minute + 1) % 60),
         Action::ZeroSeconds => (4, 0),
     };
-    bus.write(ADDRESS, &[register, bcd(value)]).await?;
+    if valid.is_some() {
+        bus.write(ADDRESS, &[register, bcd(value)]).await?;
+    } else {
+        // The first edit establishes a time of day and clears the oscillator
+        // stop flag. Leave the calendar registers alone.
+        let mut initial = [4, 0, 0, 0];
+        initial[usize::from(register - 3)] = bcd(value);
+        bus.write(ADDRESS, &initial).await?;
+    }
     Ok(true)
 }
 
@@ -177,20 +184,40 @@ mod tests {
             pointer: 0,
         };
         bus.regs[0] = 0x26;
-        bus.regs[4] = 0xd9;
+        bus.regs[4] = 0x59;
         bus.regs[5] = 0x59;
         bus.regs[6] = 0x23;
         block_on(initialize(&mut bus)).unwrap();
         assert_eq!(bus.regs[0] & 0x32, 0);
         assert!(block_on(adjust(&mut bus, Action::HourUp)).unwrap());
-        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0xd9, 0x59, 0));
+        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0x59, 0x59, 0));
         assert!(block_on(adjust(&mut bus, Action::MinuteUp)).unwrap());
-        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0xd9, 0, 0));
+        assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0x59, 0, 0));
         assert!(block_on(adjust(&mut bus, Action::ZeroSeconds)).unwrap());
         assert_eq!(bus.regs[4], 0);
         assert!(block_on(read(&mut bus)).unwrap().unwrap().valid);
         assert!(block_on(adjust(&mut bus, Action::HourDown)).unwrap());
         assert!(block_on(adjust(&mut bus, Action::MinuteDown)).unwrap());
         assert_eq!((bus.regs[5], bus.regs[6]), (0x59, 0x23));
+    }
+
+    #[test]
+    fn any_time_control_sets_a_clock_with_invalid_startup_registers() {
+        for (action, hour, minute) in [
+            (Action::HourDown, 23, 0),
+            (Action::HourUp, 1, 0),
+            (Action::MinuteDown, 0, 59),
+            (Action::MinuteUp, 0, 1),
+            (Action::ZeroSeconds, 0, 0),
+        ] {
+            let mut bus = Bus { regs: [0xff; 16], pointer: 0 };
+            assert!(block_on(read(&mut bus)).unwrap().is_none());
+            block_on(adjust(&mut bus, action)).unwrap();
+            assert_eq!(
+                block_on(read(&mut bus)).unwrap(),
+                Some(Time { hour, minute, second: 0, valid: true })
+            );
+            assert_eq!(&bus.regs[7..11], &[0xff; 4]);
+        }
     }
 }

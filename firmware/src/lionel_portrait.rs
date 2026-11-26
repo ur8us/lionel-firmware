@@ -408,7 +408,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
             if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
+        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
@@ -466,7 +466,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::Rotation => ["0 DEG", "90 DEG", "180 DEG", "270 DEG", "AUTO", ""],
         Screen::Theme => ["AURORA", "AMBER NIGHT", "OCEAN", "RUBY", "DAYLIGHT", ""],
         Screen::Time => ["HOUR -", "HOUR +", "MIN -", "MIN +", "SEC = 0", ""],
-        Screen::CwPitch => ["500 Hz", "700 Hz", "900 Hz", "", "", ""],
+        Screen::CwPitch => crate::lionel_ui::CW_PITCH_LABELS,
         Screen::Squelch => unreachable!(),
         _ => ["", "", "", "", "", ""],
     };
@@ -488,6 +488,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         if panel.screen==Screen::Mode {crate::lionel_ui::draw_large_key(target,label,Point::new(5+(162-label.len() as i32*20)/2,y+16))?;}
         else {crate::lionel_ui::draw_menu_label(target,label,Rectangle::new(Point::new(5,y),Size::new(162,72)),Rgb565::WHITE)?;}
+    }
+    if panel.screen == Screen::Filter {
+        crate::lionel_ui::draw_menu_label(target, &crate::lionel_ui::filter_mode_label(s),
+            Rectangle::new(Point::new(5, 302), Size::new(162, 72)), Rgb565::WHITE)?;
     }
     if panel.screen == Screen::Time {
         let mut t: String<20> = String::new();

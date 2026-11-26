@@ -20,6 +20,14 @@ pub fn frequency_key_point(index:usize)->(u16,u16) {
     (128+(visual%6) as u16*85+35,(visual/6) as u16*86+40)
 }
 pub const PORTRAIT_FREQUENCY_KEYS: [usize; 12] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 10, 5];
+pub(crate) const CW_PITCH_LABELS: [&str; 6] = ["500 Hz", "600 Hz", "700 Hz", "850 Hz", "900 Hz", ""];
+
+pub(crate) fn filter_mode_label(settings: &Settings) -> String<16> {
+    let mode = ["LSB", "USB", "CW", settings.am_detector.mode_label(), "NFM", "WFM"];
+    let mut label = String::new();
+    let _ = write!(label, "{} FILTER", mode[settings.mode.index()]);
+    label
+}
 
 const PRESETS_PER_PAGE: usize = 4;
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
@@ -381,7 +389,8 @@ impl Panel {
             let visual=usize::from(((x-128)/85).min(5)+6*u16::from(y>=86));
             return Some(1+HORIZONTAL_FREQUENCY_KEYS[visual] as u8);
         }
-        Some(1 + ((x - 128) / 171).min(2) as u8 + 3 * u8::from(y >= 86))
+        let key = 1 + ((x - 128) / 171).min(2) as u8 + 3 * u8::from(y >= 86);
+        (self.screen != Screen::Decoders || key != 5).then_some(key)
     }
 
     pub fn entry_frequency(&self) -> Option<u32> { parse_mhz(&self.entry) }
@@ -439,11 +448,11 @@ impl Panel {
         self.inside_pressed = self.pressed.is_some();
     }
 
-    /// Keep the captured key while updating its visible pressed state.
+    /// Buttons retain their frame through the gesture. Sliders use position.
     pub fn move_to(&mut self, x: u16, y: u16) {
-        self.inside_pressed = self
-            .pressed
-            .is_some_and(|(screen, key)| screen == self.screen && self.key(x, y) == Some(key));
+        if self.slider_captured() {
+            self.inside_pressed = self.captured_key() == self.key(x, y);
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -454,8 +463,9 @@ impl Panel {
     /// Return a candidate settings change. The caller applies it transactionally.
     pub fn up(&mut self, x: u16, y: u16, settings: Settings) -> Option<Settings> {
         self.inside_pressed = false;
+        let slider = self.slider_captured();
         let (screen, key) = self.pressed.take()?;
-        if screen != self.screen || self.key(x, y) != Some(key) {
+        if screen != self.screen || slider && self.key(x, y) != Some(key) {
             return None;
         }
         let mut next = settings;
@@ -650,7 +660,7 @@ impl Panel {
                     self.screen = Screen::Drm;
                 }
                 Screen::Decoders | Screen::DecodersMore | Screen::DecodersExtra
-                    if (screen == Screen::Decoders && index < 5)
+                    if (screen == Screen::Decoders && index < 4)
                         || (screen == Screen::DecodersMore
                             && (index < 2 || index == 3))
                         || (screen == Screen::DecodersExtra
@@ -789,8 +799,8 @@ impl Panel {
                         ][index],
                     );
                 }
-                Screen::CwPitch if index < 3 => {
-                    next.cw_pitch = [500, 700, 900][index];
+                Screen::CwPitch if index < crate::lionel::CW_PITCHES.len() => {
+                    next.cw_pitch = crate::lionel::CW_PITCHES[index];
                     self.screen = Screen::SettingsMore;
                 }
                 Screen::Squelch if index < 4 => {
@@ -851,9 +861,8 @@ impl Touch {
         self.pressed = None;
     }
 
-    pub fn up(&mut self, x: u16, y: u16) -> Option<Action> {
-        let pressed = self.pressed.take()?;
-        (hit(x, y) == Some(pressed)).then_some(pressed)
+    pub fn up(&mut self, _x: u16, _y: u16) -> Option<Action> {
+        self.pressed.take()
     }
 }
 
@@ -1440,7 +1449,7 @@ pub(crate) fn selected_index(screen: Screen, settings: &Settings) -> Option<usiz
             .iter()
             .position(|value| *value == settings.rf_input),
         Screen::Theme => Some(usize::from(settings.theme)),
-        Screen::CwPitch => [500, 700, 900]
+        Screen::CwPitch => crate::lionel::CW_PITCHES
             .iter()
             .position(|value| *value == settings.cw_pitch),
         Screen::Squelch => None,
@@ -1643,6 +1652,10 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::Settings || screen == Screen::SettingsMore {
         draw_menu_label(target,panel.save_label(*settings),Rectangle::new(Point::new(1,1),Size::new(126,84)),Rgb565::WHITE)?;
     }
+    if screen == Screen::Filter {
+        draw_menu_label(target, &filter_mode_label(settings),
+            Rectangle::new(Point::new(132, 89), Size::new(504, 76)), Rgb565::WHITE)?;
+    }
     if screen == Screen::DeviceInfo {
         return draw_device_info(target, panel.device_info, false);
     }
@@ -1712,7 +1725,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
             if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "CW TEXT", "MORE"],
+        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
@@ -1775,7 +1788,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::Rotation => ["0 DEG", "90 DEG", "180 DEG", "270 DEG", "AUTO", ""],
         Screen::Theme => ["AURORA", "AMBER NIGHT", "OCEAN", "RUBY", "DAYLIGHT", ""],
         Screen::Time => ["HOUR -", "HOUR +", "MIN -", "MIN +", "SEC = 0", ""],
-        Screen::CwPitch => ["500 Hz", "700 Hz", "900 Hz", "", "", ""],
+        Screen::CwPitch => CW_PITCH_LABELS,
         Screen::Squelch => unreachable!(),
         Screen::Frequency => unreachable!(),
         Screen::Home => unreachable!(),
@@ -2101,7 +2114,7 @@ mod tests {
         assert_eq!(selected_index(Screen::Step, &settings), Some(1));
         assert_eq!(selected_index(Screen::Brightness, &settings), Some(2));
         assert_eq!(selected_index(Screen::Deemphasis, &settings), Some(0));
-        assert_eq!(selected_index(Screen::CwPitch, &settings), Some(1));
+        assert_eq!(selected_index(Screen::CwPitch, &settings), Some(2));
         assert_eq!(selected_index(Screen::Squelch, &settings), None);
         assert_eq!(selected_index(Screen::Audio, &settings), None);
         settings.mode = Mode::Wfm;
@@ -2152,10 +2165,10 @@ mod tests {
     }
 
     #[test]
-    fn activation_requires_release_on_same_key() {
+    fn release_activates_the_key_captured_on_press() {
         let mut touch = Touch::default();
         touch.down(527, 40);
-        assert_eq!(touch.up(528, 40), None);
+        assert_eq!(touch.up(528, 40), Some(Action::TuneDown));
         touch.down(528, 40);
         assert_eq!(touch.up(528, 40), Some(Action::TuneUp));
         assert_eq!(touch.up(528, 40), None);

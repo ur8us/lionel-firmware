@@ -33,6 +33,16 @@ impl FracResampler {
     pub fn process(&mut self, input: &[Cplx], ratio: Real, out: &mut Vec<Cplx>) {
         self.buf.extend_from_slice(input);
         let step = 1.0 / ratio;
+        // At integer phase the cubic evaluates exactly to the current sample.
+        // Keep the same look-ahead and history for the first clock correction.
+        if step == 1.0 && self.t == self.t as usize as Real {
+            let first = self.t as usize;
+            let end = self.buf.len().saturating_sub(2);
+            if let Some(samples) = self.buf.get(first..end) {
+                out.extend_from_slice(samples);
+                self.t = end as Real;
+            }
+        }
         loop {
             let index = self.t as usize;
             if index + 2 >= self.buf.len() {

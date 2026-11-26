@@ -51,6 +51,42 @@ impl ViterbiDecoder {
         Self::default()
     }
 
+    /// Accept raw decisions only if they form an exact terminated codeword.
+    pub(crate) fn verify_hard(coded: &[u8], masks: &[PunctureMask], out: &mut Vec<u8>) -> bool {
+        let Some(data_bits) = masks.len().checked_sub(CONSTRAINT_LENGTH - 1) else {
+            return false;
+        };
+        let mut bits = coded.iter().copied();
+        let mut register = 0u8;
+        out.clear();
+        for (step, &mask) in masks.iter().enumerate() {
+            if mask == 0 {
+                return false;
+            }
+            let first = mask.trailing_zeros() as usize;
+            register = (register << 1) & 0x7f;
+            let Some(first_bit) = bits.next() else {
+                return false;
+            };
+            let input = first_bit ^ mother_output(register, first);
+            register |= input;
+            let mut rest = mask & (mask - 1);
+            while rest != 0 {
+                let tap = rest.trailing_zeros() as usize;
+                if bits.next() != Some(mother_output(register, tap)) {
+                    return false;
+                }
+                rest &= rest - 1;
+            }
+            if step < data_bits {
+                out.push(input);
+            } else if input != 0 {
+                return false;
+            }
+        }
+        bits.next().is_none()
+    }
+
     /// The maximum-likelihood result is trivial when every received hard
     /// decision matches a terminated codeword. An erased output adds the
     /// same cost either way, provided another output determines the step.

@@ -1,13 +1,16 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use astra918_firmware::lionel_drm::{ScanStage, Status, receiver::{Decoder, scan_hf, scan_mode_e}};
+use astra918_firmware::lionel_drm::{
+    ScanStage, Status,
+    receiver::{Decoder, HfSampleRate, ModeEInfo, scan_hf_at_rate},
+};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::RefCell,
     mem::MaybeUninit,
     ptr::{NonNull, null_mut},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use linked_list_allocator::Heap;
@@ -18,8 +21,8 @@ struct Storage {
     bulk_base: usize,
 }
 
-// Small decoder allocations and the I/Q transport ring. Large Mode E
-// metrics borrow the same linker workspace as the timed decoders.
+// Small decoder allocations. Large Mode E metrics borrow the same linker
+// workspace as the timed decoders.
 const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") {
     80 * 1024
 } else {
@@ -41,9 +44,17 @@ unsafe impl GlobalAlloc for PsramHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         critical_section::with(|cs| {
             let mut heap = self.0.borrow_ref_mut(cs);
-            // Small FFT and processing buffers benefit from on-chip SRAM.
-            // Large interleavers and codec allocations go directly to PSRAM.
-            if layout.size() <= 8192
+            // Keep the 3072-point HF acquisition FFT work arrays in SRAM
+            // when space is available. Long interleavers still use PSRAM.
+            let fast_limit = if matches!(
+                crate::drm_capture(),
+                Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB)
+            ) {
+                3072 * size_of::<(f32, f32)>() + 16
+            } else {
+                8192
+            };
+            if layout.size() <= fast_limit
                 && let Ok(ptr) = heap.fast.allocate_first_fit(layout)
             {
                 return ptr.as_ptr();
@@ -76,16 +87,20 @@ pub fn init(base: usize, bytes: u32) {
     critical_section::with(|cs| unsafe {
         let fast = (&raw mut FAST_HEAP).cast::<u8>();
         let mut heap = HEAP.0.borrow_ref_mut(cs);
-        // Keep the producer and consumer off the shared flash bus at the
-        // continuous capture rate. The IQ ring shares the existing SRAM budget.
-        heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
-        heap.bulk_base = base;
-        heap.bulk.init(base as *mut u8, bytes as usize);
+        // All DRM modes share one PSRAM ring. It absorbs acquisition bursts
+        // and leaves the internal heap available for FFT and tracking data.
+        let heap_base = base + IQ_BYTES;
+        heap.fast.init(fast, FAST_HEAP_BYTES);
+        heap.bulk_base = heap_base;
+        heap.bulk.init(heap_base as *mut u8, bytes as usize - IQ_BYTES);
+        IQ_BASE.store(base, Ordering::Release);
     });
     defmt::info!("DRM PSRAM heap at {:x}", base);
 }
 
 pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;
+pub const HF_RATE: HfSampleRate = HfSampleRate::Hz24000;
+pub const HF_BANDWIDTH: u32 = 10_000;
 
 #[repr(C)]
 pub struct Iq {
@@ -94,10 +109,11 @@ pub struct Iq {
     pub samples: [(i16, i16); 64],
 }
 
-const IQ_BLOCKS: usize = 128;
+const IQ_BLOCKS: usize = 2048;
 const IQ_BYTES: usize = IQ_BLOCKS * core::mem::size_of::<Iq>();
-const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
+const _: () = assert!(IQ_BYTES < MIN_PSRAM_BYTES as usize);
 const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
+static IQ_BASE: AtomicUsize = AtomicUsize::new(0);
 static IQ_WRITE: AtomicU32 = AtomicU32::new(0);
 static IQ_READ: AtomicU32 = AtomicU32::new(0);
 static SCAN_CAPTURED: AtomicU32 = AtomicU32::new(0);
@@ -107,7 +123,8 @@ pub fn accepting_iq(generation: u32) -> bool {
 }
 
 fn slot(index: u32) -> *mut Iq {
-    (&raw mut FAST_HEAP).cast::<Iq>().wrapping_add(index as usize & (IQ_BLOCKS - 1))
+    let start = IQ_BASE.load(Ordering::Acquire) as *mut Iq;
+    start.wrapping_add(index as usize & (IQ_BLOCKS - 1))
 }
 
 /// The capture task is the sole producer and owns a slot until publication.
@@ -116,7 +133,7 @@ pub fn enqueue_iq(block: Iq) -> bool {
     if write.wrapping_sub(IQ_READ.load(Ordering::Acquire)) == IQ_BLOCKS as u32 {
         return false;
     }
-    // SAFETY: The consumer has released this slot in the reserved SRAM ring.
+    // SAFETY: Startup reserved the ring and the consumer has released this slot.
     unsafe { slot(write).write(block) };
     IQ_WRITE.store(write.wrapping_add(1), Ordering::Release);
     true
@@ -172,8 +189,7 @@ pub fn analyze_spectrum(
     }
 }
 
-/// Capture a finite contiguous recording to PSRAM before decoding metadata.
-/// Neither DRM profile depends on keeping the decoder ahead of the RF clock.
+/// Capture a finite contiguous HF recording before decoding its metadata.
 #[inline(never)]
 pub fn scan_metadata(command: u32, current: &AtomicU32, rate: u32) {
     use embassy_time::{Duration, Instant};
@@ -214,11 +230,7 @@ pub fn scan_metadata(command: u32, current: &AtomicU32, rate: u32) {
         if samples.len() == cap {
             SCAN.signal((command, ScanStage::Decoding, Status::default()));
             let decoding = Instant::now();
-            status = if rate == 240_000 {
-                scan_mode_e(&samples, || command == current.load(Ordering::Acquire))
-            } else {
-                scan_hf(&samples, || command == current.load(Ordering::Acquire))
-            };
+            status = scan_hf_at_rate(&samples, HF_RATE, || command == current.load(Ordering::Acquire));
             outcome = ScanStage::Complete;
             defmt::info!(
                 "DRM scan rate={} samples={} capture_us={=u64} decode_us={=u64} restarts={} FAC={} SDC={} services={}",
@@ -237,6 +249,81 @@ pub fn scan_metadata(command: u32, current: &AtomicU32, rate: u32) {
     if command == current.load(Ordering::Acquire) {
         SCAN.signal((command, outcome, status));
     }
+    while command == current.load(Ordering::Acquire) {
+        cortex_m::asm::wfe();
+    }
+}
+
+/// Process the VHF scan as I/Q arrives and show the first valid description.
+/// A completed scan stays on screen until the next user action.
+#[inline(never)]
+pub fn scan_mode_e_live(command: u32, current: &AtomicU32) {
+    use embassy_time::{Duration, Instant};
+    const SNAPSHOT: u64 = 4 * 240_000;
+
+    let started = Instant::now();
+    let mut scanner = ModeEInfo::default();
+    let mut status = Status::default();
+    let mut first_info = None;
+    let mut start = None;
+    let mut next = None;
+    let mut received = 0;
+    let mut gaps = 0;
+    SCAN.signal((command, ScanStage::Decoding, Status::default()));
+    'scan: while received < SNAPSHOT
+        && started.elapsed() < Duration::from_secs(10)
+        && command == current.load(Ordering::Acquire)
+    {
+        let Some(iq) = dequeue_iq() else {
+            cortex_m::asm::wfe();
+            continue;
+        };
+        if iq.generation != command {
+            continue;
+        }
+        if next.is_some_and(|index| index != iq.index) {
+            gaps += 1;
+            scanner.restart();
+            start = Some(iq.index);
+        }
+        let start = *start.get_or_insert(iq.index);
+        received = iq.index + iq.samples.len() as u64 - start;
+        next = Some(start + received);
+        for (i, q) in iq.samples {
+            if scanner.push(i, q) {
+                status = scanner.status();
+                if first_info.is_none() && !status.services.is_empty() {
+                    first_info = Some(started.elapsed().as_micros());
+                    SCAN.signal((command, ScanStage::Complete, status.clone()));
+                }
+                if scanner.complete(&status) {
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if command != current.load(Ordering::Acquire) {
+        return;
+    }
+    SCAN_CAPTURED.store(command, Ordering::Release);
+    let latest = scanner.status();
+    if latest.digital.sdc != 0 || status.digital.sdc == 0 {
+        status = latest;
+    }
+    let outcome = if first_info.is_some() || received >= SNAPSHOT {
+        ScanStage::Complete
+    } else {
+        ScanStage::CaptureInterrupted
+    };
+    defmt::info!(
+        "DRM Mode E Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={}",
+        received, started.elapsed().as_micros(), first_info.unwrap_or(0), gaps,
+        status.digital.fac, status.digital.sdc, status.services.len(),
+    );
+    for service in &status.services {
+        defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));
+    }
+    SCAN.signal((command, outcome, status));
     while command == current.load(Ordering::Acquire) {
         cortex_m::asm::wfe();
     }
@@ -279,20 +366,26 @@ fn queue_audio(
 }
 
 pub fn receive(command: u32, current: &AtomicU32) {
-    let mut decoder = Decoder::for_firmware();
+    use embassy_time::Instant;
+
+    let mut decoder = Decoder::for_firmware_at_rate(HF_RATE);
     let mut input = [0.0f32; 512];
     let mut filled = 0;
     let mut next = None;
     let mut last_report = 0u64;
     let mut previous = Status::default();
     let mut service = u32::MAX;
+    let mut gaps = 0u32;
+    let mut peak_decode_us = 0u64;
     while command == current.load(Ordering::Acquire) {
         if let Some(iq) = dequeue_iq() {
             if iq.generation != command {
                 continue;
             }
             if next.is_some_and(|n| n != iq.index) {
-                decoder = Decoder::for_firmware();
+                gaps += 1;
+                defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", next.unwrap(), iq.index, gaps);
+                decoder = Decoder::for_firmware_at_rate(HF_RATE);
                 filled = 0;
                 service = u32::MAX;
                 previous = Status::default();
@@ -324,12 +417,23 @@ pub fn receive(command: u32, current: &AtomicU32) {
             decoder.services.page = page as u16;
             decoder.services.offset = (page >> 16) as u16;
             let stage = decoder.services.stage();
+            let started = Instant::now();
             decoder.push(&input, |id, params, data, crc| {
                 queue_audio(command, current, id, &params.type9_bytes, data, crc);
             });
-            if stage != decoder.services.stage() || iq.index.saturating_sub(last_report) >= 24_000 {
+            peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
+            if stage != decoder.services.stage()
+                || iq.index.saturating_sub(last_report) >= u64::from(HF_RATE.hz())
+            {
                 last_report = iq.index;
                 let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
+                let queued = IQ_WRITE.load(Ordering::Acquire).wrapping_sub(IQ_READ.load(Ordering::Relaxed));
+                defmt::info!(
+                    "DRM HF rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={}",
+                    HF_RATE.hz(), iq.index, status.digital.fac, status.digital.sdc, status.digital.msc,
+                    peak_decode_us, queued, gaps,
+                );
+                peak_decode_us = 0;
                 if status != previous {
                     previous = status.clone();
                     REPORT.signal((command, status));

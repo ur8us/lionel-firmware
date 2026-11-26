@@ -220,9 +220,9 @@ impl PdsTracker {
             self.avg_pds[i] = self.lambda * (self.avg_pds[i] - v) + v;
         }
         let rot_start = self.st_po_rot - 1;
-        for i in 0..p {
-            self.rotated[i] = self.avg_pds[(rot_start + i) % p];
-        }
+        let (head, tail) = self.avg_pds.split_at(rot_start);
+        self.rotated[..tail.len()].copy_from_slice(tail);
+        self.rotated[tail.len()..].copy_from_slice(head);
 
         // Energy method: window of one guard interval with maximum energy.
         let g = self.guard_ir;
@@ -230,11 +230,14 @@ impl PdsTracker {
         let mut first_path = 0usize;
         let mut best = 0.0;
         let limit = (p as Real - 1.0 - g).max(0.0) as usize;
-        for i in 0..limit {
-            let e: Real = self.rotated[i..(i + gi).min(p)].iter().sum();
-            if e > best {
-                best = e;
-                first_path = i;
+        if limit > 0 {
+            let mut energy: Real = self.rotated[..gi].iter().sum();
+            for i in 0..limit {
+                if energy > best {
+                    best = energy;
+                    first_path = i;
+                }
+                energy += self.rotated[i + gi] - self.rotated[i];
             }
         }
 
@@ -294,10 +297,10 @@ impl PdsTracker {
 
         // Delay spread from noise-corrected cumulative energy.
         let tot: Real = self.rotated.iter().sum();
-        let mut sorted = self.rotated.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let k = NUM_SAM_IR_FOR_MIN_STAT.min(p);
-        let sigma_noise = sorted[..k.saturating_sub(1)].iter().sum::<Real>()
+        self.scratch.copy_from_slice(&self.rotated);
+        let k = NUM_SAM_IR_FOR_MIN_STAT.min(p) - 1;
+        let (smallest, _, _) = self.scratch.select_nth_unstable_by(k, Real::total_cmp);
+        let sigma_noise = smallest.iter().sum::<Real>()
             / NUM_SAM_IR_FOR_MIN_STAT as Real
             * OVER_EST_FACT_MIN_STAT;
         let sig_bound = (tot - sigma_noise * p as Real).max(0.0);

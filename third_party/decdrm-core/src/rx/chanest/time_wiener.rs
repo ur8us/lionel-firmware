@@ -59,6 +59,8 @@ pub struct TimeWiener {
     seeded: Vec<bool>,
     /// Filter taps per phase.
     filters: Vec<Vec<Real>>,
+    /// Phase rotations for integral shifts measured on the 48 kHz grid.
+    rotations: Vec<Cplx>,
     mmse: Real,
     ticorr: [Cplx; SIGMA_TAPS],
     lambda_ticorr: Real,
@@ -98,6 +100,9 @@ impl TimeWiener {
             hist: vec![VecDeque::from(vec![init; len]); grid_len],
             seeded: vec![false; grid_len],
             filters: vec![vec![0.0; len]; t],
+            rotations: (0..mode.fft_size())
+                .map(|i| Cplx::from_polar(1.0, 2.0 * PI * i as Real / mode.fft_size() as Real))
+                .collect(),
             mmse: 1.0,
             ticorr: [Cplx::new(0.0, 0.0); SIGMA_TAPS],
             lambda_ticorr,
@@ -157,15 +162,17 @@ impl TimeWiener {
         out: &mut [Cplx],
     ) -> Real {
         let x = map.scattered.freq_int;
-        let n = map.mode().fft_size() as Real;
         let cells = map.symbol_cells(s);
         let pilots = map.symbol_pilots(s);
+        let rotations = &self.rotations;
         let rot = |h: Cplx, c: usize, dshift: i64| -> Cplx {
             if dshift == 0 {
                 h
             } else {
-                let k = (map.kmin + c as i32) as Real;
-                h * Cplx::from_polar(1.0, 2.0 * PI * k * dshift as Real / n)
+                let n = rotations.len() as i32;
+                let d = (dshift % i64::from(n)) as i32;
+                let k = map.kmin + c as i32;
+                h * rotations[(k * d).rem_euclid(n) as usize]
             }
         };
         for (p, hist) in self.hist.iter_mut().enumerate() {

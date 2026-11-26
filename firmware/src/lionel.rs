@@ -3,6 +3,8 @@
 pub const MIN_FREQUENCY: u32 = 70_000;
 pub const MAX_FREQUENCY: u32 = 130_000_000;
 pub const WFM_TUNING_STEP: u32 = 100_000;
+/// Supported audio beat frequencies for CW reception, in hertz.
+pub const CW_PITCHES: [u16; 5] = [500, 600, 700, 850, 900];
 
 /// Fixed-width MHz readout, with a space separating the final three Hz digits.
 pub fn frequency_label(hz: u32) -> heapless::String<16> {
@@ -560,7 +562,7 @@ impl Receiver {
             || settings.rf_input > 3
             || settings.gain_profiles.iter().enumerate().any(|(i,g)| g.rf>if i==2 {15} else {38} || g.if_code>31)
             || settings.lf_attenuator>15 || settings.lf_capacitor>4095
-            || ![500, 700, 900].contains(&settings.cw_pitch)
+            || !CW_PITCHES.contains(&settings.cw_pitch)
             || ![50, 75].contains(&settings.wfm_deemphasis_us)
         {
             return false;

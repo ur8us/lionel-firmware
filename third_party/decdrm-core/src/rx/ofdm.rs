@@ -6,6 +6,7 @@
 use crate::Cplx;
 use crate::cellmap::CellMap;
 use crate::dsp::fft::Fft;
+use super::SampleRate;
 use alloc::{
     borrow::ToOwned,
     boxed::Box,
@@ -30,7 +31,11 @@ pub struct OfdmDemod {
 
 impl OfdmDemod {
     pub fn new(map: &CellMap) -> Self {
-        let n = map.mode().fft_size();
+        Self::at_rate(map, SampleRate::default())
+    }
+
+    pub fn at_rate(map: &CellMap, rate: SampleRate) -> Self {
+        let n = map.mode().fft_size() / rate.divisor();
         let sym_rate = crate::real(crate::params::SAMPLE_RATE) / map.mode().symbol_len() as f32;
         Self {
             fft: Fft::new(n),

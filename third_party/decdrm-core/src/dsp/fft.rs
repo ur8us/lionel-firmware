@@ -11,22 +11,31 @@ pub struct Fft {
 }
 impl Fft {
     pub fn new(len: usize) -> Self {
+        // Power-of-two transforms are in place. The radix-2 and radix-3
+        // stages also write directly to their output, so only other primes
+        // need a second work array.
+        let mixed = len != 0 && !len.is_power_of_two();
+        let mut remaining = len;
+        while remaining != 0 && remaining.is_multiple_of(3) {
+            remaining /= 3;
+        }
+        let scratch = mixed && !remaining.is_power_of_two();
         Self {
             twiddles: (0..len)
                 .map(|k| Cplx::from_polar(1.0, -core::f32::consts::TAU * (k as f32 / len as f32)))
                 .collect(),
-            output: vec![Cplx::new(0.0, 0.0); len],
-            scratch: vec![Cplx::new(0.0, 0.0); len],
+            output: vec![Cplx::new(0.0, 0.0); if mixed { len } else { 0 }],
+            scratch: vec![Cplx::new(0.0, 0.0); if scratch { len } else { 0 }],
         }
     }
     pub fn len(&self) -> usize {
-        self.output.len()
+        self.twiddles.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.output.is_empty()
+        self.twiddles.is_empty()
     }
     pub fn forward(&mut self, data: &mut [Cplx]) {
-        if data.len().is_power_of_two() {
+        if data.is_empty() || data.len().is_power_of_two() {
             radix2(data, &self.twiddles);
             return;
         }
@@ -99,10 +108,15 @@ fn transform(input: &[Cplx], out: &mut [Cplx], scratch: &mut [Cplx], step: usize
     let width = n / radix;
     for lane in 0..radix {
         let p = lane * width;
+        let scratch = if scratch.is_empty() {
+            &mut [][..]
+        } else {
+            &mut scratch[p..p + width]
+        };
         transform(
             &input[lane * step..],
             &mut out[p..p + width],
-            &mut scratch[p..p + width],
+            scratch,
             step * radix,
             tw,
         );

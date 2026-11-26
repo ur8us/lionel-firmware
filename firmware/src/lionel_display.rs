@@ -777,7 +777,9 @@ mod tests {
 
             panel.move_to(550, 40); // CW, outside the captured USB button
             lionel_ui::draw(&mut actual, &panel, &current).unwrap();
+            assert_eq!(actual.pixels(), expected.pixels());
             panel.cancel();
+            lionel_ui::draw(&mut actual, &panel, &current).unwrap();
             lionel_ui::draw(&mut expected, &panel, &current).unwrap();
             assert_eq!(actual.pixels(), expected.pixels());
         }

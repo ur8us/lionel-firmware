@@ -122,6 +122,34 @@ impl Mapping {
         }
     }
 
+    /// Nearest index for standard constellations, whose two axes share
+    /// the same uniformly spaced PAM levels.
+    pub(crate) fn standard_hard_index(self, value: f32) -> usize {
+        let negative = usize::from(value < 0.0);
+        let abs = value.abs();
+        match self {
+            Self::Qam4 => negative,
+            Self::Qam16 => {
+                let outer = usize::from(abs >= (tables::QAM16[0] + tables::QAM16[2]) * 0.5);
+                [2, 0, 1, 3][negative * 2 + outer]
+            }
+            Self::Qam64Sm => {
+                let step = 2.0 * tables::QAM64_SM[6];
+                let region = if abs < 2.0 * step {
+                    usize::from(abs >= step)
+                } else {
+                    2 + usize::from(abs >= 3.0 * step)
+                };
+                [6, 2, 4, 0][region] ^ (7 * negative)
+            }
+            _ => unreachable!("hierarchical mapping has no standard slicer"),
+        }
+    }
+
+    pub(crate) fn standard_pam(self, index: usize) -> f32 {
+        self.pam(0)[index]
+    }
+
     /// For a level, which PAM index bit it controls (0 = LSB).
     fn level_bit(self, level: usize) -> usize {
         match self {

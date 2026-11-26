@@ -27,6 +27,8 @@ pub(crate) struct MscDecoder {
     cells: usize,
     /// Frames pushed since the deinterleaver was (re)started.
     since_reset: usize,
+    /// Firmware consumers only use complete frames after deinterleaver fill.
+    complete_only: bool,
 }
 
 impl MscDecoder {
@@ -53,7 +55,13 @@ impl MscDecoder {
             dec,
             cells,
             since_reset: 0,
+            complete_only: false,
         }
+    }
+
+    pub fn complete_only(mut self, complete_only: bool) -> Self {
+        self.complete_only = complete_only;
+        self
     }
 
     pub fn config(&self) -> MscConfig {
@@ -68,19 +76,32 @@ impl MscDecoder {
     /// Decode the next multiplex frame from its cells; `gap`: frames were lost before
     /// it, so the deinterleaver starts afresh. `None` while it fills.
     pub fn decode(&mut self, frame: &[EqCell], gap: bool) -> Option<MscFrame> {
+        if frame.len() != self.cells {
+            return None;
+        }
         if gap {
-            self.deint = CellDeinterleaver::new(frame.len(), self.deint.depth());
+            self.deint.reset(!self.complete_only);
             self.since_reset = 0;
         }
-        self.since_reset += 1;
+        self.since_reset = self.since_reset.saturating_add(1);
         let complete = self.since_reset >= self.deint.depth();
-        let cells = self.deint.push(frame)?;
+        for (index, &cell) in frame.iter().enumerate() {
+            self.deint.store_cell(index, cell);
+        }
+        let cells = self.deint.finish_frame();
+        if !complete && self.complete_only {
+            return None;
+        }
         let mut bits = Vec::new();
-        let info = self.dec.decode(&cells, &mut bits);
+        let info = self.dec.decode(cells, &mut bits);
         let p = self.dec.params();
         let (vspp_len, hpp_bits) = (p.bits_vspp, p.bits_hpp);
-        let vspp = bits[..vspp_len].to_vec();
-        let rest = bits[vspp_len..].to_vec();
+        let (vspp, rest) = if vspp_len == 0 {
+            (Vec::new(), bits)
+        } else {
+            let rest = bits.split_off(vspp_len);
+            (bits, rest)
+        };
         Some(MscFrame {
             vspp,
             bits: rest,

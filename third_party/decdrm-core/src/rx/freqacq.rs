@@ -9,6 +9,7 @@
 use crate::dsp::fft::Fft;
 use crate::dsp::hamming;
 use crate::params::SAMPLE_RATE;
+use super::SampleRate;
 use crate::{Cplx, Real};
 use alloc::collections::VecDeque;
 use alloc::{
@@ -27,6 +28,9 @@ const FFT_LEN: usize = 6 * 1024;
 const PILOT_BINS: [usize; 3] = [96, 288, 384];
 /// Number of periodograms averaged (Dream: NUM_FFT_RES_AV_BLOCKS).
 const NUM_AVERAGE: usize = 13;
+const EARLY_AVERAGE: usize = 4;
+const EARLY_MIN_PILOT: Real = 3.0;
+const EARLY_PEAK_BOUND: Real = 15.0;
 /// Hop between periodograms in samples (one mode-B symbol).
 const HOP: usize = 1280;
 /// Samples spanned by the averaged periodograms.
@@ -62,6 +66,8 @@ pub struct Acquisition {
 #[derive(Debug)]
 pub struct FreqAcquisition {
     fft: Fft,
+    fft_len: usize,
+    hop: usize,
     window: Vec<Real>,
     /// Σ window², for the input power.
     window_energy: Real,
@@ -72,6 +78,8 @@ pub struct FreqAcquisition {
     psd_sum: Vec<Real>,
     search: SearchWindow,
     allow_inverted: bool,
+    early_candidate: Option<Acquisition>,
+    early_search: bool,
     work: Vec<Cplx>,
     /// Last averaged, noise-normalised spectrum (for diagnostics), centred on 0 Hz.
     pub last_normalised: Vec<Real>,
@@ -81,7 +89,12 @@ impl FreqAcquisition {
     /// `real_input`: the signal came from a real source, so only positive
     /// frequencies can hold the DRM signal.
     pub fn new(real_input: bool, allow_inverted: bool) -> Self {
-        let fs = crate::real(SAMPLE_RATE);
+        Self::at_rate(real_input, allow_inverted, SampleRate::default())
+    }
+
+    pub fn at_rate(real_input: bool, allow_inverted: bool, rate: SampleRate) -> Self {
+        let fs = crate::real(rate.hz());
+        let fft_len = FFT_LEN / rate.divisor();
         let top = 3000.0 + 100.0;
         let search = if real_input {
             SearchWindow {
@@ -94,18 +107,24 @@ impl FreqAcquisition {
                 max_hz: fs / 2.0 - top,
             }
         };
-        let window = hamming(FFT_LEN);
+        let fft = Fft::new(fft_len);
+        let work = vec![Cplx::new(0.0, 0.0); fft_len];
+        let window = hamming(fft_len);
         Self {
-            fft: Fft::new(FFT_LEN),
+            fft,
+            fft_len,
+            hop: HOP / rate.divisor(),
             window_energy: window.iter().map(|w| w * w).sum(),
             window,
-            history: VecDeque::with_capacity(FFT_LEN),
+            history: VecDeque::with_capacity(fft_len),
             since_last: 0,
             psds: VecDeque::with_capacity(NUM_AVERAGE),
-            psd_sum: vec![0.0; FFT_LEN],
+            psd_sum: vec![0.0; fft_len],
             search,
             allow_inverted,
-            work: vec![Cplx::new(0.0, 0.0); FFT_LEN],
+            early_candidate: None,
+            early_search: rate == SampleRate::Hz24000,
+            work,
             last_normalised: Vec::new(),
         }
     }
@@ -120,24 +139,35 @@ impl FreqAcquisition {
         self.since_last = 0;
         self.psds.clear();
         self.psd_sum.iter_mut().for_each(|v| *v = 0.0);
+        self.early_candidate = None;
     }
 
     /// Feed samples; returns an acquisition as soon as the pilots are found.
     pub fn push(&mut self, samples: &[Cplx]) -> Option<Acquisition> {
         let mut result = None;
         for &s in samples {
-            if self.history.len() == FFT_LEN {
+            if self.history.len() == self.fft_len {
                 self.history.pop_front();
             }
             self.history.push_back(s);
             self.since_last += 1;
-            if self.history.len() == FFT_LEN && self.since_last >= HOP {
+            if self.history.len() == self.fft_len && self.since_last >= self.hop {
                 self.since_last = 0;
                 self.add_periodogram();
-                if self.psds.len() == NUM_AVERAGE
-                    && let Some(r) = self.detect()
-                {
-                    result = Some(r);
+                let averages = self.psds.len();
+                if averages == NUM_AVERAGE {
+                    result = self.detect(false).or(result);
+                } else if self.early_search && averages >= EARLY_AVERAGE {
+                    let candidate = self.detect(true);
+                    // Accept an early lock only when two consecutive spectra
+                    // see the same strong three-pilot pattern.
+                    if let (Some(previous), Some(current)) = (self.early_candidate, candidate)
+                        && previous.inverted == current.inverted
+                        && (previous.dc_hz - current.dc_hz).abs() <= crate::real(SAMPLE_RATE) / FFT_LEN as Real
+                    {
+                        result = candidate;
+                    }
+                    self.early_candidate = candidate;
                 }
             }
         }
@@ -150,9 +180,9 @@ impl FreqAcquisition {
         }
         self.fft.forward(&mut self.work);
         // Store centred: index j ↔ frequency (j − N/2)·fs/N.
-        let half = FFT_LEN / 2;
-        let psd: Vec<Real> = (0..FFT_LEN)
-            .map(|j| self.work[(j + half) % FFT_LEN].norm_sqr())
+        let half = self.fft_len / 2;
+        let (negative, positive) = self.work.split_at(half);
+        let psd: Vec<Real> = positive.iter().chain(negative).map(|sample| sample.norm_sqr())
             .collect();
         if self.psds.len() == NUM_AVERAGE
             && let Some(old) = self.psds.pop_front()
@@ -167,12 +197,12 @@ impl FreqAcquisition {
         self.psds.push_back(psd);
     }
 
-    fn detect(&mut self) -> Option<Acquisition> {
-        let n = FFT_LEN;
+    fn detect(&mut self, early: bool) -> Option<Acquisition> {
+        let n = self.fft_len;
         let psd: Vec<Real> = self
             .psd_sum
             .iter()
-            .map(|v| v / NUM_AVERAGE as Real)
+            .map(|v| v / self.psds.len() as Real)
             .collect();
         // Noise floor: forward and backward one-pole smoothing, averaged.
         let mut lr = vec![0.0; n];
@@ -192,8 +222,8 @@ impl FreqAcquisition {
             })
             .collect();
 
-        let fs = crate::real(SAMPLE_RATE);
-        let bin_hz = fs / n as Real;
+        // Both supported rates use the same observation duration and bin spacing.
+        let bin_hz = crate::real(SAMPLE_RATE) / FFT_LEN as Real;
         let half = (n / 2) as isize;
         let lo = ((self.search.min_hz / bin_hz).floor() as isize + half).max(0) as usize;
         let hi =
@@ -219,12 +249,14 @@ impl FreqAcquisition {
                 else {
                     continue;
                 };
-                let score = norm[a] + norm[b] + norm[c];
-                if score <= PEAK_BOUND {
+                let [a, b, c] = [norm[a], norm[b], norm[c]];
+                let score = a + b + c;
+                let threshold = if early { EARLY_PEAK_BOUND } else { PEAK_BOUND };
+                if score <= threshold || early && a.min(b).min(c) < EARLY_MIN_PILOT {
                     continue;
                 }
                 // Reject single sinusoids: the three pilots must have similar power.
-                let mut v = [norm[a], norm[b], norm[c]];
+                let mut v = [a, b, c];
                 v.sort_by(|x, y| x.partial_cmp(y).unwrap_or(core::cmp::Ordering::Equal));
                 if v[1] / v[2] < MAX_RATIO_HIGH && v[0] / v[2] < MAX_RATIO_LOW {
                     continue;

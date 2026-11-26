@@ -29,7 +29,7 @@ fn every_settings_entry_choice_and_back_path() {
         (Screen::Brightness,3,Screen::Settings),(Screen::Rotation,5,Screen::Settings),
         (Screen::Theme,5,Screen::Settings),(Screen::RfInput,4,Screen::SettingsMore),
         (Screen::Deemphasis,2,Screen::SettingsMore),
-        (Screen::CwPitch,3,Screen::SettingsMore),(Screen::Mode,6,Screen::Home),
+        (Screen::CwPitch,5,Screen::SettingsMore),(Screen::Mode,6,Screen::Home),
     ] {
         for index in 0..choices {
             let mut p=Panel::default();p.screen=screen;let next=choose(&mut p,initial,index);
@@ -40,7 +40,7 @@ fn every_settings_entry_choice_and_back_path() {
                 Screen::Theme=>assert_eq!(next.theme,index as u8),
                 Screen::RfInput=>assert_eq!(next.rf_input,[2,1,3,0][index]),
                 Screen::Deemphasis=>assert_eq!(next.wfm_deemphasis_us,[50,75][index]),
-                Screen::CwPitch=>assert_eq!(next.cw_pitch,[500,700,900][index]),
+                Screen::CwPitch=>assert_eq!(next.cw_pitch,[500,600,700,850,900][index]),
                 Screen::Mode=>assert_eq!(next.mode.index(),index),
                 _=>unreachable!(),
             }

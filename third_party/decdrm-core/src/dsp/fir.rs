@@ -63,8 +63,9 @@ pub fn hilbert(n: usize, atten_db: Real) -> Vec<Real> {
 pub struct FirDecimator {
     taps: Vec<Real>,
     decim: usize,
-    history: Vec<Cplx>,
+    work: Vec<Cplx>,
     phase: usize,
+    symmetric: bool,
 }
 
 impl FirDecimator {
@@ -73,9 +74,19 @@ impl FirDecimator {
         Self {
             taps,
             decim: decim.max(1),
-            history: vec![Cplx::new(0.0, 0.0); n.saturating_sub(1)],
+            work: vec![Cplx::new(0.0, 0.0); n.saturating_sub(1)],
             phase: 0,
+            symmetric: false,
         }
+    }
+
+    /// A low-pass FIR has a symmetric impulse response. Pairing samples
+    /// equidistant from its centre applies one coefficient to both samples.
+    pub fn lowpass(n: usize, fc: Real, atten_db: Real, decim: usize) -> Self {
+        assert!(n % 2 == 1);
+        let mut filter = Self::new(lowpass(n, fc, atten_db), decim);
+        filter.symmetric = true;
+        filter
     }
 
     /// Group delay in input samples.
@@ -84,9 +95,7 @@ impl FirDecimator {
     }
 
     pub fn reset(&mut self) {
-        self.history
-            .iter_mut()
-            .for_each(|v| *v = Cplx::new(0.0, 0.0));
+        self.work.fill(Cplx::new(0.0, 0.0));
         self.phase = 0;
     }
 
@@ -94,24 +103,29 @@ impl FirDecimator {
     pub fn process(&mut self, input: &[Cplx], out: &mut Vec<Cplx>) {
         let n = self.taps.len();
         let hist = n - 1;
-        // Work buffer = history ++ input, so every output is a plain dot product.
-        let mut buf = Vec::with_capacity(hist + input.len());
-        buf.extend_from_slice(&self.history);
-        buf.extend_from_slice(input);
-        for i in 0..input.len() {
-            if self.phase == 0 {
-                let window = &buf[i..i + n];
-                let mut acc = Cplx::new(0.0, 0.0);
+        self.work.extend_from_slice(input);
+        let first = (self.decim - self.phase) % self.decim;
+        for i in (first..input.len()).step_by(self.decim) {
+            let window = &self.work[i..i + n];
+            let mut acc = Cplx::new(0.0, 0.0);
+            if self.symmetric {
+                let (left, centre_and_right) = window.split_at(n / 2);
+                let (centre, right) = centre_and_right.split_first().unwrap();
+                for ((left, right), tap) in left.iter().zip(right.iter().rev()).zip(&self.taps) {
+                    acc += (*left + *right) * *tap;
+                }
+                acc += *centre * self.taps[n / 2];
+            } else {
                 // taps are applied newest-sample-first (convolution).
                 for (t, x) in self.taps.iter().rev().zip(window) {
                     acc += x * *t;
                 }
-                out.push(acc);
             }
-            self.phase = (self.phase + 1) % self.decim;
+            out.push(acc);
         }
-        let keep = buf.len() - hist;
-        self.history.copy_from_slice(&buf[keep..]);
+        self.phase = (self.phase + input.len()) % self.decim;
+        self.work.copy_within(input.len().., 0);
+        self.work.truncate(hist);
     }
 }
 
@@ -199,5 +213,26 @@ mod tests {
         f.process(&x, &mut y);
         let p: f32 = y[200..].iter().map(|v| v.norm_sqr()).sum::<f32>() / 800.0;
         assert!(p < 1e-5, "stop-band power {p}");
+    }
+
+    #[test]
+    fn symmetric_decimator_preserves_output_across_chunks_and_reset() {
+        let x: Vec<_> = (0..1024)
+            .map(|n| Cplx::from_polar(1.0, 0.25 * n as Real))
+            .collect();
+        let mut reference = FirDecimator::new(lowpass(97, 0.125, 60.0), 4);
+        let mut fast = FirDecimator::lowpass(97, 0.125, 60.0, 4);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        reference.process(&x, &mut expected);
+        for _ in 0..2 {
+            actual.clear();
+            for chunk in x.chunks(31) {
+                fast.process(chunk, &mut actual);
+            }
+            assert_eq!(expected.len(), actual.len());
+            assert!(expected.iter().zip(&actual).all(|(a, b)| (*a - *b).norm_sqr() < 1e-11));
+            fast.reset();
+        }
     }
 }

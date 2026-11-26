@@ -21,7 +21,7 @@ STEPS = [
     ("settings", "Tap Settings once.", "Settings opens."),
     ("back", "Tap Back to More, then Back to Home.", "Each tap returns one screen."),
     ("am", "Open Mode. Tap AM once, then lift.", "Only AM highlights and the receiver returns home in AM."),
-    ("cancel", "Open Mode. Press USB, drag off that button, then lift. Tap Back.", "Releasing outside USB leaves the mode unchanged."),
+    ("drag", "Open Mode. Press USB, drag over CW, then lift.", "USB keeps its frame while held and is selected on release."),
     ("keypad", "From Home tap the frequency. Tap 2, then 4 quickly. Check the digits, then tap Cancel.", "Both digits appear in order and Cancel preserves the frequency."),
     ("audio", "From Home tap Audio. Drag the volume slider up and down several times. Restore the volume, then tap Back.", "The slider follows the finger and Back returns home."),
     ("rapid", "From Home repeat More, Back, Audio, Back at your normal speed three times.", "Every tap opens the right screen once."),

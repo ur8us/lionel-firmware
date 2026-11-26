@@ -95,12 +95,35 @@ const SRO_ACQ_THRESHOLD: Real = 600e-6;
 /// (nearly independent: the estimate averages over 0.5 s) must agree.
 const SRO_ACQ_BLOCK: usize = 40;
 
+/// Complex baseband sample rate. The half-rate path is for channel layouts
+/// whose occupied carriers fit inside ±12 kHz around the DRM DC carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleRate {
+    #[default]
+    Hz48000,
+    Hz24000,
+}
+
+impl SampleRate {
+    pub const fn divisor(self) -> usize {
+        match self {
+            Self::Hz48000 => 1,
+            Self::Hz24000 => 2,
+        }
+    }
+
+    pub const fn hz(self) -> u32 {
+        SAMPLE_RATE / self.divisor() as u32
+    }
+}
+
 /// Receiver configuration.
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
     pub input: InputFormat,
     /// Channels in the interleaved input.
     pub channels: usize,
+    pub sample_rate: SampleRate,
     /// Mirror the spectrum (manual).
     pub flip: bool,
     /// Also accept spectrally inverted signals during acquisition.
@@ -115,6 +138,8 @@ pub struct ReceiverConfig {
     /// A branch of diversity reception: hand the equalised MSC cells out per multiplex
     /// frame ([`ReceiverEvent::MscCells`]) for the combiner instead of decoding them.
     pub diversity_branch: bool,
+    /// Skip payload work until the cell deinterleaver has a complete frame.
+    pub complete_msc_only: bool,
 }
 
 /// The default MSC soft metric: the Huber shape with Dream's amplitude weighting and a
@@ -132,11 +157,13 @@ impl Default for ReceiverConfig {
         Self {
             input: InputFormat::default(),
             channels: 1,
+            sample_rate: SampleRate::default(),
             flip: false,
             auto_flip: true,
             msc_iterations: 2,
             metric: MSC_METRIC,
             diversity_branch: false,
+            complete_msc_only: false,
         }
     }
 }
@@ -291,7 +318,7 @@ impl Receiver {
         let real = input.is_real();
         let mode = RobustnessMode::B;
         Self {
-            acq: Some(FreqAcquisition::new(real, cfg.auto_flip)),
+            acq: Some(FreqAcquisition::at_rate(real, cfg.auto_flip, cfg.sample_rate)),
             acq_power: None,
             loud_samples: 0,
             input,
@@ -305,7 +332,7 @@ impl Receiver {
             track_hz: 0.0,
             nco_phase: 0.0,
             mixed: Vec::new(),
-            timesync: TimeSync::new(mode),
+            timesync: TimeSync::at_rate(mode, cfg.sample_rate),
             chain: None,
             mode,
             state: RxState::Acquisition,
@@ -373,7 +400,7 @@ impl Receiver {
             spectrum_seq: 0,
             spectrum_row_s: 0.0,
             spectrum_centre_hz: 0.0,
-            spectrum_span_hz: crate::real(SAMPLE_RATE),
+            spectrum_span_hz: crate::real(self.cfg.sample_rate.hz()),
             real_input: self.input.is_real(),
             dc_hz,
             signal_band_hz,
@@ -397,7 +424,7 @@ impl Receiver {
     /// Restart acquisition from scratch (e.g. after retuning).
     pub fn restart(&mut self) {
         let real = self.input.is_real();
-        self.acq = Some(FreqAcquisition::new(real, self.cfg.auto_flip));
+        self.acq = Some(FreqAcquisition::at_rate(real, self.cfg.auto_flip, self.cfg.sample_rate));
         self.acq_power = None;
         self.loud_samples = 0;
         self.pending.clear();
@@ -442,7 +469,7 @@ impl Receiver {
         self.sro_hz = new_sro;
     }
 
-    /// Feed interleaved samples (any number of frames) at 48 kHz and return the
+    /// Feed interleaved samples (any number of frames) at the configured rate and return the
     /// events produced.
     pub fn push(&mut self, interleaved: &[f32]) -> Vec<ReceiverEvent> {
         let ch = self.cfg.channels.max(1);
@@ -479,7 +506,7 @@ impl Receiver {
             // Keep only what the frequency search looked at (≈0.45 s), so no
             // pre-signal data reaches time sync. Drop old samples from the
             // ring without copying the PSRAM history for every input block.
-            let max_pending = freqacq::ANALYSIS_SPAN;
+            let max_pending = freqacq::ANALYSIS_SPAN / self.cfg.sample_rate.divisor();
             let recent = &samples[samples.len().saturating_sub(max_pending)..];
             let discard = self.pending.len().saturating_sub(max_pending - recent.len());
             self.pending.drain(..discard);
@@ -502,7 +529,9 @@ impl Receiver {
         } else {
             self.feed_baseband(&samples);
         }
-        if self.acq_power.is_some() && self.loud_samples as Real >= ACQ_POWER_JUMP_S * fs {
+        if self.acq_power.is_some()
+            && self.loud_samples as Real >= ACQ_POWER_JUMP_S * crate::real(self.cfg.sample_rate.hz())
+        {
             self.restart();
             self.events.push(ReceiverEvent::Restarted);
         }
@@ -521,7 +550,7 @@ impl Receiver {
         // Process in pieces so frequency corrections take effect quickly.
         for piece in samples.chunks(256) {
             self.mixed.clear();
-            let fs = crate::real(SAMPLE_RATE);
+            let fs = crate::real(self.cfg.sample_rate.hz());
             let w = 2.0 * PI * (self.dc_hz + self.track_hz) / fs;
             let step = Cplx::from_polar(1.0, -w);
             let mut oscillator = Cplx::from_polar(1.0, -self.nco_phase);
@@ -663,7 +692,7 @@ impl Receiver {
                     carriers,
                     kmin,
                 } => {
-                    let time_s = self.samples_in as Real / crate::real(SAMPLE_RATE);
+                    let time_s = self.samples_in as Real / crate::real(self.cfg.sample_rate.hz());
                     self.events.push(ReceiverEvent::MscCells(MscCells {
                         cells,
                         index,

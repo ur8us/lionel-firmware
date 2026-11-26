@@ -154,9 +154,9 @@ impl SingleTouch {
                 for other in slots.iter().filter(|slot| slot.event != Event::Up) {
                     self.ignored |= 1 << other.id;
                 }
-                // A release belongs to the captured finger. Use its final
-                // coordinates, so a missed motion sample cannot select a key.
-                return Some(up.point.map_or(Contact::Invalid, Contact::Lifted));
+                // The finger ID determines which press ends. Its final position
+                // is only needed for sliders and may be absent at the edge.
+                return Some(up.point.map_or(Contact::Released, Contact::Lifted));
             }
             if let Some(contact) = contact {
                 let point = if irq && contact.event == Event::Move {
@@ -263,23 +263,13 @@ impl PresentedView {
 #[derive(Default)]
 pub struct Tracker {
     last: Option<Point>,
-    origin: Option<Point>,
-    previous_native: Option<Point>,
     blocked: bool,
-}
-
-fn displaced(a: Point, b: Point) -> bool {
-    let dx = u32::from(a.x.abs_diff(b.x));
-    let dy = u32::from(a.y.abs_diff(b.y));
-    dx > 45 || dy > 45 || dx * dx + dy * dy > 45 * 45
 }
 
 impl Tracker {
     pub fn cancel(&mut self, panel: &mut crate::lionel_ui::Panel) {
         panel.cancel();
         self.last = None;
-        self.origin = None;
-        self.previous_native = None;
         self.blocked = true;
     }
 
@@ -289,31 +279,15 @@ impl Tracker {
         contact: Contact,
         settings: crate::lionel::Settings,
     ) -> Option<crate::lionel::Settings> {
-        let fresh = if let Contact::Pressed(point) = contact {
+        let fresh = if matches!(contact, Contact::Pressed(_)) {
             // A fresh report replaces any gesture whose lift was missed.
             panel.cancel();
             self.last = None;
-            self.origin = Some(point);
-            self.previous_native = Some(point);
             self.blocked = false;
             true
         } else {
             false
         };
-        let mut jumped = false;
-        if let Contact::Single(point) | Contact::Lifted(point) = contact {
-            jumped = self.previous_native.is_some_and(|last| displaced(last, point));
-            if matches!(contact, Contact::Lifted(_))
-                && self.origin.is_some_and(|origin| displaced(origin, point))
-                && !panel.slider_captured()
-            {
-                self.cancel(panel);
-                return None;
-            }
-            if self.previous_native.is_some() {
-                self.previous_native = Some(point);
-            }
-        }
         let lift = matches!(contact, Contact::Lifted(_));
         let contact = match contact {
             Contact::Pressed(point) | Contact::Lifted(point) => Contact::Single(point),
@@ -359,8 +333,6 @@ impl Tracker {
                     None
                 };
                 self.last = None;
-                self.origin = None;
-                self.previous_native = None;
                 self.blocked = false;
                 candidate
             }
@@ -372,14 +344,7 @@ impl Tracker {
                 if self.last.is_none() {
                     panel.down(point.x, point.y);
                 } else {
-                    let inside = panel.pressed_key().is_some();
                     panel.move_to(point.x, point.y);
-                    // A corrupted movement within a wide button can be
-                    // followed by an apparently valid lift at the origin.
-                    if jumped && inside && panel.pressed_key().is_some() && !panel.slider_captured() {
-                        self.cancel(panel);
-                        return None;
-                    }
                 }
                 self.last = Some(point);
                 if point.x == u16::MAX { None } else { panel.slider_drag(point.x,settings) }
@@ -435,11 +400,11 @@ mod tests {
                 Ok([0x76; 32]),
                 Ok(report(&[(0, 1, 62, 153)])),
                 Ok(report(&[(1, 2, 556, 59)])), // orphan contact in CW
-                Ok(report(&[(1, 0, 556, 59)])),
+                Ok(report(&[(1, 0, 243, 147)])), // fresh down on AM
                 Err(ErrorKind::Bus),
-                Ok(report(&[(1, 1, 604, 49)])), // recorded jump within CW
-                Ok(report(&[(0, 0, 242, 147)])),
-                Ok(report(&[(0, 1, 240, 135), (1, 2, 604, 49)])),
+                Ok(report(&[(1, 1, 604, 49)])), // lift over CW still selects AM
+                Ok(report(&[(0, 2, 242, 147)])), // orphan motion cannot start a tap
+                Ok(report(&[(0, 1, 240, 135)])),
             ].into_iter());
             let mut sensor = SingleTouch::default();
             let mut panel = Panel::default();
@@ -463,25 +428,23 @@ mod tests {
     }
 
     #[test]
-    fn malformed_release_does_not_click_the_last_position() {
+    fn captured_finger_can_lift_without_a_reported_position() {
         let mut sensor = SingleTouch::default();
         let mut panel = crate::lionel_ui::Panel::default();
         panel.screen = Screen::Mode;
         let mut tracker = Tracker::default();
         let settings = crate::lionel::Settings::default();
-        for (raw, now) in [
-            (report(&[(0, 0, 556, 59)]), 0),
-            (report(&[(0, 1, 4095, 4095)]), 40_000),
-        ] {
-            let event = sensor.read(&raw, true, now).unwrap();
-            assert!(tracker.update(&mut panel, event, settings).is_none());
-        }
+        let down = sensor.read(&report(&[(0, 0, 556, 59)]), true, 0).unwrap();
+        assert!(tracker.update(&mut panel, down, settings).is_none());
+        let up = sensor.read(&report(&[(0, 1, 4095, 4095)]), true, 40_000).unwrap();
+        assert_eq!(up, Contact::Released);
+        assert_eq!(tracker.update(&mut panel, up, settings).unwrap().mode, crate::lionel::Mode::Cw);
         assert!(panel.pressed_bounds().is_none());
-        assert_eq!(panel.screen, Screen::Mode);
+        assert_eq!(panel.screen, Screen::Home);
     }
 
     #[test]
-    fn a_jump_inside_cw_cancels_even_if_the_lift_returns_to_the_origin() {
+    fn a_jump_inside_cw_leaves_the_pressed_choice_captured() {
         let mut panel = crate::lionel_ui::Panel::default();
         panel.screen = Screen::Mode;
         let mut tracker = Tracker::default();
@@ -490,27 +453,31 @@ mod tests {
         for event in [
             Contact::Pressed(origin),
             Contact::Single(Point { x: 603, y: 49 }),
-            Contact::Lifted(origin),
         ] {
             assert!(tracker.update(&mut panel, event, settings).is_none());
         }
+        assert_eq!(
+            tracker.update(&mut panel, Contact::Lifted(origin), settings).unwrap().mode,
+            crate::lionel::Mode::Cw
+        );
         assert!(panel.pressed_bounds().is_none());
-        assert_eq!(panel.screen, Screen::Mode);
+        assert_eq!(panel.screen, Screen::Home);
     }
 
     #[test]
-    fn dragging_to_a_different_digit_cancels_the_tap() {
+    fn dragging_to_a_different_digit_enters_only_the_pressed_digit() {
         use crate::lionel_ui::{Panel,Screen};
         let settings=crate::lionel::Settings::default();let mut panel=Panel::default();panel.screen=Screen::Frequency;
         let mut tracker=Tracker::default();
         tracker.update(&mut panel,Contact::Pressed(Point{x:160,y:130}),settings);
+        let pressed = panel.pressed_bounds().unwrap();
         tracker.update(&mut panel,Contact::Single(Point{x:245,y:130}),settings);
-        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(panel.pressed_bounds(), Some(pressed));
         tracker.update(&mut panel,Contact::Released,settings);
-        assert_eq!(panel.entry(),"");
+        assert_eq!(panel.entry(),"2");
         tracker.update(&mut panel,Contact::Pressed(Point{x:245,y:130}),settings);
         tracker.update(&mut panel,Contact::Released,settings);
-        assert_eq!(panel.entry(),"4");
+        assert_eq!(panel.entry(),"24");
     }
 
     #[test]
@@ -610,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn hardware_lift_location_controls_activation_even_without_final_move() {
+    fn hardware_lift_outside_activates_the_original_button() {
         use crate::lionel_ui::{Panel, Screen};
 
         let settings = crate::lionel::Settings::default();
@@ -620,8 +587,9 @@ mod tests {
         let outside = Point { x: 550, y: 140 };
         tracker.update(&mut panel, Contact::Pressed(audio), settings);
         tracker.update(&mut panel, Contact::Lifted(outside), settings);
-        assert_eq!(panel.screen, Screen::Home);
+        assert_eq!(panel.screen, Screen::Audio);
 
+        panel.screen = Screen::Home;
         tracker.update(&mut panel, Contact::Pressed(audio), settings);
         tracker.update(&mut panel, Contact::Single(outside), settings);
         tracker.update(&mut panel, Contact::Lifted(audio), settings);
@@ -676,15 +644,16 @@ mod tests {
     }
 
     #[test]
-    fn a_large_jump_at_lift_cancels_even_within_the_same_mode_button() {
+    fn a_large_jump_at_lift_still_commits_the_pressed_mode() {
         use crate::lionel_ui::Panel;
         let mut panel = Panel::default();
         panel.screen = Screen::Mode;
         let settings = crate::lionel::Settings::default();
         let mut tracker = Tracker::default();
         tracker.update(&mut panel, Contact::Pressed(Point { x: 555, y: 59 }), settings);
-        assert!(tracker.update(&mut panel, Contact::Lifted(Point { x: 603, y: 49 }), settings).is_none());
-        assert_eq!(panel.screen, Screen::Mode);
+        let next = tracker.update(&mut panel, Contact::Lifted(Point { x: 603, y: 49 }), settings);
+        assert_eq!(next.unwrap().mode, crate::lionel::Mode::Cw);
+        assert_eq!(panel.screen, Screen::Home);
         assert!(panel.pressed_bounds().is_none());
     }
 
@@ -721,7 +690,7 @@ mod tests {
             tracker.update(&mut panel, Contact::Pressed(point(90, 46)), settings);
             tracker.update(&mut panel, Contact::Single(point(90, 95)), settings);
             tracker.update(&mut panel, Contact::Released, settings);
-            assert_eq!(panel.screen, Screen::Audio);
+            assert_eq!(panel.screen, Screen::Home);
         }
     }
 
@@ -739,10 +708,11 @@ mod tests {
         let outline = panel.pressed_bounds();
         assert!(outline.is_some());
         tracker.update(&mut panel, Contact::Single(step), settings);
-        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(panel.pressed_bounds(), outline);
         assert_eq!(tracker.update(&mut panel, Contact::Released, settings), None);
-        assert_eq!(panel.screen, Screen::Home);
+        assert_eq!(panel.screen, Screen::Mode);
 
+        panel.screen = Screen::Home;
         tracker.update(&mut panel, Contact::Pressed(mode), settings);
         tracker.update(&mut panel, Contact::Single(step), settings);
         tracker.update(&mut panel, Contact::Single(mode), settings);
@@ -958,7 +928,7 @@ mod tests {
         tracker.update(&mut panel, press, settings);
         let bounds = panel.pressed_bounds().expect("pressed key has feedback");
         tracker.update(&mut panel, down, settings);
-        assert_eq!(panel.pressed_bounds(), None);
+        assert_eq!(panel.pressed_bounds(), Some(bounds));
         tracker.update(&mut panel, up, settings);
         assert_eq!(panel.pressed_bounds(), Some(bounds));
         assert_eq!(
@@ -973,8 +943,8 @@ mod tests {
         tracker.update(&mut panel, press, settings);
         tracker.update(&mut panel, down, settings);
         assert_eq!(
-            tracker.update(&mut panel, Contact::Released, settings),
-            None
+            tracker.update(&mut panel, Contact::Released, settings).unwrap().frequency,
+            settings.frequency + settings.tuning_step()
         );
         assert_eq!(panel.pressed_bounds(), None);
     }

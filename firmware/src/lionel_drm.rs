@@ -127,6 +127,7 @@ impl Status {
 pub mod receiver {
     use super::{DigitalStream, Lock, Service, Status};
     use alloc::{collections::BTreeMap, vec::Vec};
+    pub use decdrm_embedded_core::rx::SampleRate as HfSampleRate;
     use decdrm_embedded_core::{
         drm_data::{
             datagroup::{DataGroup, group_type},
@@ -157,10 +158,18 @@ pub mod receiver {
 
     impl Default for Decoder {
         fn default() -> Self {
+            Self::at_rate(HfSampleRate::default())
+        }
+    }
+
+    impl Decoder {
+        fn at_rate(sample_rate: HfSampleRate) -> Self {
             Self {
                 rx: Receiver::new(ReceiverConfig {
                     input: InputFormat::Iq { swap: false },
                     channels: 2,
+                    sample_rate,
+                    complete_msc_only: true,
                     msc_iterations: 0,
                     metric: decdrm_embedded_core::fec::qam::MetricKind::Euclidean,
                     ..ReceiverConfig::default()
@@ -505,14 +514,22 @@ pub mod receiver {
 
     impl Decoder {
         pub fn for_firmware() -> Self {
-            Self { services: Services::for_firmware(), ..Self::default() }
+            Self::for_firmware_at_rate(HfSampleRate::default())
+        }
+
+        pub fn for_firmware_at_rate(rate: HfSampleRate) -> Self {
+            Self { services: Services::for_firmware(), ..Self::at_rate(rate) }
         }
 
         pub fn for_metadata() -> Self {
-            Self { metadata_only: true, ..Self::for_firmware() }
+            Self::for_metadata_at_rate(HfSampleRate::default())
         }
 
-        /// Feed 48 ksample/s interleaved I/Q, normalized to ±1.
+        pub fn for_metadata_at_rate(rate: HfSampleRate) -> Self {
+            Self { metadata_only: true, ..Self::for_firmware_at_rate(rate) }
+        }
+
+        /// Feed interleaved I/Q at the decoder's configured rate, normalized to ±1.
         pub fn push(
             &mut self,
             input: &[f32],
@@ -563,7 +580,15 @@ pub mod receiver {
     }
 
     pub fn scan_hf(samples: &[(i16, i16)], mut active: impl FnMut() -> bool) -> Status {
-        let mut decoder = Decoder::for_metadata();
+        scan_hf_at_rate(samples, HfSampleRate::default(), &mut active)
+    }
+
+    pub fn scan_hf_at_rate(
+        samples: &[(i16, i16)],
+        rate: HfSampleRate,
+        mut active: impl FnMut() -> bool,
+    ) -> Status {
+        let mut decoder = Decoder::for_metadata_at_rate(rate);
         let mut input = [0.0f32; 512];
         for block in samples.chunks_exact(256) {
             if !active() {
@@ -578,30 +603,85 @@ pub mod receiver {
         decoder.status(false)
     }
 
-    pub fn scan_mode_e(samples: &[(i16, i16)], mut active: impl FnMut() -> bool) -> Status {
-        use crate::lionel_drm_mode_e::{FrameDecoder, Frontend};
-        let mut frontend = Frontend::default();
-        let mut decoder = FrameDecoder::default();
-        let mut services = Services::for_firmware();
-        for &(i, q) in samples {
-            if frontend.push(i, q) {
-                if !active() {
-                    break;
-                }
-                if let Some(fac) = decoder.push_symbol_with_metrics(frontend.carriers(), None) {
-                    services.update_mode_e_fac(fac);
-                }
-                if let Some(block) = decoder.take_sdc() {
-                    services.update_sdc(&block.data);
-                }
+    pub struct ModeEInfo {
+        frontend: crate::lionel_drm_mode_e::Frontend,
+        decoder: crate::lionel_drm_mode_e::FrameDecoder,
+        services: Services,
+        expected_services: usize,
+    }
+
+    impl Default for ModeEInfo {
+        fn default() -> Self {
+            Self {
+                frontend: Default::default(),
+                decoder: crate::lionel_drm_mode_e::FrameDecoder::for_metadata(),
+                services: Services::for_firmware(),
+                expected_services: 0,
             }
         }
-        services.status(Status {
-            lock: if services.stage().0 { Lock::Locked } else if frontend.timing().is_some() { Lock::Tracking } else { Lock::Searching },
-            mode: 'E',
-            bandwidth_hz: 100_000,
-            ..Status::default()
-        })
+    }
+
+    impl ModeEInfo {
+        pub fn restart(&mut self) {
+            self.frontend.reset();
+            self.decoder.reset();
+            self.services.reset();
+            self.expected_services = 0;
+        }
+
+        pub fn complete(&self, status: &Status) -> bool {
+            self.expected_services != 0 && status.services.len() == self.expected_services
+                && status.services.iter().all(|service| service.codec != "Awaiting SDC")
+        }
+
+        /// Return true when the service description is updated.
+        pub fn push(&mut self, i: i16, q: i16) -> bool {
+            if !self.frontend.push(i, q) {
+                return false;
+            }
+            if let Some(fac) = self.decoder.push_symbol(self.frontend.carriers()) {
+                if let Some((audio, data)) =
+                    decdrm_embedded_core::fac::decode_num_services(u32::from(fac.service_count_code))
+                {
+                    self.expected_services =
+                        usize::from(audio + data).clamp(1, decdrm_embedded_core::params::MAX_SERVICES);
+                }
+                self.services.update_mode_e_fac(fac);
+            }
+            if let Some(block) = self.decoder.take_sdc() {
+                self.services.update_sdc(&block.data);
+                return true;
+            }
+            false
+        }
+
+        pub fn status(&self) -> Status {
+            self.services.status(Status {
+                lock: if self.services.stage().0 {
+                    Lock::Locked
+                } else if self.frontend.timing().is_some() {
+                    Lock::Tracking
+                } else {
+                    Lock::Searching
+                },
+                mode: 'E',
+                bandwidth_hz: 100_000,
+                ..Status::default()
+            })
+        }
+    }
+
+    pub fn scan_mode_e(samples: &[(i16, i16)], mut active: impl FnMut() -> bool) -> Status {
+        let mut scanner = ModeEInfo::default();
+        for block in samples.chunks(64) {
+            if !active() {
+                break;
+            }
+            for &(i, q) in block {
+                scanner.push(i, q);
+            }
+        }
+        scanner.status()
     }
 
     type StringLabel = heapless::String<24>;

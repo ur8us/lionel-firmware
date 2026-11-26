@@ -7,9 +7,10 @@
 //! correlations it is low-pass filtered to ±4.5 kHz and decimated by 4 (12 kHz),
 //! like Dream's "10 kHz Hilbert filter" path.
 
-use super::super::dsp::fir::{FirDecimator, lowpass};
+use crate::dsp::{fir::FirDecimator, sqrt};
 use crate::params::RobustnessMode;
 use crate::{Cplx, Real};
+use super::SampleRate;
 use alloc::collections::VecDeque;
 use alloc::{
     borrow::ToOwned,
@@ -93,6 +94,7 @@ pub struct TimeSync {
     mode: RobustnessMode,
     fft_len: usize,
     sym_len: usize,
+    rate_divisor: usize,
 
     // Full-rate sample buffer; buf[i] has absolute index buf_base + i.
     buf: Vec<Cplx>,
@@ -103,7 +105,6 @@ pub struct TimeSync {
     lpf_delay: Real,
     dec: Vec<Cplx>,
     dec_base: i64,
-    dec_scratch: Vec<Cplx>,
     next_eval: i64,
     /// Full-rate absolute index that decimated index 0 corresponds to.
     dec_origin: i64,
@@ -136,36 +137,49 @@ pub struct TimeSync {
     lambda_co_av: Real,
     ma: VecDeque<Real>,
     ma_len: usize,
+    ma_sum: Real,
     maxdet: VecDeque<(Real, i64)>,
     maxdet_len: usize,
+    maxdet_start: Option<i64>,
     init_cnt: usize,
     outliers: usize,
     outlier_sum: Real,
     first_timing: bool,
 
     // Output timing.
+    // Keep the fractional phase relative to buf_base. Absolute f32 sample
+    // indices lose single-sample resolution over a long reception.
     next_start: Option<Real>,
     last_start: Option<i64>,
 }
 
 impl TimeSync {
     pub fn new(mode: RobustnessMode) -> Self {
+        Self::at_rate(mode, SampleRate::default())
+    }
+
+    pub fn at_rate(mode: RobustnessMode, rate: SampleRate) -> Self {
         // Pass ±4.5 kHz, stop from 7.5 kHz (aliases of 7.5–12 kHz land outside ±4.5 kHz
         // after decimation to 12 kHz).
-        let taps = lowpass(97, 6000.0 / 48000.0, 60.0);
-        let lpf = FirDecimator::new(taps, DEC);
+        let rate_divisor = rate.divisor();
+        let lpf = FirDecimator::lowpass(
+            96 / rate_divisor + 1,
+            6000.0 / rate.hz() as Real,
+            60.0,
+            DEC / rate_divisor,
+        );
         let lpf_delay = lpf.delay();
         let mut s = Self {
             mode,
-            fft_len: mode.fft_size(),
-            sym_len: mode.symbol_len(),
+            fft_len: mode.fft_size() / rate_divisor,
+            sym_len: mode.symbol_len() / rate_divisor,
+            rate_divisor,
             buf: Vec::new(),
             buf_base: 0,
             lpf,
             lpf_delay,
             dec: Vec::new(),
             dec_base: 0,
-            dec_scratch: Vec::new(),
             next_eval: 0,
             dec_origin: 0,
             dec_active: false,
@@ -194,8 +208,10 @@ impl TimeSync {
             lambda_co_av: 1.0,
             ma: VecDeque::new(),
             ma_len: 0,
+            ma_sum: 0.0,
             maxdet: VecDeque::new(),
             maxdet_len: 0,
+            maxdet_start: None,
             init_cnt: 0,
             outliers: OUTLIERS_BEFORE_RESET,
             outlier_sum: 0.0,
@@ -215,8 +231,8 @@ impl TimeSync {
     /// the sample history.
     pub fn configure(&mut self, mode: RobustnessMode) {
         self.mode = mode;
-        self.fft_len = mode.fft_size();
-        self.sym_len = mode.symbol_len();
+        self.fft_len = mode.fft_size() / self.rate_divisor;
+        self.sym_len = mode.symbol_len() / self.rate_divisor;
         let g = geom(mode);
         let rm_len = RM_BLOCKS * g.ts / STEP;
         if rm_len != self.rm_len {
@@ -230,7 +246,9 @@ impl TimeSync {
         self.corr_av_idx = 0;
         self.lambda_co_av = 1.0;
         self.ma.clear();
+        self.ma_sum = 0.0;
         self.maxdet.clear();
+        self.maxdet_start = None;
         self.init_cnt = self.maxdet_len;
         self.outliers = OUTLIERS_BEFORE_RESET;
         self.outlier_sum = 0.0;
@@ -276,11 +294,11 @@ impl TimeSync {
         self.next_start.is_some()
     }
 
-    /// Apply a timing correction (in samples) from the tracking unit: positive moves
+    /// Apply a timing correction (in 48 kHz sample units) from the tracking unit: positive moves
     /// the FFT window later.
     pub fn adjust(&mut self, delta: i64) {
         if let Some(s) = self.next_start.as_mut() {
-            *s += delta as Real;
+            *s += delta as Real / self.rate_divisor as Real;
         }
     }
 
@@ -304,9 +322,7 @@ impl TimeSync {
                 self.dec_active = true;
             }
             self.buf.extend_from_slice(samples);
-            self.dec_scratch.clear();
-            self.lpf.process(samples, &mut self.dec_scratch);
-            self.dec.extend_from_slice(&self.dec_scratch);
+            self.lpf.process(samples, &mut self.dec);
             self.evaluate(&mut events);
         } else {
             self.dec_active = false;
@@ -356,10 +372,14 @@ impl TimeSync {
                     }
                 }
                 let p = power[m].max(0.0);
-                let magnitude = correlation[m].norm();
+                let magnitude = sqrt(correlation[m].norm_sqr());
                 // ML timing metric (Dream) and the normalised correlation coefficient.
-                metric[m] = magnitude - 0.5 * p;
-                rho[m] = if p > 0.0 { 2.0 * magnitude / p } else { 0.0 };
+                if self.timing_acq && m == sel {
+                    metric[m] = magnitude - 0.5 * p;
+                }
+                if self.mode_acq && p > 0.0 {
+                    rho[m] = 2.0 * magnitude / p;
+                }
             }
             previous = Some(t);
 
@@ -476,28 +496,32 @@ impl TimeSync {
             };
         }
         // Moving average over one guard interval ("energy" in the guard).
-        self.ma.push_back(avg);
-        while self.ma.len() > self.ma_len {
-            self.ma.pop_front();
+        if self.ma.len() == self.ma_len {
+            self.ma_sum -= self.ma.pop_front().unwrap();
         }
-        let ma = self.ma.iter().sum::<Real>() / self.ma.len() as Real;
-        self.maxdet.push_back((ma, pos));
-        while self.maxdet.len() > self.maxdet_len {
+        self.ma.push_back(avg);
+        self.ma_sum += avg;
+        if self.corr_av_idx == 0 {
+            self.ma_sum = self.ma.iter().sum();
+        }
+        let ma = self.ma_sum / self.ma.len() as Real;
+        // A newer value at least as large as an older one will outlive it.
+        // Keep only candidates for the sliding maximum, preferring the
+        // latest position on ties as the full-window search did.
+        let span = (self.maxdet_len - 1) as i64 * STEP as i64;
+        while self.maxdet.front().is_some_and(|&(_, at)| at < pos - span) {
             self.maxdet.pop_front();
         }
-        if self.maxdet.len() < self.maxdet_len {
-            return;
+        while self.maxdet.back().is_some_and(|&(v, _)| v.total_cmp(&ma).is_le()) {
+            self.maxdet.pop_back();
         }
-        let (imax, _) = self
-            .maxdet
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
-            .expect("non-empty");
-        let center = (self.maxdet_len - 1) / 2;
-        if imax == center {
-            let tpos = self.maxdet[center].1;
-            let candidate = (self.dec_origin + tpos * DEC as i64) as Real - self.lpf_delay;
+        self.maxdet.push_back((ma, pos));
+        let start = *self.maxdet_start.get_or_insert(pos);
+        let centre = pos - self.maxdet_len as i64 / 2 * STEP as i64;
+        if pos - start >= span && self.maxdet[0].1 == centre {
+            let decim = (DEC / self.rate_divisor) as i64;
+            let candidate = (self.dec_origin + centre * decim - self.buf_base) as Real
+                - self.lpf_delay;
             self.timing_candidate(candidate);
         }
     }
@@ -515,7 +539,7 @@ impl TimeSync {
         if e >= ts / 2.0 {
             e -= ts;
         }
-        if e.abs() < TIMING_BOUND {
+        if e.abs() * (self.rate_divisor as Real) < TIMING_BOUND {
             self.next_start = Some(cur + (1.0 - LAMBDA_START) * e);
             self.outliers = 0;
             self.outlier_sum = 0.0;
@@ -536,8 +560,8 @@ impl TimeSync {
     fn align_to_future(&self, mut s: Real) -> Real {
         let ts = self.sym_len as Real;
         let earliest = match self.last_start {
-            Some(l) => (l + self.sym_len as i64) as Real - ts / 2.0,
-            None => self.buf_base as Real,
+            Some(l) => (l - self.buf_base + self.sym_len as i64) as Real - ts / 2.0,
+            None => 0.0,
         };
         while s < earliest {
             s += ts;
@@ -548,8 +572,8 @@ impl TimeSync {
     /// Next FFT window, if timing is known and enough samples are buffered.
     pub fn next_window(&mut self) -> Option<SymbolWindow> {
         let s = self.next_start?;
-        let start = s.round() as i64;
-        let rel = start - self.buf_base;
+        let rel = s.round() as i64;
+        let start = self.buf_base + rel;
         if rel < 0 {
             // Timing moved behind the data we kept; skip ahead one symbol.
             self.next_start = Some(s + self.sym_len as Real);
@@ -575,11 +599,12 @@ impl TimeSync {
             let d = keep_from - self.sym_len;
             self.buf.drain(..d);
             self.buf_base += d as i64;
+            self.next_start = Some(s + self.sym_len as Real - d as Real);
         }
         Some(SymbolWindow {
             samples,
-            start,
-            shift,
+            start: start * self.rate_divisor as i64,
+            shift: shift * self.rate_divisor as i64,
             guard_corr,
             power,
         })
@@ -621,7 +646,7 @@ impl TimeSync {
                 }
             }
             previous = Some(first);
-            let rho = if power > 0.0 { 2.0 * correlation.norm() / power } else { 0.0 };
+            let rho = if power > 0.0 { 2.0 * sqrt(correlation.norm_sqr()) / power } else { 0.0 };
             best = Some(best.map_or(rho, |b: Real| b.max(rho)));
         }
         best

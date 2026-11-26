@@ -230,12 +230,13 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
 
     let message = match panel.scan_stage {
         ScanStage::Capturing => "Capturing 4 seconds of I/Q",
+        ScanStage::Decoding if mode == 'E' => "Searching live I/Q for FAC and SDC",
         ScanStage::Decoding => "Decoding recorded FAC and SDC",
         ScanStage::NoMemory => "Insufficient PSRAM for scan",
         ScanStage::CaptureInterrupted => "I/Q interrupted. Rescan to retry",
         ScanStage::Complete if status.digital.fac == 0 => "No valid DRM FAC received",
         ScanStage::Complete if status.digital.sdc == 0 => "FAC received. No valid SDC",
-        ScanStage::Complete if status.lock != Lock::Locked => "Partial result from recording",
+        ScanStage::Complete if status.lock != Lock::Locked => "Partial station information",
         ScanStage::Complete => "Scan complete",
     };
     if panel.scan_stage == ScanStage::Complete {

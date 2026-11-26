@@ -124,6 +124,7 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
+    decode_payload: bool,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
 }
@@ -151,6 +152,7 @@ impl Default for FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
+            decode_payload: true,
             multiplex: None,
             msc: None,
         }
@@ -193,6 +195,10 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
 }
 
 impl FrameDecoder {
+    pub fn for_metadata() -> Self {
+        Self { decode_payload: false, ..Self::default() }
+    }
+
     pub fn reset(&mut self) {
         self.symbol = None;
         self.filled = 0;
@@ -330,7 +336,7 @@ impl FrameDecoder {
                 let (_, decoder) = self.sdc_decoder.as_mut().unwrap();
                 decoder.decode(&self.sdc_cells, &mut self.bits);
                 self.sdc = ModeESdc::parse(&self.bits);
-                if let Some(sdc) = &self.sdc {
+                if self.decode_payload && let Some(sdc) = &self.sdc {
                     for entity in sdc::parse_sdc(&sdc.data) {
                         if let EntityBody::Multiplex(mux) = entity.body
                             && !entity.version
