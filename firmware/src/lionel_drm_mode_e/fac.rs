@@ -160,8 +160,12 @@ impl Default for FrameDecoder {
 }
 
 fn phasor(phase: i32) -> Cplx {
-    let angle = (phase & 1023) as f32 * (core::f32::consts::TAU / 1024.0);
-    Cplx::new(libm::cosf(angle), libm::sinf(angle))
+    use crate::dsp_tables::SINE;
+    let index = (phase & 1023) as usize;
+    Cplx::new(
+        f32::from(SINE[(index + 256) & 1023]) * (1.0 / 32768.0),
+        f32::from(SINE[index]) * (1.0 / 32768.0),
+    )
 }
 
 fn bin(bins: &[Cplx; N], index: i32) -> Cplx {

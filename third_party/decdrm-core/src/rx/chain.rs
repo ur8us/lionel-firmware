@@ -324,7 +324,9 @@ impl SymbolChain {
             let mut cells = Vec::new();
             for (samples, shift, symbol) in &self.recent {
                 self.ofdm.demodulate(samples, &mut cells);
-                let _ = self.chanest.process(&cells, *symbol, *shift);
+                if let Some(eq) = self.chanest.process(&cells, *symbol, *shift) {
+                    self.chanest.recycle(eq);
+                }
             }
             track_reset(&mut self.chanest);
             // Timing tracking starts after the replay: its corrections during the
@@ -376,7 +378,9 @@ impl SymbolChain {
         }
     }
 
-    pub fn process(&mut self, win: &SymbolWindow) -> ChainOutput {
+    pub fn process(
+        &mut self, win: &SymbolWindow, metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) -> ChainOutput {
         let mut out = ChainOutput {
             freq_delta_hz: 0.0,
             timing_adjust: 0,
@@ -431,7 +435,8 @@ impl SymbolChain {
         let Some(eq) = eq else { return out };
         // The embedded receiver only needs decoded cells and channel metrics.
         // Desktop history and constellation plots are outside the real-time path.
-        self.demap(&eq.cells, eq.symbol, &mut out.events);
+        self.demap(&eq.cells, eq.symbol, &mut out.events, metrics);
+        self.chanest.recycle(eq);
         out
     }
 
@@ -523,7 +528,13 @@ impl SymbolChain {
         v
     }
 
-    fn demap(&mut self, cells: &[EqCell], s: usize, events: &mut Vec<ChainEvent>) {
+    fn demap(
+        &mut self,
+        cells: &[EqCell],
+        s: usize,
+        events: &mut Vec<ChainEvent>,
+        mut metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) {
         let map = Rc::clone(&self.map);
         let ns = map.symbols_per_frame;
 
@@ -643,7 +654,7 @@ impl SymbolChain {
                                 kmin: map.kmin,
                             });
                         } else {
-                            if let Some(m) = self.decode_msc(&frame) {
+                            if let Some(m) = self.decode_msc(&frame, metrics.as_deref_mut()) {
                                 events.push(ChainEvent::Msc(m));
                             }
                             frame.clear();
@@ -743,9 +754,11 @@ impl SymbolChain {
         }
     }
 
-    fn decode_msc(&mut self, frame: &[EqCell]) -> Option<MscFrame> {
+    fn decode_msc(
+        &mut self, frame: &[EqCell], metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) -> Option<MscFrame> {
         let gap = core::mem::replace(&mut self.msc_gap, false);
-        self.msc.as_mut()?.decode(frame, gap)
+        self.msc.as_mut()?.decode_with_metrics(frame, gap, metrics)
     }
 }
 

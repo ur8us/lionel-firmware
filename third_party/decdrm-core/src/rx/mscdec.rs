@@ -76,6 +76,12 @@ impl MscDecoder {
     /// Decode the next multiplex frame from its cells; `gap`: frames were lost before
     /// it, so the deinterleaver starts afresh. `None` while it fills.
     pub fn decode(&mut self, frame: &[EqCell], gap: bool) -> Option<MscFrame> {
+        self.decode_with_metrics(frame, gap, None)
+    }
+
+    pub fn decode_with_metrics(
+        &mut self, frame: &[EqCell], gap: bool, metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) -> Option<MscFrame> {
         if frame.len() != self.cells {
             return None;
         }
@@ -93,7 +99,12 @@ impl MscDecoder {
             return None;
         }
         let mut bits = Vec::new();
-        let info = self.dec.decode(cells, &mut bits);
+        let count = self.dec.params().mapping.coded_bits_per_level(cells.len());
+        let info = if let Some(metrics) = metrics.and_then(|metrics| metrics.get_mut(..count)) {
+            self.dec.decode_with_metrics(cells, &mut bits, metrics)
+        } else {
+            self.dec.decode(cells, &mut bits)
+        };
         let p = self.dec.params();
         let (vspp_len, hpp_bits) = (p.bits_vspp, p.bits_hpp);
         let (vspp, rest) = if vspp_len == 0 {

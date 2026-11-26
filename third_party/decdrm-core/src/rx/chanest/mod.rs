@@ -91,10 +91,13 @@ pub struct ChannelEstimator {
     cum_shift: i64,
     init_cnt: usize,
     grid: Vec<Cplx>,
+    channel_buffer: Vec<Cplx>,
+    cell_buffer: Vec<EqCell>,
     // Frequency Wiener.
     fw_len: usize,
     fw_layout: Vec<(usize, usize)>,
     fw_taps: Vec<Cplx>,
+    fw_params: Option<(Real, Real, Real)>,
     // SNR estimation.
     snr_estimate: Real,
     snr_init_cnt: usize,
@@ -177,9 +180,12 @@ impl ChannelEstimator {
             cum_shift: 0,
             init_cnt: delay,
             grid: vec![Cplx::new(0.0, 0.0); num_pil],
+            channel_buffer: Vec::new(),
+            cell_buffer: Vec::new(),
             fw_len,
             fw_layout,
             fw_taps: vec![Cplx::new(0.0, 0.0); fw_rows * fw_len],
+            fw_params: None,
             snr_estimate: 10f32.powf(INIT_SNR_ESTIM_DB / 10.0),
             snr_init_cnt: 5 * ns,
             snr_init_phase: true,
@@ -250,6 +256,14 @@ impl ChannelEstimator {
     }
 
     fn update_freq_wiener(&mut self, snr: Real, len_ratio: Real, offs_ratio: Real) {
+        // SNR updates at frame cadence. The delay tracker reports integer
+        // bins, so adjacent symbols often use identical Wiener taps.
+        let snr = snr.max(1.0);
+        let params = (snr, len_ratio, offs_ratio);
+        if self.fw_params == Some(params) {
+            return;
+        }
+        self.fw_params = Some(params);
         let l = self.fw_len;
         let x = self.x;
         let n_filters = self.fw_taps.len() / l;
@@ -260,7 +274,7 @@ impl ChannelEstimator {
             .map(|lag| Cplx::from_polar(1.0, PI * lag as Real * (len_ratio + 2.0 * offs_ratio)))
             .collect();
         let mut rpp: Vec<Real> = correlation.iter().step_by(x).copied().collect();
-        rpp[0] += 1.0 / snr.max(1.0);
+        rpp[0] += 1.0 / snr;
         let solver = Levinson::new(&rpp);
         let mut rhp = vec![0.0; l];
         let mut weights = vec![0.0; l];
@@ -282,10 +296,14 @@ impl ChannelEstimator {
     pub fn process(&mut self, sym: &[Cplx], s: usize, shift: i64) -> Option<EqSymbol> {
         let map = Rc::clone(&self.map);
         self.cum_shift += shift;
-        self.hist.push_back((sym.to_vec(), s, self.cum_shift));
-        if self.hist.len() > self.tw.delay + 1 {
-            self.hist.pop_front();
-        }
+        let mut current = if self.hist.len() > self.tw.delay {
+            self.hist.pop_front().unwrap().0
+        } else {
+            Vec::new()
+        };
+        current.clear();
+        current.extend_from_slice(sym);
+        self.hist.push_back((current, s, self.cum_shift));
         let out_cum = self.hist.front().map(|h| h.2).unwrap_or(self.cum_shift);
 
         let snr_pil = self.snr_estimate * self.snr_pil_corr;
@@ -313,7 +331,8 @@ impl ChannelEstimator {
         );
 
         // Frequency interpolation.
-        let mut chan = vec![Cplx::new(0.0, 0.0); self.n_car];
+        let mut chan = core::mem::take(&mut self.channel_buffer);
+        chan.resize(self.n_car, Cplx::new(0.0, 0.0));
         for (h, &(offset, row)) in chan.iter_mut().zip(&self.fw_layout) {
             let mut acc = Cplx::new(0.0, 0.0);
             let taps = &self.fw_taps[row..row + self.fw_len];
@@ -327,7 +346,9 @@ impl ChannelEstimator {
         // Equalise the delayed symbol.
         let (data, out_s, cum_shift) = self.hist.front().expect("history filled");
         let (out_s, cum_shift) = (*out_s, *cum_shift);
-        let cells: Vec<EqCell> = data
+        let mut cells = core::mem::take(&mut self.cell_buffer);
+        cells.clear();
+        cells.extend(data
             .iter()
             .zip(&chan)
             .map(|(r, h)| {
@@ -343,8 +364,7 @@ impl ChannelEstimator {
                         chan: 0.0,
                     }
                 }
-            })
-            .collect();
+            }));
 
         self.update_quality(&map, &cells, out_s);
         Some(EqSymbol {
@@ -353,6 +373,11 @@ impl ChannelEstimator {
             chan,
             cum_shift,
         })
+    }
+
+    pub(crate) fn recycle(&mut self, symbol: EqSymbol) {
+        self.channel_buffer = symbol.chan;
+        self.cell_buffer = symbol.cells;
     }
 
     fn update_quality(&mut self, map: &CellMap, cells: &[EqCell], s: usize) {

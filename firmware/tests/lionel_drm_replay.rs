@@ -175,7 +175,7 @@ fn journaline_navigation_keeps_audio_decoding() {
 #[ignore = "requires the owner's external I/Q recordings"]
 fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {
     use astra918_firmware::lionel_drm::receiver::HfSampleRate;
-    use decdrm_embedded_core::{Cplx, dsp::fir::FirDecimator};
+    use decdrm_embedded_core::{Cplx, dsp::fir::FirDecimator, fec::BitMetric};
     let root = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
     for (name, label, codec, audio_rate) in [
         ("Magnifico-Pegica-ModeB-IQ.wav", "Magnifico -", "AAC", 24_000),
@@ -189,6 +189,8 @@ fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {
             let mut filter = FirDecimator::lowpass(97, 9000.0 / 48_000.0, 80.0, 2);
             let mut decimated = Vec::with_capacity(32);
             let mut complex = [Cplx::default(); 64];
+            let mut metrics = (rate == HfSampleRate::Hz24000)
+                .then(|| vec![BitMetric::ERASURE; 2 * 2959]);
             let mut metadata_before_payload = false;
             for _ in 0..(8 * 750) {
                 input.read_exact(&mut captured).unwrap();
@@ -208,7 +210,8 @@ fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {
                 } else {
                     &normalized[..]
                 };
-                decoder.push(normalized, |_, _, _, _| panic!("receive-only audio callback"));
+                decoder.push_with_metrics(normalized, metrics.as_deref_mut(),
+                    |_, _, _, _| panic!("receive-only audio callback"));
                 let (fac, sdc, msc) = decoder.services.stage();
                 metadata_before_payload |= fac && sdc && !msc;
             }

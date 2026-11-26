@@ -106,6 +106,9 @@ pub struct TimeSync {
     dec: Vec<Cplx>,
     dec_base: i64,
     next_eval: i64,
+    guard_evaluated_at: Option<i64>,
+    guard_sum: [Cplx; 4],
+    guard_power: [Real; 4],
     /// Full-rate absolute index that decimated index 0 corresponds to.
     dec_origin: i64,
     dec_active: bool,
@@ -181,6 +184,9 @@ impl TimeSync {
             dec: Vec::new(),
             dec_base: 0,
             next_eval: 0,
+            guard_evaluated_at: None,
+            guard_sum: [Cplx::new(0.0, 0.0); 4],
+            guard_power: [0.0; 4],
             dec_origin: 0,
             dec_active: false,
             mode_acq: true,
@@ -233,6 +239,7 @@ impl TimeSync {
         self.mode = mode;
         self.fft_len = mode.fft_size() / self.rate_divisor;
         self.sym_len = mode.symbol_len() / self.rate_divisor;
+        self.guard_evaluated_at = None;
         let g = geom(mode);
         let rm_len = RM_BLOCKS * g.ts / STEP;
         if rm_len != self.rm_len {
@@ -318,6 +325,7 @@ impl TimeSync {
                 self.dec.clear();
                 self.dec_base = 0;
                 self.next_eval = 0;
+                self.guard_evaluated_at = None;
                 self.dec_origin = self.input_position();
                 self.dec_active = true;
             }
@@ -339,9 +347,9 @@ impl TimeSync {
         if self.next_eval < self.dec_base {
             self.next_eval = self.dec_base;
         }
-        let mut previous = None;
-        let mut correlation = [Cplx::new(0.0, 0.0); 4];
-        let mut power = [0.0; 4];
+        let mut previous = self.guard_evaluated_at;
+        let mut correlation = self.guard_sum;
+        let mut power = self.guard_power;
         while self.next_eval + span as i64 <= dec_end {
             let t = (self.next_eval - self.dec_base) as usize;
             let mut metric = [0.0; 4];
@@ -355,7 +363,13 @@ impl TimeSync {
                     let b = self.dec[index + g.nu];
                     (a * b.conj(), a.norm_sqr() + b.norm_sqr())
                 };
-                if let Some(old) = previous {
+                // Carry the rolling sums across I/Q block boundaries.
+                // Refresh periodically so accumulated float error stays bounded.
+                let old = previous.filter(|&at| {
+                    at >= self.dec_base && self.next_eval % (64 * STEP as i64) != 0
+                });
+                if let Some(old) = old {
+                    let old = (old - self.dec_base) as usize;
                     for i in old..t {
                         let (leaving, leaving_power) = sample(i);
                         let (entering, entering_power) = sample(i + g.g);
@@ -363,8 +377,8 @@ impl TimeSync {
                         power[m] += entering_power - leaving_power;
                     }
                 } else {
-                    // Recompute the first window of each input batch to keep
-                    // numerical error from accumulating across a long stream.
+                    correlation[m] = Cplx::new(0.0, 0.0);
+                    power[m] = 0.0;
                     for i in t..t + g.g {
                         let (c, p) = sample(i);
                         correlation[m] += c;
@@ -381,7 +395,7 @@ impl TimeSync {
                     rho[m] = 2.0 * magnitude / p;
                 }
             }
-            previous = Some(t);
+            previous = Some(self.next_eval);
 
             if self.mode_acq {
                 // Mode detection uses the normalised coefficient: the ML metric also
@@ -421,8 +435,12 @@ impl TimeSync {
             }
             self.next_eval += STEP as i64;
         }
-        // Drop decimated samples that are no longer needed.
-        let drop = (self.next_eval - self.dec_base).max(0) as usize;
+        self.guard_evaluated_at = previous;
+        self.guard_sum = correlation;
+        self.guard_power = power;
+        // Retain the last window's start for the next rolling update.
+        let keep = previous.unwrap_or(self.next_eval);
+        let drop = (keep - self.dec_base).max(0) as usize;
         let drop = drop.min(self.dec.len());
         if drop > 4096 {
             self.dec.drain(..drop);

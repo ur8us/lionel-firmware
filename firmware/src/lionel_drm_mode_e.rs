@@ -21,17 +21,9 @@ const ZERO: Cplx = Cplx::new(0.0, 0.0);
 // Symmetric Kaiser-windowed half-band FIR (35 taps, beta 5), following the
 // CMX918's 100 kHz channel filter. Ripple is under ±0.02 dB to 48 kHz.
 // The image band starts at 72 kHz and is rejected by at least 54 dB here.
-const HALF_BAND: [f32; 9] = [
-    6.873_788e-4,
-    -2.292_990_6e-3,
-    5.260_160_3e-3,
-    -1.021_600_2e-2,
-    1.810_137_6e-2,
-    -3.067_045_6e-2,
-    5.227_921e-2,
-    -9.892_69e-2,
-    3.158_575_6e-1,
-];
+// Q15 taps on the occupied half-band phases. The sum of absolute taps,
+// including the centre, is below 2, so full-scale samples fit in i32.
+const HALF_BAND: [i32; 9] = [23, -75, 172, -335, 593, -1005, 1713, -3242, 10350];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -44,7 +36,7 @@ pub struct Timing {
 }
 
 pub struct Frontend {
-    fir: [Cplx; FILTER_TAPS * 2],
+    fir: [(i16, i16); FILTER_TAPS * 2],
     fir_head: usize,
     half: bool,
     ring: [Cplx; SYMBOL],
@@ -63,7 +55,7 @@ pub struct Frontend {
 impl Default for Frontend {
     fn default() -> Self {
         Self {
-            fir: [ZERO; FILTER_TAPS * 2],
+            fir: [(0, 0); FILTER_TAPS * 2],
             fir_head: 0,
             half: false,
             ring: [ZERO; SYMBOL],
@@ -83,7 +75,7 @@ impl Default for Frontend {
 
 impl Frontend {
     pub fn reset(&mut self) {
-        self.fir.fill(ZERO);
+        self.fir.fill((0, 0));
         self.fir_head = 0;
         self.half = false;
         self.ring.fill(ZERO);
@@ -104,9 +96,8 @@ impl Frontend {
     /// tracker. Frame identity, sample-clock tracking and integer CFO are
     /// outside this timing trial.
     pub fn push(&mut self, i: i16, q: i16) -> bool {
-        let value = Cplx::new(f32::from(i) / 32768.0, f32::from(q) / 32768.0);
-        self.fir[self.fir_head] = value;
-        self.fir[self.fir_head + FILTER_TAPS] = value;
+        self.fir[self.fir_head] = (i, q);
+        self.fir[self.fir_head + FILTER_TAPS] = (i, q);
         self.fir_head += 1;
         if self.fir_head == FILTER_TAPS {
             self.fir_head = 0;
@@ -116,11 +107,17 @@ impl Frontend {
             return false;
         }
         let samples = &self.fir[self.fir_head..][..FILTER_TAPS];
-        let mut filtered = samples[FILTER_TAPS / 2] * 0.5;
+        let (i, q) = samples[FILTER_TAPS / 2];
+        let mut sum_i = i32::from(i) * 16384;
+        let mut sum_q = i32::from(q) * 16384;
         for (tap, &gain) in HALF_BAND.iter().enumerate() {
-            filtered += (samples[2 * tap] + samples[FILTER_TAPS - 1 - 2 * tap]) * gain;
+            let (left_i, left_q) = samples[2 * tap];
+            let (right_i, right_q) = samples[FILTER_TAPS - 1 - 2 * tap];
+            sum_i += (i32::from(left_i) + i32::from(right_i)) * gain;
+            sum_q += (i32::from(left_q) + i32::from(right_q)) * gain;
         }
-        self.push_decimated(filtered)
+        const Q30: f32 = 1.0 / (1 << 30) as f32;
+        self.push_decimated(Cplx::new(sum_i as f32 * Q30, sum_q as f32 * Q30))
     }
 
     fn push_decimated(&mut self, sample: Cplx) -> bool {

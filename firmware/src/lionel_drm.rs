@@ -533,9 +533,18 @@ pub mod receiver {
         pub fn push(
             &mut self,
             input: &[f32],
+            audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
+        ) {
+            self.push_with_metrics(input, None, audio);
+        }
+
+        pub fn push_with_metrics(
+            &mut self,
+            input: &[f32],
+            metrics: Option<&mut [decdrm_embedded_core::fec::BitMetric]>,
             mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
-            for event in self.rx.push(input) {
+            for event in self.rx.push_with_metrics(input, metrics) {
                 match event {
                     ReceiverEvent::Fac(fac) => {
                         self.services.update_fac(&fac);

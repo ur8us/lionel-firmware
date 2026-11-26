@@ -472,15 +472,24 @@ impl Receiver {
     /// Feed interleaved samples (any number of frames) at the configured rate and return the
     /// events produced.
     pub fn push(&mut self, interleaved: &[f32]) -> Vec<ReceiverEvent> {
+        self.push_with_metrics(interleaved, None)
+    }
+
+    /// Supply reusable storage for the MSC soft decisions when available.
+    pub fn push_with_metrics(
+        &mut self,
+        interleaved: &[f32],
+        mut metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) -> Vec<ReceiverEvent> {
         let ch = self.cfg.channels.max(1);
         // Small chunks keep the feedback loops responsive.
         for chunk in interleaved.chunks(512 * ch) {
-            self.push_chunk(chunk);
+            self.push_chunk(chunk, metrics.as_deref_mut());
         }
         core::mem::take(&mut self.events)
     }
 
-    fn push_chunk(&mut self, chunk: &[f32]) {
+    fn push_chunk(&mut self, chunk: &[f32], metrics: Option<&mut [crate::fec::BitMetric]>) {
         self.samples_in += (chunk.len() / self.cfg.channels.max(1)) as u64;
         self.conv.clear();
         self.input.process(chunk, &mut self.conv);
@@ -524,10 +533,10 @@ impl Receiver {
                 self.loud_samples = 0;
                 self.status.inverted = a.inverted;
                 let mut pending = core::mem::take(&mut self.pending);
-                self.feed_baseband(pending.make_contiguous());
+                self.feed_baseband(pending.make_contiguous(), metrics);
             }
         } else {
-            self.feed_baseband(&samples);
+            self.feed_baseband(&samples, metrics);
         }
         if self.acq_power.is_some()
             && self.loud_samples as Real >= ACQ_POWER_JUMP_S * crate::real(self.cfg.sample_rate.hz())
@@ -546,7 +555,7 @@ impl Receiver {
     }
 
     /// Mix to baseband and run time sync and the symbol chain.
-    fn feed_baseband(&mut self, samples: &[Cplx]) {
+    fn feed_baseband(&mut self, samples: &[Cplx], mut metrics: Option<&mut [crate::fec::BitMetric]>) {
         // Process in pieces so frequency corrections take effect quickly.
         for piece in samples.chunks(256) {
             self.mixed.clear();
@@ -574,7 +583,7 @@ impl Receiver {
             }
             self.mixed = mixed;
             while let Some(win) = self.timesync.next_window() {
-                self.process_window(win);
+                self.process_window(win, metrics.as_deref_mut());
                 if self.acq.is_some() {
                     // A restart happened inside; drop the rest of this block.
                     return;
@@ -584,7 +593,11 @@ impl Receiver {
         }
     }
 
-    fn process_window(&mut self, win: timesync::SymbolWindow) {
+    fn process_window(
+        &mut self,
+        win: timesync::SymbolWindow,
+        metrics: Option<&mut [crate::fec::BitMetric]>,
+    ) {
         if self.chain.is_none() {
             let so = SpectrumOccupancy::SO_3;
             self.chain = SymbolChain::new(self.mode, so, &self.cfg);
@@ -604,7 +617,7 @@ impl Receiver {
         let Some(chain) = self.chain.as_mut() else {
             return;
         };
-        let out = chain.process(&win);
+        let out = chain.process(&win, metrics);
         // The time-pilot monitor alone misfires on harsh channels (mode D on channels
         // 5/6); a good FAC CRC proves the alignment, so a failed one must confirm it.
         if out.alignment_lost && self.state == RxState::Locked && self.bad_facs >= 1 {

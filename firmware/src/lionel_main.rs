@@ -573,7 +573,7 @@ fn decoder_core() -> ! {
         let command = DECODER_COMMAND.load(Ordering::Acquire);
         if let Some(kind) = DecoderKind::from_code(command & DECODER_MASK) {
             let needs_workspace = kind.slot_period_us().is_some()
-                || kind.is_freedv() || kind == DecoderKind::DrmVhf;
+                || kind.is_freedv() || matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf);
             if !needs_workspace {
                 decode_selection(&mut [], command, kind);
                 continue;
@@ -592,7 +592,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     #[cfg(feature = "drm-hf")]
     if kind.uses_drm_iq() {
         match kind {
-            DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND),
+            DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND, workspace),
             DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
                 command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
             ),
@@ -2237,9 +2237,8 @@ async fn engine_task(mut capture: capture::Capture) {
         if stream_settings.is_some() && let Some(capture_mode) = drm_capture() {
             let generation = DECODER_COMMAND.load(Ordering::Acquire);
             if !lionel_drm_runtime::accepting_iq(generation) {
-                // Core 1 already owns the snapshot in PSRAM. Until a user
-                // requests another scan, let the DMA overwrite its scratch
-                // ring without polling the stale cursor or flagging an overrun.
+                // The decoder is starting or has completed a scan. Let DMA
+                // overwrite its scratch ring without advancing a stale cursor.
                 parked_scan = true;
                 continue;
             }

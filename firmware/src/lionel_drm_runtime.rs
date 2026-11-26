@@ -14,6 +14,7 @@ use core::{
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use linked_list_allocator::Heap;
+use decdrm_embedded_core::fec::BitMetric;
 
 struct Storage {
     fast: Heap,
@@ -21,7 +22,7 @@ struct Storage {
     bulk_base: usize,
 }
 
-// Small decoder allocations. Large Mode E metrics borrow the same linker
+// Small decoder allocations. DRM soft metrics borrow the same linker
 // workspace as the timed decoders.
 const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") {
     80 * 1024
@@ -87,13 +88,13 @@ pub fn init(base: usize, bytes: u32) {
     critical_section::with(|cs| unsafe {
         let fast = (&raw mut FAST_HEAP).cast::<u8>();
         let mut heap = HEAP.0.borrow_ref_mut(cs);
-        // All DRM modes share one PSRAM ring. It absorbs acquisition bursts
-        // and leaves the internal heap available for FFT and tracking data.
-        let heap_base = base + IQ_BYTES;
-        heap.fast.init(fast, FAST_HEAP_BYTES);
+        // All capture profiles use the SRAM ring. HF and brief info scans
+        // can spill into a larger PSRAM ring during a decoding burst.
+        let heap_base = base + SPILL_BYTES;
+        heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
         heap.bulk_base = heap_base;
-        heap.bulk.init(heap_base as *mut u8, bytes as usize - IQ_BYTES);
-        IQ_BASE.store(base, Ordering::Release);
+        heap.bulk.init(heap_base as *mut u8, bytes as usize - SPILL_BYTES);
+        SPILL_BASE.store(base, Ordering::Release);
     });
     defmt::info!("DRM PSRAM heap at {:x}", base);
 }
@@ -102,6 +103,7 @@ pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;
 pub const HF_RATE: HfSampleRate = HfSampleRate::Hz24000;
 pub const HF_BANDWIDTH: u32 = 10_000;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Iq {
     pub generation: u32,
@@ -109,45 +111,89 @@ pub struct Iq {
     pub samples: [(i16, i16); 64],
 }
 
-const IQ_BLOCKS: usize = 2048;
+const IQ_BLOCKS: usize = 128;
+const SPILL_BLOCKS: usize = 2048;
 const IQ_BYTES: usize = IQ_BLOCKS * core::mem::size_of::<Iq>();
-const _: () = assert!(IQ_BYTES < MIN_PSRAM_BYTES as usize);
+const SPILL_BYTES: usize = SPILL_BLOCKS * core::mem::size_of::<Iq>();
+const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
+const _: () = assert!(SPILL_BYTES < MIN_PSRAM_BYTES as usize);
 const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
-static IQ_BASE: AtomicUsize = AtomicUsize::new(0);
-static IQ_WRITE: AtomicU32 = AtomicU32::new(0);
-static IQ_READ: AtomicU32 = AtomicU32::new(0);
+static SPILL_BASE: AtomicUsize = AtomicUsize::new(0);
+static IQ: IqRing<IQ_BLOCKS> = IqRing::new();
+static IQ_SPILL: IqRing<SPILL_BLOCKS> = IqRing::new();
 static SCAN_CAPTURED: AtomicU32 = AtomicU32::new(0);
+static MODE_E_READY: AtomicU32 = AtomicU32::new(0);
 
 pub fn accepting_iq(generation: u32) -> bool {
     SCAN_CAPTURED.load(Ordering::Acquire) != generation
+        && (generation & crate::DECODER_MASK != crate::DecoderKind::DrmVhf as u32
+            || MODE_E_READY.load(Ordering::Acquire) == generation)
 }
 
-fn slot(index: u32) -> *mut Iq {
-    let start = IQ_BASE.load(Ordering::Acquire) as *mut Iq;
-    start.wrapping_add(index as usize & (IQ_BLOCKS - 1))
+struct IqRing<const N: usize> {
+    write: AtomicU32,
+    read: AtomicU32,
 }
 
-/// The capture task is the sole producer and owns a slot until publication.
-pub fn enqueue_iq(block: Iq) -> bool {
-    let write = IQ_WRITE.load(Ordering::Relaxed);
-    if write.wrapping_sub(IQ_READ.load(Ordering::Acquire)) == IQ_BLOCKS as u32 {
-        return false;
+impl<const N: usize> IqRing<N> {
+    const fn new() -> Self {
+        assert!(N.is_power_of_two());
+        Self { write: AtomicU32::new(0), read: AtomicU32::new(0) }
     }
-    // SAFETY: Startup reserved the ring and the consumer has released this slot.
-    unsafe { slot(write).write(block) };
-    IQ_WRITE.store(write.wrapping_add(1), Ordering::Release);
-    true
+
+    fn pending(&self) -> u32 {
+        let read = self.read.load(Ordering::Acquire);
+        self.write.load(Ordering::Acquire).wrapping_sub(read).min(N as u32)
+    }
+
+    fn push(&self, base: *mut Iq, block: &Iq) -> bool {
+        let write = self.write.load(Ordering::Relaxed);
+        if write.wrapping_sub(self.read.load(Ordering::Acquire)) == N as u32 {
+            return false;
+        }
+        // SAFETY: Startup reserved this ring. Only the capture task writes
+        // and the consumer previously released this slot.
+        unsafe { base.add(write as usize & (N - 1)).write(*block) };
+        self.write.store(write.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn pop(&self, base: *mut Iq) -> Option<Iq> {
+        let read = self.read.load(Ordering::Relaxed);
+        if read == self.write.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: Only the decoder core reads. The producer published a
+        // complete block and cannot overwrite it until the release below.
+        let block = unsafe { base.add(read as usize & (N - 1)).read() };
+        self.read.store(read.wrapping_add(1), Ordering::Release);
+        Some(block)
+    }
+}
+
+pub fn enqueue_iq(block: Iq) -> bool {
+    if IQ_SPILL.pending() == 0 && IQ.push((&raw mut FAST_HEAP).cast(), &block) {
+        return true;
+    }
+    // Later blocks follow any spill until it drains. Continuous VHF
+    // payload capture keeps its producer off the external bus.
+    matches!(
+        crate::DecoderKind::from_code(block.generation & crate::DECODER_MASK),
+        Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmInfoE),
+    ) && IQ_SPILL.push(SPILL_BASE.load(Ordering::Acquire) as *mut Iq, &block)
 }
 
 fn dequeue_iq() -> Option<Iq> {
-    let read = IQ_READ.load(Ordering::Relaxed);
-    if read == IQ_WRITE.load(Ordering::Acquire) {
+    let fast = (&raw mut FAST_HEAP).cast();
+    if let Some(block) = IQ.pop(fast) {
+        return Some(block);
+    }
+    if IQ_SPILL.pending() == 0 {
         return None;
     }
-    // SAFETY: The sole producer published a complete block in this slot.
-    let block = unsafe { slot(read).read() };
-    IQ_READ.store(read.wrapping_add(1), Ordering::Release);
-    Some(block)
+    // If the producer filled SRAM and began spilling after the first pop,
+    // this second check sees the earlier publications before taking spill.
+    IQ.pop(fast).or_else(|| IQ_SPILL.pop(SPILL_BASE.load(Ordering::Acquire) as *mut Iq))
 }
 pub static SELECT: AtomicU32 = AtomicU32::new(u32::MAX);
 pub static CHANNEL: AtomicU32 = AtomicU32::new(0);
@@ -365,7 +411,17 @@ fn queue_audio(
     let _ = (command, current, service, config, data, crc);
 }
 
-pub fn receive(command: u32, current: &AtomicU32) {
+fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mut [BitMetric]> {
+    const _: () = assert!(size_of::<BitMetric>() == size_of::<u64>());
+    const _: () = assert!(align_of::<BitMetric>() <= align_of::<u64>());
+    let words = workspace.get_mut(..count)?;
+    words.fill(MaybeUninit::new(0));
+    // SAFETY: This exclusive and aligned slice has one initialized word
+    // per metric. Zero is valid for both float fields.
+    Some(unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), count) })
+}
+
+pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 
     let mut decoder = Decoder::for_firmware_at_rate(HF_RATE);
@@ -377,6 +433,10 @@ pub fn receive(command: u32, current: &AtomicU32) {
     let mut service = u32::MAX;
     let mut gaps = 0u32;
     let mut peak_decode_us = 0u64;
+    // Mode A carries the most cells per frame among the <=10 kHz
+    // DRM30 profiles. Standard modulation has two metrics per cell.
+    const HF_METRICS: usize = 2 * 2959;
+    let mut metrics = metrics_slice(workspace, HF_METRICS);
     while command == current.load(Ordering::Acquire) {
         if let Some(iq) = dequeue_iq() {
             if iq.generation != command {
@@ -418,7 +478,7 @@ pub fn receive(command: u32, current: &AtomicU32) {
             decoder.services.offset = (page >> 16) as u16;
             let stage = decoder.services.stage();
             let started = Instant::now();
-            decoder.push(&input, |id, params, data, crc| {
+            decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
                 queue_audio(command, current, id, &params.type9_bytes, data, crc);
             });
             peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
@@ -427,7 +487,7 @@ pub fn receive(command: u32, current: &AtomicU32) {
             {
                 last_report = iq.index;
                 let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
-                let queued = IQ_WRITE.load(Ordering::Acquire).wrapping_sub(IQ_READ.load(Ordering::Relaxed));
+                let queued = IQ.pending() + IQ_SPILL.pending();
                 defmt::info!(
                     "DRM HF rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={}",
                     HF_RATE.hz(), iq.index, status.digital.fac, status.digital.sdc, status.digital.msc,
@@ -639,16 +699,9 @@ pub fn receive_mode_e(
 
     const SYMBOL_SAMPLES: u64 = 600;
     const REPORT_BLOCKS: usize = 240_000 / 64;
-    const METRIC_WORDS: usize = size_of::<MscMetrics>() / size_of::<u64>();
-    const _: () = assert!(size_of::<MscMetrics>().is_multiple_of(size_of::<u64>()));
-    const _: () = assert!(align_of::<MscMetrics>() <= align_of::<u64>());
-
-    let mut metrics = workspace.get_mut(..METRIC_WORDS).map(|words| {
-        words.fill(MaybeUninit::new(0));
-        // SAFETY: This exclusive, aligned slice has the size of MscMetrics.
-        // The words are initialized to zero, valid for both f32 fields.
-        unsafe { &mut *words.as_mut_ptr().cast::<MscMetrics>() }
-    });
+    const METRIC_COUNT: usize = size_of::<MscMetrics>() / size_of::<BitMetric>();
+    let mut metrics: Option<&mut MscMetrics> =
+        metrics_slice(workspace, METRIC_COUNT).and_then(|metrics| metrics.try_into().ok());
 
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
@@ -664,6 +717,10 @@ pub fn receive_mode_e(
     let mut bucket_us = 0;
     let mut peak_us = 0;
     let mut selected = u32::MAX;
+    // Do not start feeding the short SRAM queue while this core allocates
+    // the demodulator and clears its metrics.
+    MODE_E_READY.store(command, Ordering::Release);
+    cortex_m::asm::sev();
     while command == current.load(Ordering::Acquire) {
         let Some(iq) = dequeue_iq() else {
             cortex_m::asm::wfe();
