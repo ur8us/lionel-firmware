@@ -3,6 +3,8 @@
 //! to identify a DRM station.
 
 use decdrm_embedded_core::{Cplx, dsp::fft::Fft};
+mod fac;
+pub use fac::{FacDecoder, ModeEFac};
 
 const N: usize = 270;
 const GUARD: usize = 30;
@@ -238,16 +240,26 @@ mod tests {
         let data = std::fs::read(path).unwrap();
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
+        let mut fac = FacDecoder::default();
+        let mut crc_good = 0;
         for frame in data.chunks_exact(4) {
             if frontend.push(
                 i16::from_le_bytes([frame[0], frame[1]]),
                 i16::from_le_bytes([frame[2], frame[3]]),
             ) {
                 locked += 1;
+                if let Some(frame) = fac.push_symbol(frontend.carriers()) {
+                    if crc_good == 0 {
+                        std::println!("First CRC-valid Mode E FAC {frame:?}");
+                    }
+                    crc_good += 1;
+                }
             }
         }
         std::println!("FFT symbols {locked}, timing {:?}", frontend.timing());
         assert!(locked > (data.len() / 4 / 600) as u32 * 9 / 10);
         assert!(frontend.timing().is_some());
+        std::println!("Mode E FAC CRC passes {crc_good}");
+        assert!(crc_good >= 10);
     }
 }

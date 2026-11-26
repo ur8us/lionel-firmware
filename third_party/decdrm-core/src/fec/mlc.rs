@@ -101,6 +101,17 @@ impl MlcParams {
         }
     }
 
+    /// Mode E FAC uses 244 four-QAM cells and the unpunctured mother code.
+    pub fn fac_mode_e() -> Self {
+        let mut params = Self::fac();
+        params.cells = 244;
+        params.n2 = 244;
+        params.levels[0].bits_b = 116;
+        params.levels[0].rate_b = 0;
+        params.bits_lpp = 116;
+        params
+    }
+
     /// SDC with 4-QAM (R = 0.5) or 16-QAM (R = 0.5) over `n_sdc` cells.
     pub fn sdc(mapping: Mapping, n_sdc: usize) -> Self {
         let coded = 2 * n_sdc as i64 - 12;
