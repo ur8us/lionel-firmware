@@ -6,7 +6,7 @@
 //! r(τ) = exp(−2π²·σ²·Ts²·τ²), τ in OFDM symbols.
 
 use crate::cellmap::CellMap;
-use crate::dsp::{iir1_c, iir1_lambda, levinson, linear_regression_slope};
+use crate::dsp::{Levinson, iir1_c, iir1_lambda, linear_regression_slope};
 use crate::params::{RobustnessMode, SAMPLE_RATE};
 use crate::{Cplx, Real};
 use alloc::collections::VecDeque;
@@ -120,17 +120,18 @@ impl TimeWiener {
     fn update_filters(&mut self, snr: Real, sigma: Real) -> Real {
         let fac = -2.0 * PI * PI * self.ts * self.ts * sigma * sigma;
         let r = |tau: i64| (fac * (tau * tau) as Real).exp();
+        let mut rpp: Vec<Real> = (0..self.len).map(|j| r((j * self.t) as i64)).collect();
+        rpp[0] += 1.0 / snr;
+        let solver = Levinson::new(&rpp);
+        let mut rhp = vec![0.0; self.len];
         let mut mmse = 0.0;
-        for phase in 0..self.t {
+        for (phase, taps) in self.filters.iter_mut().enumerate() {
             // Pilot j sits at (delay − phase − j·t) symbols from the output symbol.
-            let rhp: Vec<Real> = (0..self.len)
-                .map(|j| r(self.delay as i64 - phase as i64 - (j * self.t) as i64))
-                .collect();
-            let mut rpp: Vec<Real> = (0..self.len).map(|j| r((j * self.t) as i64)).collect();
-            rpp[0] += 1.0 / snr;
-            let taps = levinson(&rpp, &rhp);
-            mmse += 1.0 - rhp.iter().zip(&taps).map(|(a, b)| a * b).sum::<Real>();
-            self.filters[phase] = taps;
+            for (j, rhs) in rhp.iter_mut().enumerate() {
+                *rhs = r(self.delay as i64 - phase as i64 - (j * self.t) as i64);
+            }
+            solver.solve(&rhp, taps);
+            mmse += 1.0 - rhp.iter().zip(taps.iter()).map(|(a, b)| a * b).sum::<Real>();
         }
         mmse / self.t as Real
     }

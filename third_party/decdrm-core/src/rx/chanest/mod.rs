@@ -18,7 +18,7 @@ pub mod time_wiener;
 pub mod track;
 
 use crate::cellmap::CellMap;
-use crate::dsp::{iir1, iir1_lambda, levinson, sinc};
+use crate::dsp::{Levinson, iir1, iir1_lambda, sinc};
 use crate::fec::qam::{EqCell, Mapping};
 use crate::params::{RobustnessMode, SAMPLE_RATE};
 use crate::tables::{DATA_CELL_POWER, QAM4, QAM16, QAM64_SM};
@@ -93,8 +93,8 @@ pub struct ChannelEstimator {
     grid: Vec<Cplx>,
     // Frequency Wiener.
     fw_len: usize,
-    fw_offset: Vec<usize>,
-    fw_taps: Vec<Vec<Cplx>>,
+    fw_layout: Vec<(usize, usize)>,
+    fw_taps: Vec<Cplx>,
     // SNR estimation.
     snr_estimate: Real,
     snr_init_cnt: usize,
@@ -144,6 +144,24 @@ impl ChannelEstimator {
         let delay = tw.delay;
         let track = PdsTracker::new(&map, num_pil, delay + 1);
         let fw_len = freq_wiener_len(map.mode());
+        let fw_rows = (fw_len - 1) * x + 1;
+        let fw_layout = (0..n_car)
+            .map(|carrier| {
+                let cur = carrier / x;
+                let mut offset = cur.saturating_sub(fw_len / 2).min(num_pil - fw_len);
+                // Mode D's empty DC carrier is another spectrum edge.
+                if let Some(dc) = dc_grid {
+                    if dc > cur && dc - cur < fw_len {
+                        offset = dc - fw_len;
+                    }
+                    if cur > dc && cur - dc < fw_len {
+                        offset = dc + 1;
+                    }
+                }
+                let row = (carrier - offset * x).min(fw_rows - 1);
+                (offset, row * fw_len)
+            })
+            .collect();
         let ns = map.symbols_per_frame;
         let sym_rate = crate::real(SAMPLE_RATE) / map.mode().symbol_len() as Real;
         let sys_bw = n_car as Real / map.mode().fft_size() as Real * crate::real(SAMPLE_RATE);
@@ -160,8 +178,8 @@ impl ChannelEstimator {
             init_cnt: delay,
             grid: vec![Cplx::new(0.0, 0.0); num_pil],
             fw_len,
-            fw_offset: vec![0; n_car],
-            fw_taps: vec![vec![Cplx::new(0.0, 0.0); fw_len]; n_car],
+            fw_layout,
+            fw_taps: vec![Cplx::new(0.0, 0.0); fw_rows * fw_len],
             snr_estimate: 10f32.powf(INIT_SNR_ESTIM_DB / 10.0),
             snr_init_cnt: 5 * ns,
             snr_init_phase: true,
@@ -234,48 +252,28 @@ impl ChannelEstimator {
     fn update_freq_wiener(&mut self, snr: Real, len_ratio: Real, offs_ratio: Real) {
         let l = self.fw_len;
         let x = self.x;
-        let n_filters = (l - 1) * x + 1;
-        let snr = snr.max(1.0);
-        let filters: Vec<Vec<Cplx>> = (0..n_filters)
-            .map(|diff| {
-                let rhp: Vec<Real> = (0..l)
-                    .map(|i| sinc(((i * x) as Real - diff as Real) * len_ratio))
-                    .collect();
-                let mut rpp: Vec<Real> =
-                    (0..l).map(|i| sinc((i * x) as Real * len_ratio)).collect();
-                rpp[0] += 1.0 / snr;
-                let h = levinson(&rpp, &rhp);
-                (0..l)
-                    .map(|i| {
-                        let pos = (i * x) as Real - diff as Real;
-                        let arg = PI * pos * (len_ratio + 2.0 * offs_ratio);
-                        Cplx::from_polar(h[i], arg)
-                    })
-                    .collect()
-            })
+        let n_filters = self.fw_taps.len() / l;
+        let correlation: Vec<Real> = (0..n_filters)
+            .map(|lag| sinc(lag as Real * len_ratio))
             .collect();
-        let offset = l / 2;
-        for j in 0..self.n_car {
-            let cur = j / x;
-            let mut off = if cur < offset {
-                0
-            } else if cur - offset > self.num_pil - l {
-                self.num_pil - l
-            } else {
-                cur - offset
-            };
-            // Mode D: the DC carrier carries no pilot; treat it like a spectrum edge.
-            if let Some(dc) = self.dc_grid {
-                if dc > cur && dc - cur < l {
-                    off = dc - l;
-                }
-                if cur > dc && cur - dc < l {
-                    off = dc + 1;
-                }
+        let phasor: Vec<Cplx> = (0..n_filters)
+            .map(|lag| Cplx::from_polar(1.0, PI * lag as Real * (len_ratio + 2.0 * offs_ratio)))
+            .collect();
+        let mut rpp: Vec<Real> = correlation.iter().step_by(x).copied().collect();
+        rpp[0] += 1.0 / snr.max(1.0);
+        let solver = Levinson::new(&rpp);
+        let mut rhp = vec![0.0; l];
+        let mut weights = vec![0.0; l];
+        for (diff, filter) in self.fw_taps.chunks_exact_mut(l).enumerate() {
+            for (i, rhs) in rhp.iter_mut().enumerate() {
+                *rhs = correlation[(i * x).abs_diff(diff)];
             }
-            self.fw_offset[j] = off;
-            let diff = j - off * x;
-            self.fw_taps[j].clone_from(&filters[diff.min(n_filters - 1)]);
+            solver.solve(&rhp, &mut weights);
+            for (i, (tap, &weight)) in filter.iter_mut().zip(&weights).enumerate() {
+                let lag = i * x;
+                let rot = phasor[lag.abs_diff(diff)];
+                *tap = weight * if lag < diff { rot.conj() } else { rot };
+            }
         }
     }
 
@@ -316,11 +314,11 @@ impl ChannelEstimator {
 
         // Frequency interpolation.
         let mut chan = vec![Cplx::new(0.0, 0.0); self.n_car];
-        for (j, h) in chan.iter_mut().enumerate() {
-            let off = self.fw_offset[j];
+        for (h, &(offset, row)) in chan.iter_mut().zip(&self.fw_layout) {
             let mut acc = Cplx::new(0.0, 0.0);
-            for (i, tap) in self.fw_taps[j].iter().enumerate() {
-                acc += grid[off + i] * tap;
+            let taps = &self.fw_taps[row..row + self.fw_len];
+            for (&pilot, &tap) in grid[offset..][..self.fw_len].iter().zip(taps) {
+                acc += pilot * tap;
             }
             *h = acc;
         }

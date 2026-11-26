@@ -84,36 +84,57 @@ pub fn bessel_i0(x: Real) -> Real {
 /// Solve the symmetric Toeplitz system `T(r)·x = b` (first column `r`) with the
 /// Levinson recursion. Used for the Wiener interpolation filters.
 pub fn levinson(r: &[Real], b: &[Real]) -> Vec<Real> {
-    let n = r.len();
-    assert_eq!(b.len(), n);
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut x = vec![0.0; n];
-    let mut f = vec![0.0; n]; // forward vector
-    x[0] = b[0] / r[0];
-    f[0] = 1.0 / r[0];
-    for k in 1..n {
-        // Error of the forward vector extended by one element.
-        let ef: Real = (0..k).map(|i| r[k - i] * f[i]).sum();
-        // New forward vector: (f;0) and its reversal (symmetric Toeplitz ⇒ the
-        // backward vector is the reversed forward vector).
-        let denom = 1.0 - ef * ef;
-        let mut nf = vec![0.0; k + 1];
-        for i in 0..=k {
-            let fi = if i < k { f[i] } else { 0.0 };
-            let bi = if i > 0 { f[k - i] } else { 0.0 };
-            nf[i] = (fi - ef * bi) / denom;
-        }
-        f[..=k].copy_from_slice(&nf);
-        // Update the solution.
-        let ex: Real = (0..k).map(|i| r[k - i] * x[i]).sum();
-        let delta = b[k] - ex;
-        for i in 0..=k {
-            x[i] += delta * f[k - i];
-        }
-    }
+    let mut x = vec![0.0; r.len()];
+    Levinson::new(r).solve(b, &mut x);
     x
+}
+
+/// Forward vectors shared by every right-hand side of a Toeplitz system.
+pub(crate) struct Levinson<'a> {
+    r: &'a [Real],
+    forward: Vec<Real>,
+}
+
+impl<'a> Levinson<'a> {
+    pub(crate) fn new(r: &'a [Real]) -> Self {
+        let n = r.len();
+        let mut forward = Vec::with_capacity(n * (n + 1) / 2);
+        if n == 0 {
+            return Self { r, forward };
+        }
+        forward.push(1.0 / r[0]);
+        for k in 1..n {
+            let previous = forward.len() - k;
+            let ef: Real = (0..k).map(|i| r[k - i] * forward[previous + i]).sum();
+            let denom = 1.0 - ef * ef;
+            for i in 0..=k {
+                let fi = if i < k { forward[previous + i] } else { 0.0 };
+                let bi = if i > 0 { forward[previous + k - i] } else { 0.0 };
+                forward.push((fi - ef * bi) / denom);
+            }
+        }
+        Self { r, forward }
+    }
+
+    pub(crate) fn solve(&self, b: &[Real], x: &mut [Real]) {
+        let n = self.r.len();
+        assert_eq!(b.len(), n);
+        assert_eq!(x.len(), n);
+        if n == 0 {
+            return;
+        }
+        x.fill(0.0);
+        x[0] = b[0] / self.r[0];
+        let mut row = 1;
+        for k in 1..n {
+            let ex: Real = (0..k).map(|i| self.r[k - i] * x[i]).sum();
+            let delta = b[k] - ex;
+            for (value, &coef) in x[..=k].iter_mut().zip(self.forward[row..row + k + 1].iter().rev()) {
+                *value += delta * coef;
+            }
+            row += k + 1;
+        }
+    }
 }
 
 /// Least-squares slope of `y` over `x`.
