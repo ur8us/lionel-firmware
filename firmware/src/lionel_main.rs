@@ -394,6 +394,14 @@ impl Workspace {
         self.words()
     }
 
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    fn display_tile(&mut self, bytes: usize) -> Option<&mut [u8]> {
+        let words = self.words().get_mut(..bytes.div_ceil(size_of::<u64>()))?;
+        words.fill(MaybeUninit::new(0));
+        // SAFETY: A live workspace lease owns these initialized bytes.
+        Some(unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), bytes) })
+    }
+
     #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
     fn lcd_frame(&mut self) -> Option<(&mut astra918_firmware::lionel_display::Frame, bool)> {
         use astra918_firmware::lionel_display::Frame;

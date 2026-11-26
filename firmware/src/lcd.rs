@@ -55,6 +55,8 @@ pub struct Display {
     frame: &'static mut astra918_firmware::lionel_display::Frame,
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     external_frame: Option<&'static mut Frame>,
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    external_frame_valid: bool,
     #[cfg(not(feature = "basic-receiver"))]
     tile: Option<&'static mut [u8; LCD_TILE_BYTES]>,
     _common: pio::Common<'static, PIO1>,
@@ -122,6 +124,8 @@ impl Display {
             frame: FRAME.take(),
             #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
             external_frame: None,
+            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            external_frame_valid: false,
             #[cfg(not(feature = "basic-receiver"))]
             tile: Some(LCD_TILE.take()),
             _common: common,
@@ -279,8 +283,18 @@ impl Display {
         {
             return self.redraw_sram(frame, valid, panel, settings, level, recording, status, rows).await;
         }
+        #[cfg(feature = "drm-hf")]
+        if let Some(mut workspace) = crate::Workspace::try_acquire()
+            && let Some(pixels) = workspace.display_tile(320 * NATIVE_WIDTH * 2)
+        {
+            // Most screens and the FM, RDS and DRM analyzers leave the
+            // decoder arena free. Render in two SRAM passes without writing
+            // each pixel through the shared flash/PSRAM bus.
+            self.external_frame_valid = false;
+            return self.redraw_tile::<false>(panel, settings, level, recording, status, rows, pixels).await;
+        }
         let pixels = self.tile.take().unwrap();
-        let ok = self.redraw_tile(panel, settings, level, recording, status, rows, pixels).await;
+        let ok = self.redraw_tile::<true>(panel, settings, level, recording, status, rows, pixels).await;
         self.tile = Some(pixels);
         ok
     }
@@ -394,7 +408,7 @@ impl Display {
     }
 
     #[cfg(not(feature = "basic-receiver"))]
-    async fn redraw_tile(
+    async fn redraw_tile<const EXTERNAL: bool>(
         &mut self,
         panel: &astra918_firmware::lionel_ui::Panel,
         settings: &astra918_firmware::lionel::Settings,
@@ -402,11 +416,18 @@ impl Display {
         recording: bool,
         status: astra918_firmware::lionel_ui::ReceiverStatus,
         rows: Option<core::ops::Range<usize>>,
-        pixels: &mut [u8; LCD_TILE_BYTES],
+        pixels: &mut [u8],
     ) -> bool {
         let redraw_started = Instant::now();
         let status = if panel.seeking { astra918_firmware::lionel_ui::ReceiverStatus::Searching } else { status };
         let orientation = panel.display_orientation();
+        let tile_rows = pixels.len() / (NATIVE_WIDTH * 2);
+        #[cfg(feature = "drm-hf")]
+        let rows = if EXTERNAL && self.external_frame.is_some() && !self.external_frame_valid {
+            None
+        } else {
+            rows
+        };
         let rows = if orientation % 2 == 1 {
             rows.map(|_| {
                 let logical = if panel.screen == astra918_firmware::lionel_ui::Screen::Home {
@@ -441,7 +462,7 @@ impl Display {
             return true;
         }
         #[cfg(feature = "drm-hf")]
-        if let Some(frame) = self.external_frame.as_deref_mut() {
+        if EXTERNAL && let Some(frame) = self.external_frame.as_deref_mut() {
             use astra918_firmware::lionel_ui;
             frame.set_orientation(orientation);
             frame.set_native_rows(rows.clone());
@@ -461,11 +482,11 @@ impl Display {
             self.recover();
             return false;
         }
-        for row in (0..rows.end).step_by(LCD_TILE_ROWS) {
+        for row in (0..rows.end).step_by(tile_rows) {
             let started = Instant::now();
-            let bytes = (rows.end - row).min(LCD_TILE_ROWS) * NATIVE_WIDTH * 2;
+            let bytes = (rows.end - row).min(tile_rows) * NATIVE_WIDTH * 2;
             #[cfg(feature = "drm-hf")]
-            let external_pixels = self.external_frame.as_ref().map(|frame| {
+            let external_pixels = self.external_frame.as_ref().filter(|_| EXTERNAL).map(|frame| {
                 let offset = row * NATIVE_WIDTH * 2;
                 &frame.pixels()[offset..offset + bytes]
             });
@@ -508,6 +529,10 @@ impl Display {
             return false;
         }
         self.cs.set_high();
+        #[cfg(feature = "drm-hf")]
+        if EXTERNAL {
+            self.external_frame_valid = self.external_frame.is_some();
+        }
         crate::LCD_FRAME_US_MAX.fetch_max(redraw_started.elapsed().as_micros() as u32, Ordering::Relaxed);
         true
     }
