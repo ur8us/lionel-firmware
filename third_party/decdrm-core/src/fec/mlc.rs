@@ -495,6 +495,8 @@ pub struct MlcDecoder {
     hard_symbols: Vec<u8>,
     hard_bits: Vec<u8>,
     mode_e_coded: Vec<u8>,
+    quantized: bool,
+    weights: Vec<i16>,
 }
 
 impl MlcDecoder {
@@ -520,11 +522,18 @@ impl MlcDecoder {
             hard_symbols: Vec::new(),
             hard_bits: Vec::new(),
             mode_e_coded: Vec::new(),
+            quantized: false,
+            weights: Vec::new(),
         }
     }
 
     pub fn params(&self) -> &MlcParams {
         &self.params
+    }
+
+    pub(crate) fn with_quantized_trellis(mut self, enabled: bool) -> Self {
+        self.quantized = enabled;
+        self
     }
 
     /// Decode `params.cells` equalised cells into `params.total_bits()` bits
@@ -709,7 +718,12 @@ impl MlcDecoder {
                 // the other levels have supplied their re-encoded bits.
                 let exact = ViterbiDecoder::exact(metrics, &self.masks[j], &mut self.info[j]);
                 all_exact &= exact.is_some();
-                info.path_metrics[j] = exact.unwrap_or_else(|| {
+                let compact = if self.quantized && exact.is_none() {
+                    self.viterbi.decode_quantized(metrics, &self.masks[j], &mut self.weights, &mut self.info[j])
+                } else {
+                    None
+                };
+                info.path_metrics[j] = exact.or(compact).unwrap_or_else(|| {
                     self.viterbi
                         .decode(metrics, &self.masks[j], &mut self.info[j])
                 });
@@ -774,7 +788,9 @@ fn write_mode_e_weights<T>(
 ) {
     let quantize = |weight: f32| {
         // Retain the sign of a sub-LSB distance for the hard codeword check.
-        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
+        let magnitude = (weight.abs() + 0.5).max(1.0).min(255.0);
+        // SAFETY: max/min select a finite non-NaN value in 1..=255.
+        let magnitude = unsafe { magnitude.to_int_unchecked::<i16>() };
         if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 }
     };
     for ((packed, target), constraint) in cells.iter().zip(order.chunks_exact(2)).zip(constraints) {

@@ -194,6 +194,7 @@ pub(super) struct SymbolChain {
     msc: Option<MscDecoder>,
     msc_iterations: usize,
     complete_msc_only: bool,
+    quantized_msc: bool,
     /// A diversity branch: hand the MSC cells out per multiplex frame instead of
     /// decoding them (`ReceiverConfig::diversity_branch`).
     cells_out: bool,
@@ -255,6 +256,7 @@ impl SymbolChain {
             msc: None,
             msc_iterations: cfg.msc_iterations,
             complete_msc_only: cfg.complete_msc_only,
+            quantized_msc: cfg.quantized_msc && mode == RobustnessMode::B,
             cells_out: cfg.diversity_branch,
             tracking: false,
             timing_tracking: false,
@@ -373,6 +375,7 @@ impl SymbolChain {
                 self.msc = (!self.cells_out).then(|| {
                     MscDecoder::new(c, self.map.msc_cells_per_frame, self.msc_iterations, metric)
                         .complete_only(self.complete_msc_only)
+                        .with_quantized_trellis(self.quantized_msc)
                 });
             }
         }

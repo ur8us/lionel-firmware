@@ -1,27 +1,29 @@
 use super::{Cplx, GUARD, N, SYMBOL};
 
-/// Fixed-size Mode E transform. Its small twiddle tables live with the
-/// front end in SRAM. The stages operate in-place after loading the symbol.
+const LANES: usize = 10;
+const ROWS: usize = N / LANES;
+type Row = [Cplx; LANES];
+
+/// Prime-factor transform for the coprime axes 5 × 2 × 27. Only the two
+/// nontrivial stages within the 27-point axis need cross-term rotations.
 pub(super) struct SymbolFft {
-    radix2: [Cplx; 5],
-    radix3_first: [[Cplx; 2]; 10],
-    radix3_second: [[Cplx; 2]; 30],
-    radix3_last: [[Cplx; 2]; 90],
+    scratch: [Row; ROWS],
+    radix9: [[Cplx; 2]; 2],
+    radix27: [[Cplx; 2]; 8],
 }
 
 impl Default for SymbolFft {
     fn default() -> Self {
         Self {
-            radix2: core::array::from_fn(|k| twiddle(k, 10)),
-            radix3_first: radix3_twiddles(),
-            radix3_second: radix3_twiddles(),
-            radix3_last: radix3_twiddles(),
+            scratch: [[Cplx::default(); LANES]; ROWS],
+            radix9: radix3_twiddles(),
+            radix27: radix3_twiddles(),
         }
     }
 }
 
-fn radix3_twiddles<const WIDTH: usize>() -> [[Cplx; 2]; WIDTH] {
-    core::array::from_fn(|k| [twiddle(k, 3 * WIDTH), twiddle(2 * k, 3 * WIDTH)])
+fn radix3_twiddles<const ROTATIONS: usize>() -> [[Cplx; 2]; ROTATIONS] {
+    core::array::from_fn(|k| [twiddle(k + 1, 3 * (ROTATIONS + 1)), twiddle(2 * (k + 1), 3 * (ROTATIONS + 1))])
 }
 
 fn twiddle(k: usize, size: usize) -> Cplx {
@@ -30,72 +32,117 @@ fn twiddle(k: usize, size: usize) -> Cplx {
 }
 
 #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_e_fft_table"))]
-static SAMPLE_ORDER: [u16; N] = {
-    let mut order = [0; N];
-    let mut k = 0;
-    while k < N {
-        // Reverse the mixed-radix digits for the 5, 2, 3, 3, 3 stages.
-        let sample = 54 * (k % 5) + 27 * (k / 5 % 2) + 9 * (k / 10 % 3) + 3 * (k / 30 % 3) + k / 90;
-        order[k] = sample as u16;
-        k += 1;
+static SAMPLE_ORDER: [[u16; LANES]; ROWS] = {
+    let mut map = [[0; LANES]; ROWS];
+    let mut row = 0;
+    while row < ROWS {
+        // Reverse the base-three digits before the radix-three stages.
+        let c = 9 * (row % 3) + 3 * (row / 3 % 3) + row / 9;
+        let mut lane = 0;
+        while lane < LANES {
+            // Good's input map for axes a mod 5, b mod 2, c mod 27.
+            map[row][lane] = ((54 * (lane % 5) + 135 * (lane / 5) + 10 * c) % N) as u16;
+            lane += 1;
+        }
+        row += 1;
     }
-    order
+    map
+};
+
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_e_fft_table"))]
+static BIN_ORDER: [[u16; LANES]; ROWS] = {
+    let mut map = [[0; LANES]; ROWS];
+    let mut row = 0;
+    while row < ROWS {
+        let mut lane = 0;
+        while lane < LANES {
+            // Invert k mod 5, k mod 2 and k mod 27 to find the natural bin.
+            map[row][lane] = ((216 * (lane % 5) + 135 * (lane / 5) + 190 * row) % N) as u16;
+            lane += 1;
+        }
+        row += 1;
+    }
+    map
 };
 
 impl SymbolFft {
     pub(super) fn forward(
-        &self,
+        &mut self,
         ring: &[Cplx; SYMBOL],
         phase: usize,
         correction: &[Cplx; N],
         carriers: &mut [Cplx; N],
     ) {
         let start = (phase + GUARD) % SYMBOL;
-        for (carrier, &sample) in carriers.iter_mut().zip(&SAMPLE_ORDER) {
-            let sample = usize::from(sample);
-            let index = start + sample;
-            let index = if index < SYMBOL {
-                index
-            } else {
-                index - SYMBOL
-            };
-            *carrier = ring[index] * correction[sample];
-        }
-
-        for chunk in carriers.chunks_exact_mut(10) {
-            let (even, odd) = chunk.split_at_mut(5);
+        for (row, order) in self.scratch.iter_mut().zip(&SAMPLE_ORDER) {
+            for (value, &sample) in row.iter_mut().zip(order) {
+                let sample = usize::from(sample);
+                let index = start + sample;
+                let index = if index < SYMBOL { index } else { index - SYMBOL };
+                *value = ring[index] * correction[sample];
+            }
+            let (even, odd) = row.split_at_mut(5);
             radix5(even);
             radix5(odd);
-            for ((a, b), &w) in even.iter_mut().zip(odd).zip(&self.radix2) {
-                let rotated = *b * w;
-                *b = *a - rotated;
-                *a += rotated;
+            for (a, b) in even.iter_mut().zip(odd) {
+                let sum = *a + *b;
+                *b = *a - *b;
+                *a = sum;
             }
         }
-        radix3(carriers, &self.radix3_first);
-        radix3(carriers, &self.radix3_second);
-        radix3(carriers, &self.radix3_last);
+
+        for rows in self.scratch.as_chunks_mut::<3>().0 {
+            let [first, second, third] = rows;
+            radix3_row(first, second, third);
+        }
+        for rows in self.scratch.as_chunks_mut::<9>().0 {
+            for k in 1..3 {
+                rotate3(rows, 3, k, self.radix9[k - 1]);
+            }
+            for k in 0..3 {
+                let [a, b, c] = rows.get_disjoint_mut([k, k + 3, k + 6]).unwrap();
+                radix3_row(a, b, c);
+            }
+        }
+        for k in 1..9 {
+            rotate3(&mut self.scratch, 9, k, self.radix27[k - 1]);
+        }
+        let [first, second, third] = self.scratch.as_chunks::<9>().0 else { unreachable!() };
+        for (k, ((a, b), c)) in first.iter().zip(second).zip(third).enumerate() {
+            for lane in 0..LANES {
+                let (lo, mid, hi) = radix3(a[lane], b[lane], c[lane]);
+                carriers[usize::from(BIN_ORDER[k][lane])] = lo;
+                carriers[usize::from(BIN_ORDER[k + 9][lane])] = mid;
+                carriers[usize::from(BIN_ORDER[k + 18][lane])] = hi;
+            }
+        }
     }
 }
 
 #[inline]
-fn radix3<const WIDTH: usize>(samples: &mut [Cplx; N], twiddles: &[[Cplx; 2]; WIDTH]) {
-    const ROOT_IM: f32 = 0.866_025_4;
-    for chunk in samples.chunks_exact_mut(3 * WIDTH) {
-        let (first, rest) = chunk.split_at_mut(WIDTH);
-        let (second, third) = rest.split_at_mut(WIDTH);
-        for (((a, b), c), &[w1, w2]) in first.iter_mut().zip(second).zip(third).zip(twiddles) {
-            let b_rotated = *b * w1;
-            let c_rotated = *c * w2;
-            let sum = b_rotated + c_rotated;
-            let side = *a - sum * 0.5;
-            let difference = b_rotated - c_rotated;
-            let turn = Cplx::new(difference.im * ROOT_IM, -difference.re * ROOT_IM);
-            *a += sum;
-            *b = side + turn;
-            *c = side - turn;
-        }
+fn rotate3(rows: &mut [Row], width: usize, k: usize, [w1, w2]: [Cplx; 2]) {
+    let [second, third] = rows.get_disjoint_mut([k + width, k + 2 * width]).unwrap();
+    for (b, c) in second.iter_mut().zip(third) {
+        *b *= w1;
+        *c *= w2;
     }
+}
+
+#[inline]
+fn radix3_row(first: &mut Row, second: &mut Row, third: &mut Row) {
+    for ((a, b), c) in first.iter_mut().zip(second).zip(third) {
+        (*a, *b, *c) = radix3(*a, *b, *c);
+    }
+}
+
+#[inline]
+fn radix3(a: Cplx, b: Cplx, c: Cplx) -> (Cplx, Cplx, Cplx) {
+    const ROOT_IM: f32 = 0.866_025_4;
+    let sum = b + c;
+    let side = a - sum * 0.5;
+    let difference = b - c;
+    let turn = Cplx::new(difference.im * ROOT_IM, -difference.re * ROOT_IM);
+    (a + sum, side + turn, side - turn)
 }
 
 #[inline]
@@ -137,7 +184,7 @@ mod tests {
         };
         let ring = core::array::from_fn(|_| Cplx::new(noise(), noise()));
         let correction = core::array::from_fn(|k| twiddle(k, 1_173));
-        let fft = SymbolFft::default();
+        let mut fft = SymbolFft::default();
         let mut reference = Fft::new(N);
         for phase in [0, GUARD, SYMBOL - GUARD, SYMBOL - 1] {
             let mut carriers = [Cplx::default(); N];

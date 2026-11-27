@@ -307,6 +307,38 @@ impl Mapping {
                 known_count += 1;
             }
         }
+        if self == Self::Qam64Sm
+            && kind == MetricKind::Euclidean
+            && known_levels[..known_count].iter().all(|(_, bits)| bits.len() >= count)
+            && cells.iter().all(|cell| cell.chan >= 0.0)
+        {
+            let target = 1 << target_bit;
+            match &known_levels[..known_count] {
+                [] => {
+                    let points = qam64_subsets::<4>(target, 0, 0);
+                    write_axes(cells, order, out, |power| power, |value, weight, _| {
+                        euclidean_pair(value, weight, &points)
+                    });
+                }
+                &[(bit, decisions)] => {
+                    let points = [qam64_subsets::<2>(target, bit, 0), qam64_subsets::<2>(target, bit, bit)];
+                    write_axes(cells, order, out, |power| power, |value, weight, index| {
+                        euclidean_pair(value, weight, &points[usize::from(decisions[index] & 1)])
+                    });
+                }
+                &[(one, first), (two, second)] => {
+                    let points = [0, one, two, one | two].map(|known| {
+                        qam64_subsets::<1>(target, one | two, known)
+                    });
+                    write_axes(cells, order, out, |power| power, |value, weight, index| {
+                        let subset = usize::from(first[index] & 1) | usize::from(second[index] & 1) << 1;
+                        euclidean_pair(value, weight, &points[subset])
+                    });
+                }
+                _ => unreachable!("64-QAM may constrain at most two other levels"),
+            }
+            return;
+        }
         if kind == MetricKind::DreamLinear {
             match (self, known_count) {
                 (Self::Qam4, 0) => {
@@ -436,14 +468,47 @@ fn point_pair(value: f32, weight: f32, points: [f32; 2]) -> BitMetric {
     }
 }
 
+fn qam64_subsets<const N: usize>(target: usize, mask: usize, known: usize) -> [[f32; N]; 2] {
+    let mut points = [[0.0; N]; 2];
+    let mut index = [0; 2];
+    for (label, &point) in tables::QAM64_SM.iter().enumerate() {
+        if label & mask == known {
+            let bit = usize::from(label & target != 0);
+            points[bit][index[bit]] = point;
+            index[bit] += 1;
+        }
+    }
+    points
+}
+
+#[inline(always)]
+fn euclidean_pair<const N: usize>(value: f32, weight: f32, points: &[[f32; N]; 2]) -> BitMetric {
+    let cost = |points: &[f32; N]| {
+        let distance = points.iter().fold(f32::INFINITY, |best, &point| best.min((value - point).abs()));
+        (distance * distance * weight).min(f32::INFINITY)
+    };
+    BitMetric { to0: cost(&points[0]), to1: cost(&points[1]) }
+}
+
 fn write_linear_axes(
     cells: &[EqCell],
     order: Option<&BitInterleaver>,
     out: &mut [BitMetric],
     metric: impl Fn(f32, f32, usize) -> BitMetric,
 ) {
+    write_axes(cells, order, out, sqrt, metric);
+}
+
+#[inline]
+fn write_axes(
+    cells: &[EqCell],
+    order: Option<&BitInterleaver>,
+    out: &mut [BitMetric],
+    weight: impl Fn(f32) -> f32,
+    metric: impl Fn(f32, f32, usize) -> BitMetric,
+) {
     let metrics = cells.iter().enumerate().flat_map(|(index, cell)| {
-        let weight = sqrt(cell.chan);
+        let weight = weight(cell.chan);
         [metric(cell.sig.re, weight, 2 * index), metric(cell.sig.im, weight, 2 * index + 1)]
     });
     if let Some(order) = order {
@@ -460,6 +525,45 @@ fn write_linear_axes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn euclidean_64_qam_matches_exhaustive_hypotheses() {
+        let cells: Vec<_> = (0..32)
+            .map(|i| EqCell {
+                sig: Cplx::new(i as f32 * 0.097 - 1.3, i as f32 * 0.068 - 1.5),
+                chan: [0.0, 0.15, 1.0, 7.0, f32::INFINITY][i % 5],
+            })
+            .collect();
+        let count = 2 * cells.len();
+        let decisions: Vec<Vec<u8>> = (0..3)
+            .map(|level| (0..count).map(|i| ((i >> level) & 1) as u8).collect())
+            .collect();
+        let mut output = Vec::new();
+        let mapping = Mapping::Qam64Sm;
+        for level in 0..3 {
+            let target = 1 << (2 - level);
+            for iteration in [false, true] {
+                mapping.metrics(&cells, level, &decisions, iteration, MetricKind::Euclidean, &mut output);
+                for (index, metric) in output.iter().enumerate() {
+                    let cell = cells[index / 2];
+                    let sample = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
+                    let mut expected = [f32::INFINITY; 2];
+                    for (label, &point) in tables::QAM64_SM.iter().enumerate() {
+                        if decisions.iter().enumerate().any(|(j, bits)| {
+                            (j < level || iteration && j != level)
+                                && usize::from(bits[index]) != ((label >> (2 - j)) & 1)
+                        }) {
+                            continue;
+                        }
+                        let distance = sample - point;
+                        let bit = usize::from(label & target != 0);
+                        expected[bit] = expected[bit].min(distance * distance * cell.chan);
+                    }
+                    assert_eq!([metric.to0, metric.to1], expected, "level {level}, axis {index}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn direct_metric_order_matches_separate_deinterleaving() {

@@ -18,7 +18,7 @@ pub mod time_wiener;
 pub mod track;
 
 use crate::cellmap::CellMap;
-use crate::dsp::{Levinson, iir1, iir1_lambda, sinc};
+use crate::dsp::{Levinson, iir1, iir1_lambda};
 use crate::fec::qam::{EqCell, Mapping};
 use crate::params::{RobustnessMode, SAMPLE_RATE};
 use crate::tables::{DATA_CELL_POWER, QAM4, QAM16, QAM64_SM};
@@ -267,12 +267,23 @@ impl ChannelEstimator {
         let l = self.fw_len;
         let x = self.x;
         let n_filters = self.fw_taps.len() / l;
-        let correlation: Vec<Real> = (0..n_filters)
-            .map(|lag| sinc(lag as Real * len_ratio))
-            .collect();
-        let phasor: Vec<Cplx> = (0..n_filters)
-            .map(|lag| Cplx::from_polar(1.0, PI * lag as Real * (len_ratio + 2.0 * offs_ratio)))
-            .collect();
+        // Both sequences are sampled on the same uniform lag grid. One
+        // rotation each generates the whole short table without sin/cos
+        // calls per lag when the channel estimate changes.
+        let angle = PI * len_ratio;
+        let sinc_step = Cplx::from_polar(1.0, angle);
+        let phase_step = Cplx::from_polar(1.0, PI * (len_ratio + 2.0 * offs_ratio));
+        let (mut sine, mut phase) = (Cplx::new(1.0, 0.0), Cplx::new(1.0, 0.0));
+        let mut correlation = Vec::with_capacity(n_filters);
+        let mut phasor = Vec::with_capacity(n_filters);
+        correlation.push(1.0);
+        phasor.push(phase);
+        for lag in 1..n_filters {
+            sine *= sinc_step;
+            phase *= phase_step;
+            correlation.push(if angle == 0.0 { 1.0 } else { sine.im / (lag as Real * angle) });
+            phasor.push(phase);
+        }
         let mut rpp: Vec<Real> = correlation.iter().step_by(x).copied().collect();
         rpp[0] += 1.0 / snr;
         let solver = Levinson::new(&rpp);

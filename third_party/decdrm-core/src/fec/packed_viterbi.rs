@@ -1,6 +1,7 @@
-//! Mode E Viterbi search with two successor costs computed in parallel.
+//! Viterbi search with two successor costs computed in parallel.
 //! Periodic normalization keeps all accumulated costs within the 16-bit lanes.
 use super::viterbi::{ViterbiDecoder, output_table};
+use super::{BitMetric, conv::MOTHER_WORDS};
 use crate::tables::{CONSTRAINT_LENGTH, NUM_STATES, PunctureMask};
 use alloc::vec::Vec;
 
@@ -23,60 +24,60 @@ fn survivors<const BASE: usize>(
     lower: &[u16; 16],
     upper: &[u16; 16],
     next: &mut [u32; 16],
-    words: &[u32; 8],
+    words: &[[u32; 2]; 8],
 ) -> u32 {
     let decisions: u32;
-    // SAFETY: All pointers address the fixed-size arrays above. Each
-    // iteration reads a branch cost at a compile-time label, reads two
-    // predecessors, and writes the two next-state costs.
+    // SAFETY: The four pointers address fixed-size arrays. The lower
+    // and upper slices belong to the aligned States union. Each iteration
+    // reads two predecessor pairs and writes the next four 16-bit costs.
     unsafe {
         core::arch::asm!(
             ".cpu cortex-m33",
             "movs {decisions}, #0",
-            ".irp label,{l0},{l1},{l2},{l3},{l4},{l5},{l6},{l7},{l8},{l9},{l10},{l11},{l12},{l13},{l14},{l15}",
-            "ldr {word}, [{words}, #\\label]",
-            "ldrh {lo}, [{lower}], #2",
-            "ldrh {hi}, [{upper}], #2",
-            "pkhbt {lo}, {lo}, {lo}, lsl #16",
-            "pkhbt {hi}, {hi}, {hi}, lsl #16",
-            "uadd16 {lo}, {lo}, {word}",
-            "ror {word}, {word}, #16",
-            "uadd16 {hi}, {hi}, {word}",
-            "usub16 {scratch}, {hi}, {lo}",
+            ".irp label,{l0},{l2},{l4},{l6},{l8},{l10},{l12},{l14}",
+            "ldr {lo}, [{lower}], #4",
+            "ldr {hi}, [{upper}], #4",
+            "ldrd {even}, {odd}, [{words}, #\\label]",
+            "uadd16 {low_result}, {lo}, {even}",
+            "uadd16 {high_result}, {hi}, {odd}",
+            "uadd16 {lo}, {lo}, {odd}",
+            "usub16 {odd}, {high_result}, {low_result}",
+            "sel {low_result}, {low_result}, {high_result}",
+            "sel {odd}, {zero}, {flags}",
+            "usad8 {odd}, {odd}, {zero}",
+            "uadd16 {hi}, {hi}, {even}",
+            "usub16 {high_result}, {hi}, {lo}",
             "sel {lo}, {lo}, {hi}",
-            "sel {scratch}, {zero}, {flags}",
-            "usad8 {scratch}, {scratch}, {zero}",
-            "lsrs {decisions}, {decisions}, #2",
-            "orr {decisions}, {decisions}, {scratch}, lsl #30",
-            "str {lo}, [{next}], #4",
+            "sel {even}, {zero}, {flags}",
+            "usad8 {even}, {even}, {zero}",
+            "lsrs {decisions}, {decisions}, #4",
+            "orr {decisions}, {decisions}, {odd}, lsl #28",
+            "orr {decisions}, {decisions}, {even}, lsl #29",
+            "pkhbt {hi}, {low_result}, {lo}, lsl #16",
+            "pkhtb {lo}, {lo}, {low_result}, asr #16",
+            "strd {hi}, {lo}, [{next}], #8",
             ".endr",
             lower=inout(reg) lower.as_ptr()=>_,
             upper=inout(reg) upper.as_ptr()=>_,
             next=inout(reg) next.as_mut_ptr()=>_,
             words=in(reg) words.as_ptr(),
-            flags=in(reg) 0x0002_0001u32,
+            flags=in(reg) 0x0004_0001u32,
             zero=in(reg) 0u32,
-            l0=const (LABELS[BASE + 0] as usize * 4),
-            l1=const (LABELS[BASE + 1] as usize * 4),
-            l2=const (LABELS[BASE + 2] as usize * 4),
-            l3=const (LABELS[BASE + 3] as usize * 4),
-            l4=const (LABELS[BASE + 4] as usize * 4),
-            l5=const (LABELS[BASE + 5] as usize * 4),
-            l6=const (LABELS[BASE + 6] as usize * 4),
-            l7=const (LABELS[BASE + 7] as usize * 4),
-            l8=const (LABELS[BASE + 8] as usize * 4),
-            l9=const (LABELS[BASE + 9] as usize * 4),
-            l10=const (LABELS[BASE + 10] as usize * 4),
-            l11=const (LABELS[BASE + 11] as usize * 4),
-            l12=const (LABELS[BASE + 12] as usize * 4),
-            l13=const (LABELS[BASE + 13] as usize * 4),
-            l14=const (LABELS[BASE + 14] as usize * 4),
-            l15=const (LABELS[BASE + 15] as usize * 4),
+            l0=const (LABELS[BASE + 0] as usize * 8),
+            l2=const (LABELS[BASE + 2] as usize * 8),
+            l4=const (LABELS[BASE + 4] as usize * 8),
+            l6=const (LABELS[BASE + 6] as usize * 8),
+            l8=const (LABELS[BASE + 8] as usize * 8),
+            l10=const (LABELS[BASE + 10] as usize * 8),
+            l12=const (LABELS[BASE + 12] as usize * 8),
+            l14=const (LABELS[BASE + 14] as usize * 8),
             decisions=out(reg) decisions,
             lo=out(reg) _,
             hi=out(reg) _,
-            scratch=out(reg) _,
-            word=out(reg) _,
+            even=out(reg) _,
+            odd=out(reg) _,
+            low_result=out(reg) _,
+            high_result=out(reg) _,
             options(nostack),
         );
     }
@@ -88,13 +89,13 @@ fn survivors<const BASE: usize>(
     lower: &[u16; 16],
     upper: &[u16; 16],
     next: &mut [u32; 16],
-    words: &[u32; 8],
+    words: &[[u32; 2]; 8],
 ) -> u32 {
     let mut decisions = 0;
     for (((&lo, &hi), target), &label) in lower.iter().zip(upper).zip(next).zip(&LABELS[BASE..BASE + 16]) {
-        let word = words[usize::from(label)];
-        let w0 = word as u16;
-        let w1 = (word >> 16) as u16;
+        let [even, odd] = words[usize::from(label)];
+        let w0 = even as u16;
+        let w1 = odd as u16;
         let lo0 = lo + w0;
         let lo1 = lo + w1;
         let hi0 = hi + w1;
@@ -188,6 +189,53 @@ impl ViterbiDecoder {
         self.decode_packed_inner::<true>(costs.iter().copied(), masks, out)
     }
 
+    /// Scale each level's finite soft differences to the packed trellis range.
+    /// Report the selected codeword's cost in the original metric units.
+    pub(crate) fn decode_quantized(
+        &mut self,
+        metrics: &[BitMetric],
+        masks: &[PunctureMask],
+        weights: &mut Vec<i16>,
+        out: &mut Vec<u8>,
+    ) -> Option<f32> {
+        let mut peak = 0.0f32;
+        for metric in metrics {
+            let magnitude = (metric.to1 - metric.to0).abs();
+            if !magnitude.is_finite() {
+                return None;
+            }
+            peak = peak.max(magnitude);
+        }
+        let scale = 255.0 / peak;
+        if !scale.is_finite() {
+            return None;
+        }
+        weights.clear();
+        weights.extend(metrics.iter().map(|metric| {
+            let weight = (metric.to1 - metric.to0) * scale;
+            let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
+            if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 }
+        }));
+        self.decode_packed_costs(weights, masks, out)?;
+
+        let mut costs = metrics.iter();
+        let mut register = 0usize;
+        let mut total = 0.0;
+        for (step, &mask) in masks.iter().enumerate() {
+            let bit = usize::from(out.get(step).copied().unwrap_or(0));
+            register = (register << 1 | bit) & 0x7f;
+            let expected = MOTHER_WORDS[register];
+            let mut remaining = mask;
+            while remaining != 0 {
+                let tap = remaining & remaining.wrapping_neg();
+                let metric = costs.next()?;
+                total += if expected & tap == 0 { metric.to0 } else { metric.to1 };
+                remaining &= remaining - 1;
+            }
+        }
+        Some(total / metrics.len().max(1) as f32)
+    }
+
     #[cfg_attr(
         target_arch = "arm",
         inline(never),
@@ -225,14 +273,22 @@ impl ViterbiDecoder {
                 biases[tap % 3] += i32::from(coded.next()?);
                 remaining &= remaining - 1;
             }
-            let choices = biases.map(|bias| {
-                let yes = bias.max(0) as u32;
-                let no = (-bias).max(0) as u32;
-                [no | yes << 16, yes | no << 16]
+            // Consecutive predecessors differ in register bit 1. Pack
+            // their costs into the low and high lanes and calculate both
+            // together. The newest bit inverts every encoder output.
+            const ADJACENT: usize = ((crate::tables::GENERATORS[0] >> 1) & 1) as usize
+                | ((crate::tables::GENERATORS[1] & 2) as usize)
+                | ((crate::tables::GENERATORS[2] & 2) as usize) << 1;
+            let choices: [[u32; 2]; 3] = core::array::from_fn(|tap| {
+                let bias = biases[tap];
+                let raw = [(-bias).max(0) as u32, bias.max(0) as u32];
+                let high = (ADJACENT >> tap) & 1;
+                [raw[0] | raw[high] << 16, raw[1] | raw[high ^ 1] << 16]
             });
             let words: [u32; 8] = core::array::from_fn(|label| {
                 choices[0][label & 1] + choices[1][(label >> 1) & 1] + choices[2][label >> 2]
             });
+            let paired: [[u32; 2]; 8] = core::array::from_fn(|label| [words[label], words[label ^ 7]]);
 
             // SAFETY: Both views cover the same initialized memory, and no
             // references to overlapping views coexist. RP2350 is little-endian.
@@ -243,13 +299,13 @@ impl ViterbiDecoder {
                 previous[..16].try_into().unwrap(),
                 previous[32..48].try_into().unwrap(),
                 lo.try_into().unwrap(),
-                &words,
+                &paired,
             );
             let decide_hi = survivors::<16>(
                 previous[16..32].try_into().unwrap(),
                 previous[48..].try_into().unwrap(),
                 hi.try_into().unwrap(),
-                &words,
+                &paired,
             );
             let choices = u64::from(decide_lo) | u64::from(decide_hi) << 32;
             if long_history {

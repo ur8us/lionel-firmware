@@ -143,6 +143,8 @@ pub struct ReceiverConfig {
     pub diversity_branch: bool,
     /// Skip payload work until the cell deinterleaver has a complete frame.
     pub complete_msc_only: bool,
+    /// Use packed integer state costs for the MSC after soft demapping.
+    pub quantized_msc: bool,
 }
 
 /// The default MSC soft metric: the Huber shape with Dream's amplitude weighting and a
@@ -167,6 +169,7 @@ impl Default for ReceiverConfig {
             metric: MSC_METRIC,
             diversity_branch: false,
             complete_msc_only: false,
+            quantized_msc: false,
         }
     }
 }

@@ -73,6 +73,74 @@ fn station_info_decodes_four_second_snapshots() {
     assert!(status_b.services.iter().any(|s| s.applications.iter().any(|a| a.id == Some(0x44a))));
 }
 
+#[test]
+#[ignore = "requires the owner's external Mode B I/Q recordings"]
+fn mode_b_integer_trellis_matches_float_payloads() {
+    use astra918_firmware::lionel_drm::receiver::HfSampleRate;
+    use decdrm_embedded_core::{
+        Cplx,
+        dsp::fir::FirDecimator,
+        fec::{BitMetric, qam::MetricKind},
+        mux::Ensemble,
+        rx::{InputFormat, Receiver, ReceiverConfig, ReceiverEvent},
+    };
+
+    let directory = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
+    for file in ["Magnifico-Pegica-ModeB-IQ.wav", "ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav"] {
+        let mut input = samples(&directory.join(file));
+        let mut filter = FirDecimator::lowpass(129, 5500.0 / 48_000.0, 80.0, 4);
+        let mut receivers = [false, true].map(|quantized_msc| Receiver::new(ReceiverConfig {
+            input: InputFormat::Iq { swap: false },
+            channels: 2,
+            sample_rate: HfSampleRate::Hz12000,
+            complete_msc_only: true,
+            msc_iterations: 0,
+            metric: MetricKind::Euclidean,
+            quantized_msc,
+            ..ReceiverConfig::default()
+        }));
+        let mut soft = vec![BitMetric::ERASURE; 2 * 2337];
+        let mut ensembles = [Ensemble::default(), Ensemble::default()];
+        let mut decimated = Vec::with_capacity(128);
+        let mut block = [0; 512 * 4];
+        let mut complex = [Cplx::default(); 512];
+        let mut interleaved = Vec::with_capacity(256);
+        let mut frames = 0;
+        for _ in 0..(12 * 48_000 / complex.len()) {
+            input.read_exact(&mut block).unwrap();
+            for (output, bytes) in complex.iter_mut().zip(block.chunks_exact(4)) {
+                let i = i16::from_le_bytes([bytes[0], bytes[1]]);
+                let q = i16::from_le_bytes([bytes[2], bytes[3]]);
+                *output = Cplx::new(f32::from(i) / 32768.0, f32::from(q) / 32768.0);
+            }
+            decimated.clear();
+            filter.process(&complex, &mut decimated);
+            interleaved.clear();
+            interleaved.extend(decimated.iter().flat_map(|cell| [cell.re, cell.im]));
+            let [reference, integer] = [0, 1].map(|index| {
+                let receiver = &mut receivers[index];
+                let ensemble = &mut ensembles[index];
+                let mut frames = Vec::new();
+                for event in receiver.push_with_metrics(&interleaved, Some(&mut soft)) {
+                    match event {
+                        ReceiverEvent::Fac(fac) => { ensemble.update_fac(&fac); }
+                        ReceiverEvent::Sdc(sdc) if sdc.crc_ok => { ensemble.update_sdc(&sdc.data); }
+                        ReceiverEvent::Restarted => *ensemble = Ensemble::default(),
+                        ReceiverEvent::Msc(frame) => frames.push(frame.bits),
+                        _ => {}
+                    }
+                    receiver.set_msc_config(ensemble.msc_config());
+                }
+                frames
+            });
+            assert_eq!(integer, reference, "{file}, frame {frames}");
+            frames += reference.len();
+        }
+        assert!(frames >= 20, "{file} recovered only {frames} frames");
+        println!("{file} matched all {frames} payload frames");
+    }
+}
+
 #[cfg(feature = "drm-hf-audio")]
 fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
     let mut input = samples(file);

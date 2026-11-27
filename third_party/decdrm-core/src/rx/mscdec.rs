@@ -64,6 +64,11 @@ impl MscDecoder {
         self
     }
 
+    pub(super) fn with_quantized_trellis(mut self, enabled: bool) -> Self {
+        self.dec = self.dec.with_quantized_trellis(enabled);
+        self
+    }
+
     pub fn config(&self) -> MscConfig {
         self.config
     }

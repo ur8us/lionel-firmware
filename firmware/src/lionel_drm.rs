@@ -175,6 +175,7 @@ pub mod receiver {
                     channels: 2,
                     sample_rate,
                     complete_msc_only: true,
+                    quantized_msc: true,
                     msc_iterations: 0,
                     metric: decdrm_embedded_core::fec::qam::MetricKind::Euclidean,
                     ..ReceiverConfig::default()

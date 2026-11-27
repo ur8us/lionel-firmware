@@ -310,7 +310,7 @@ mod tests {
     fn mixed_radix_fft_keeps_drm_carrier_order() {
         const FIRST: Cplx = Cplx::new(0.7, 0.2);
         const SECOND: Cplx = Cplx::new(0.1, -0.3);
-        for length in [176, N, 512, 704, 1024, 1152, 6144] {
+        for length in [67, 103, 107, 176, N, 512, 704, 1024, 1152, 6144] {
             let mut data = alloc::vec![ZERO; length];
             data[3] = FIRST;
             data[length - 5] = SECOND;
