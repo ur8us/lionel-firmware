@@ -54,11 +54,11 @@ unsafe impl GlobalAlloc for PsramHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         critical_section::with(|cs| {
             let mut heap = self.0.borrow_ref_mut(cs);
-            // Keep the 3072-point HF acquisition FFT work arrays in SRAM
-            // when space is available. Long interleavers still use PSRAM.
+            // Keep HF acquisition arrays and the Mode E bit order and
+            // decoder working buffers in SRAM when space is available.
             let fast_limit = if matches!(
                 crate::drm_capture(),
-                Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB)
+                Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmVhf)
             ) {
                 3072 * size_of::<(f32, f32)>() + 16
             } else {
@@ -141,8 +141,8 @@ pub fn init(base: usize, bytes: u32) {
     critical_section::with(|cs| unsafe {
         let fast = (&raw mut FAST_HEAP).cast::<u8>();
         let mut heap = HEAP.0.borrow_ref_mut(cs);
-        // All capture profiles use the SRAM ring. HF and brief info scans
-        // can spill into a larger PSRAM ring during a decoding burst.
+        // All capture profiles use the SRAM ring. DRM decoding can spill
+        // into a larger PSRAM ring during a processing burst.
         let heap_base = base + SPILL_BYTES;
         heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
         heap.bulk_base = heap_base;
@@ -162,6 +162,7 @@ const IQ_SAMPLES: usize = 64;
 #[repr(C)]
 pub struct Iq {
     pub generation: u32,
+    order: u32,
     pub index: u64,
     pub samples: [(i16, i16); IQ_SAMPLES],
 }
@@ -215,6 +216,7 @@ impl HfInput {
 
 const IQ_BLOCKS: usize = 128;
 const SPILL_BLOCKS: usize = 2048;
+static IQ_ORDER: AtomicU32 = AtomicU32::new(0);
 const IQ_BYTES: usize = IQ_BLOCKS * core::mem::size_of::<Iq>();
 const SPILL_BYTES: usize = SPILL_BLOCKS * core::mem::size_of::<Iq>();
 const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
@@ -260,6 +262,16 @@ impl<const N: usize> IqRing<N> {
         true
     }
 
+    fn front_order(&self, base: *mut Iq) -> Option<u32> {
+        let read = self.read.load(Ordering::Relaxed);
+        if read == self.write.load(Ordering::Acquire) {
+            return None;
+        }
+        // Only the consumer releases this slot. The write index publishes
+        // the complete record before the consumer can see its order.
+        Some(unsafe { (&raw const (*base.add(read as usize & (N - 1))).order).read() })
+    }
+
     fn pop(&self, base: *mut Iq) -> Option<Iq> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
@@ -273,29 +285,39 @@ impl<const N: usize> IqRing<N> {
     }
 }
 
-pub fn enqueue_iq(block: Iq) -> bool {
-    if IQ_SPILL.pending() == 0 && IQ.push((&raw mut FAST_HEAP).cast(), &block) {
-        return true;
-    }
-    // Later blocks follow any spill until it drains. Continuous VHF
-    // payload capture keeps its producer off the external bus.
-    matches!(
+pub fn enqueue_iq(generation: u32, index: u64, samples: [(i16, i16); IQ_SAMPLES]) -> bool {
+    let block = Iq { generation, index, samples, order: IQ_ORDER.load(Ordering::Relaxed) };
+    // Prefer the internal buffer as soon as a slot opens, even if
+    // some older blocks are still waiting in external memory.
+    let accepted = IQ.push((&raw mut FAST_HEAP).cast(), &block) || matches!(
         crate::DecoderKind::from_code(block.generation & crate::DECODER_MASK),
-        Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmInfoE),
-    ) && IQ_SPILL.push(SPILL_BASE.load(Ordering::Acquire) as *mut Iq, &block)
+        Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmInfoE | crate::DecoderKind::DrmVhf),
+    ) && IQ_SPILL.push(SPILL_BASE.load(Ordering::Acquire) as *mut Iq, &block);
+    if accepted {
+        IQ_ORDER.store(block.order.wrapping_add(1), Ordering::Relaxed);
+    }
+    accepted
 }
 
 fn dequeue_iq() -> Option<Iq> {
     let fast = (&raw mut FAST_HEAP).cast();
-    if let Some(block) = IQ.pop(fast) {
-        return Some(block);
+    let spill = SPILL_BASE.load(Ordering::Acquire) as *mut Iq;
+    let mut first = IQ.front_order(fast);
+    let mut second = IQ_SPILL.front_order(spill);
+    // The other queue may have published an earlier block between the
+    // two checks. An acquire of the later block makes it visible.
+    if first.is_none() && second.is_some() {
+        first = IQ.front_order(fast);
+    } else if first.is_some() && second.is_none() {
+        second = IQ_SPILL.front_order(spill);
     }
-    if IQ_SPILL.pending() == 0 {
-        return None;
+    match (first, second) {
+        (None, None) => None,
+        (None, Some(_)) => IQ_SPILL.pop(spill),
+        // At most the capacity of the two rings can separate the heads.
+        (Some(a), Some(b)) if (a.wrapping_sub(b) as i32) > 0 => IQ_SPILL.pop(spill),
+        (Some(_), _) => IQ.pop(fast),
     }
-    // If the producer filled SRAM and began spilling after the first pop,
-    // this second check sees the earlier publications before taking spill.
-    IQ.pop(fast).or_else(|| IQ_SPILL.pop(SPILL_BASE.load(Ordering::Acquire) as *mut Iq))
 }
 pub static SELECT: AtomicU32 = AtomicU32::new(u32::MAX);
 pub static CHANNEL: AtomicU32 = AtomicU32::new(0);
@@ -826,16 +848,26 @@ pub fn receive_mode_e(
     };
     use embassy_time::Instant;
 
-    const SYMBOL_SAMPLES: u64 = 600;
-    const REPORT_BLOCKS: usize = 240_000 / 64;
-    const METRIC_COUNT: usize = size_of::<MscMetrics>() / size_of::<BitMetric>();
-    let mut metrics: Option<&mut MscMetrics> =
-        metrics_slice(workspace, METRIC_COUNT).and_then(|metrics| metrics.try_into().ok());
+    const SYMBOL_SAMPLES: u64 = 300;
+    const RATE: u32 = astra918_firmware::USB_DECIMATED_RATE;
+    const REPORT_BLOCKS: usize = RATE as usize / IQ_SAMPLES;
+    const METRIC_COUNT: usize = size_of::<MscMetrics>().div_ceil(size_of::<u64>());
+    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(METRIC_COUNT));
+    let mut metrics = (metric_words.len() >= METRIC_COUNT).then(|| {
+        // SAFETY: this exclusive aligned workspace is large enough. Zero
+        // initializes every f32 member of the equalizer cells and i16 cost.
+        unsafe {
+            let ptr = metric_words.as_mut_ptr().cast::<MscMetrics>();
+            ptr.write_bytes(0, 1);
+            &mut *ptr
+        }
+    });
+    let _receive_sram = if cfg!(feature = "drm-hf-audio") { None } else { ReceiveSram::borrow(spare) };
 
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut frontend = Frontend::default();
     let mut decoder = FrameDecoder::default();
-    let mut services = Services::for_firmware();
+    let mut services = Services::default();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
     let mut last_fac = None;
@@ -875,7 +907,7 @@ pub fn receive_mode_e(
             + u64::from(i32::from(q).unsigned_abs().pow(2));
         let stage = services.stage();
         for (i, q) in iq.samples {
-            if frontend.push(i, q) {
+            if frontend.push_filtered(i, q) {
                 if let Some(frame) =
                     decoder.push_symbol_with_metrics(frontend.carriers(), metrics.as_deref_mut())
                 {
@@ -916,7 +948,7 @@ pub fn receive_mode_e(
             services.offset = (page >> 16) as u16;
             services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
             let timing = frontend.timing();
-            let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < 60_000) {
+            let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < u64::from(RATE / 4)) {
                 Lock::Locked
             } else if timing.is_some() {
                 Lock::Tracking
@@ -945,8 +977,8 @@ pub fn receive_mode_e(
             let power = (power_sum / REPORT_BLOCKS as u64) as u32;
             let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);
             defmt::info!(
-                "DRM Mode E: fac={} sdc={} msc={} peak_us={} iq_lost={} power={} cp={}",
-                fac, sdc, msc, peak_us, drops, power, cp
+                "DRM Mode E: fac={} sdc={} msc={} aac={} peak_us={} iq_lost={} power={} cp={} queued={}",
+                fac, sdc, msc, services.access_units, peak_us, drops, power, cp, IQ.pending() + IQ_SPILL.pending()
             );
             report_blocks = 0;
             power_sum = 0;

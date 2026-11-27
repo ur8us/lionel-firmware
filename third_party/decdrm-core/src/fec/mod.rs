@@ -33,3 +33,5 @@ impl BitMetric {
     /// An erasure: no information about the bit.
     pub const ERASURE: Self = Self { to0: 0.0, to1: 0.0 };
 }
+
+mod packed_viterbi;

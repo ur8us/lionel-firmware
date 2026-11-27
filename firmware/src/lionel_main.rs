@@ -2109,7 +2109,12 @@ enum Engine {
     Stop,
     Retune(Settings),
     Squelch(Settings),
-    Start { settings: Settings, iq_rate: u32 },
+    Start {
+        settings: Settings,
+        iq_rate: u32,
+        #[cfg(feature = "drm-hf")]
+        capture_mode: Option<DecoderKind>,
+    },
 }
 
 async fn engine(command: Engine) -> Result<(), Error> {
@@ -2156,6 +2161,8 @@ async fn engine_task(mut capture: capture::Capture) {
     let mut parked_scan = false;
     #[cfg(feature = "drm-hf")]
     let mut input_rate_limit = 0;
+    #[cfg(feature = "drm-hf")]
+    let mut stream_drm = None;
     loop {
         // Wait only after reaching the DMA write cursor. A mandatory sleep
         // while backlogged wastes the narrow timing margin at 480 ksps.
@@ -2198,12 +2205,18 @@ async fn engine_task(mut capture: capture::Capture) {
                             Ok(())
                         } else { Err(Error::Capture) }
                     }
-                    Engine::Start { settings, iq_rate } => {
+                    Engine::Start {
+                        settings,
+                        iq_rate,
+                        #[cfg(feature = "drm-hf")]
+                        capture_mode,
+                    } => {
                         let rate_limit = iq_rate + iq_rate / 4;
                         #[cfg(feature = "drm-hf")]
                         {
                             parked_scan = false;
                             input_rate_limit = rate_limit;
+                            stream_drm = capture_mode;
                         }
                         if decoder.configure(&settings) {
                             // The DMA write cursor can only wrap as fast as the
@@ -2232,7 +2245,13 @@ async fn engine_task(mut capture: capture::Capture) {
         let mut capture_failed = false;
         input_pending = false;
         #[cfg(feature = "drm-hf")]
-        if stream_settings.is_some() && let Some(capture_mode) = drm_capture() {
+        if stream_settings.is_some() && stream_drm != drm_capture() {
+            // A mode change has been requested. Stop/Start will arm its
+            // capture rate before any samples reach the new decoder.
+            continue;
+        }
+        #[cfg(feature = "drm-hf")]
+        if stream_settings.is_some() && let Some(capture_mode) = stream_drm {
             let generation = DECODER_COMMAND.load(Ordering::Acquire);
             if !lionel_drm_runtime::accepting_iq(generation) {
                 // The decoder is starting or has completed a scan. Let DMA
@@ -2255,11 +2274,24 @@ async fn engine_task(mut capture: capture::Capture) {
             let _ = settings;
             input_pending = true;
             for _ in 0..8 {
-                match capture.read_samples(&mut block) {
+                #[cfg(feature = "drm-hf")]
+                if stream_drm != drm_capture() {
+                    input_pending = false;
+                    break;
+                }
+                #[cfg(feature = "drm-hf")]
+                let read = if stream_drm == Some(DecoderKind::DrmVhf) {
+                    capture.read_filtered_pairs(&mut block)
+                } else {
+                    capture.read_samples(&mut block)
+                };
+                #[cfg(not(feature = "drm-hf"))]
+                let read = capture.read_samples(&mut block);
+                match read {
                     Ok(Some(_index)) => {
                         IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
                         #[cfg(feature = "drm-hf")]
-                        if let Some(capture_mode) = drm_capture() {
+                        if let Some(capture_mode) = stream_drm {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
                             if !lionel_drm_runtime::accepting_iq(generation) {
                                 parked_scan = true;
@@ -2267,11 +2299,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                 break;
                             }
                             if DecoderKind::from_code(generation & DECODER_MASK) == Some(capture_mode) {
-                                if !lionel_drm_runtime::enqueue_iq(lionel_drm_runtime::Iq {
-                                    generation,
-                                    index: _index,
-                                    samples: block,
-                                }) {
+                                if !lionel_drm_runtime::enqueue_iq(generation, _index, block) {
                                     DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
                                 }
                                 cortex_m::asm::sev();
@@ -2693,7 +2721,12 @@ async fn apply(
             config = config.validate()?;
         } else if drm == Some(DecoderKind::DrmVhf) {
             config.bandwidth = 100_000;
-            config.rate = 240_000;
+            if drm_capture == Some(DecoderKind::DrmVhf) {
+                config.rate = astra918_firmware::USB_DECIMATED_RATE;
+                config.flags |= astra918_firmware::WIDE_FIR;
+            } else {
+                config.rate = 240_000;
+            }
             config = config.validate()?;
         } else if drm == Some(DecoderKind::DrmHf) {
             #[cfg(feature = "drm-hf")]
@@ -2721,7 +2754,9 @@ async fn apply(
             .map_err(|_| Error::Timeout)??;
         engine(Engine::Start {
             settings: next,
-            iq_rate: config.rate,
+            iq_rate: config.chip_rate(),
+            #[cfg(feature = "drm-hf")]
+            capture_mode: drm_capture,
         })
         .await?;
     }
@@ -2858,9 +2893,14 @@ async fn main(spawner: Spawner) {
     // The linker places the core-0 stack above the decoder workspace.
     embassy_rp::install_core0_stack_guard().expect("core-0 stack guard");
     let mut config = embassy_rp::config::Config::default();
-    if matches!(option_env!("LIONEL_CLOCK_MHZ"), Some("180")) {
-        config.clocks = embassy_rp::clocks::ClockConfig::system_freq(180_000_000)
-            .expect("180 MHz system PLL");
+    let clock_hz = match option_env!("LIONEL_CLOCK_MHZ") {
+        Some("180") => 180_000_000,
+        Some("240") => 240_000_000,
+        _ => 150_000_000,
+    };
+    if clock_hz != 150_000_000 {
+        config.clocks = embassy_rp::clocks::ClockConfig::system_freq(clock_hz)
+            .expect("Lionel system PLL");
     }
     let p = embassy_rp::init(config);
     // AP3032 CTRL is pulled high on the PCB. Disable it immediately, before

@@ -93,12 +93,14 @@ pub fn memory_sizes() -> (u32, Option<u32>) {
 fn configure_psram_window(system_hz: u32) {
     use pac::qmi::vals::{AddrWidth, DataWidth, DummyLen, DummyWidth, Pagebreak, PrefixLen};
     let window = pac::QMI.mem(1);
+    let fast_profile = system_hz == 240_000_000
+        && pac::QMI.mem(0).rfmt().read().data_width() == DataWidth::Q;
     window.timing().write(|v| {
         v.set_clkdiv(3);
         v.set_rxdelay(3);
-        // M0 uses dual I/O, so its HOLD/WP pins must return high after
-        // a quad PSRAM transfer before the next flash command.
-        v.set_min_deselect(31);
+        // Keep the longer deselect for dual-I/O flash, whose HOLD/WP
+        // lines have to return high after PSRAM uses them as quad I/O.
+        v.set_min_deselect(if fast_profile { 8 } else { 31 });
         // Reserve the final few microseconds of the 8 µs tCEM limit
         // for a transaction that has already begun when the timer expires.
         v.set_max_select((system_hz / 200_000 / 64).clamp(1, 63) as u8);

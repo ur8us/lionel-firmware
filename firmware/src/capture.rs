@@ -45,20 +45,33 @@ pub struct Capture {
 
 impl Capture {
     /// Read a bounded block of consecutive I/Q frames without USB framing.
+    #[inline(always)]
+    pub fn read_samples(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
+        self.read_stride::<1>(data)
+    }
+
+    /// Return alternate samples after the CMX918 antialias filter.
+    #[cfg(feature = "drm-hf")]
+    #[inline(always)]
+    pub fn read_filtered_pairs(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
+        self.read_stride::<2>(data)
+    }
+
     #[inline(never)]
     #[unsafe(link_section = ".data.ram_func")]
-    pub fn read_samples(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
+    fn read_stride<const STRIDE: usize>(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
         if data.is_empty() || data.len() > SAMPLES {
             return Err(Error::Profile);
         }
         self.poll()?;
-        if self.cursor.available() < data.len() + 8 {
+        let consumed = data.len() * STRIDE;
+        if self.cursor.available() < consumed + 8 {
             return Ok(None);
         }
         let first = self.cursor.consumed;
         cortex_m::asm::dmb();
         for (index, sample) in data.iter_mut().enumerate() {
-            let position = (first as usize + index) & (WORDS - 1);
+            let position = (first as usize + STRIDE * index) & (WORDS - 1);
             // DMA owns the ring and only completed words before its write
             // pointer are read. The second poll detects possible overwrite.
             let word = unsafe { ptr::read_volatile(Self::base().add(position)) };
@@ -70,8 +83,8 @@ impl Capture {
         }
         compiler_fence(Ordering::SeqCst);
         self.poll()?;
-        self.cursor.consumed += data.len() as u64;
-        Ok(Some(first))
+        self.cursor.consumed += consumed as u64;
+        Ok(Some(first / STRIDE as u64))
     }
 
     pub fn new(

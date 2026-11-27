@@ -6,7 +6,7 @@
 //! trellis is initialised in state 0 and traced back from state 0.
 
 use super::BitMetric;
-use super::conv::mother_output;
+use super::conv::{MOTHER_WORDS, mother_output};
 use crate::tables::{CONSTRAINT_LENGTH, GENERATORS, NUM_STATES, PunctureMask};
 use alloc::{
     borrow::ToOwned,
@@ -22,11 +22,11 @@ use num_traits::Float;
 #[derive(Debug, Default)]
 pub struct ViterbiDecoder {
     /// One bit per state per trellis step: which predecessor won.
-    decisions: Vec<u64>,
+    pub(super) decisions: Vec<u64>,
 }
 
 /// Mother-code outputs for the lower predecessor with input bit zero.
-const fn output_table() -> [u8; NUM_STATES / 2] {
+pub(super) const fn output_table() -> [u8; NUM_STATES / 2] {
     let mut t = [0; NUM_STATES / 2];
     let mut pred = 0;
     while pred < t.len() {
@@ -115,12 +115,18 @@ impl ViterbiDecoder {
 
     /// Accept raw decisions only if they form an exact terminated codeword.
     pub(crate) fn verify_hard(coded: &[u8], masks: &[PunctureMask], out: &mut Vec<u8>) -> bool {
+        Self::verify_bits(coded.iter().copied(), masks, out)
+    }
+
+    pub(crate) fn verify_bits(
+        mut bits: impl Iterator<Item = u8>, masks: &[PunctureMask], out: &mut Vec<u8>,
+    ) -> bool {
         let Some(data_bits) = masks.len().checked_sub(CONSTRAINT_LENGTH - 1) else {
             return false;
         };
-        let mut bits = coded.iter().copied();
         let mut register = 0u8;
         out.clear();
+        out.reserve(data_bits);
         for (step, &mask) in masks.iter().enumerate() {
             if mask == 0 {
                 return false;
@@ -130,12 +136,13 @@ impl ViterbiDecoder {
             let Some(first_bit) = bits.next() else {
                 return false;
             };
-            let input = first_bit ^ mother_output(register, first);
+            let input = first_bit ^ ((MOTHER_WORDS[usize::from(register)] >> first) & 1);
             register |= input;
+            let word = MOTHER_WORDS[usize::from(register)];
             let mut rest = mask & (mask - 1);
             while rest != 0 {
                 let tap = rest.trailing_zeros() as usize;
-                if bits.next() != Some(mother_output(register, tap)) {
+                if bits.next() != Some((word >> tap) & 1) {
                     return false;
                 }
                 rest &= rest - 1;

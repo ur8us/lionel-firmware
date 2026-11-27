@@ -131,6 +131,12 @@ impl Frontend {
         self.push_decimated(Cplx::new(sum_i as f32 * Q30, sum_q as f32 * Q30))
     }
 
+    /// Accept one sample already filtered and decimated to 120 ksps by capture.
+    pub fn push_filtered(&mut self, i: i16, q: i16) -> bool {
+        const Q15: f32 = 1.0 / 32768.0;
+        self.push_decimated(Cplx::new(f32::from(i) * Q15, f32::from(q) * Q15))
+    }
+
     #[inline(always)]
     fn push_decimated(&mut self, sample: Cplx) -> bool {
         let phase = self.phase;
@@ -331,8 +337,14 @@ mod tests {
     fn mode_e_msc_payload_sizes_and_fec() {
         use decdrm_embedded_core::fec::{
             BitMetric,
-            mlc::{MlcDecoder, MlcEncoder, MlcParams, MscProtection},
-            qam::{EqCell, Mapping},
+            mlc::{MlcDecoder, MlcEncoder, MlcParams, ModeEOrders, MscProtection},
+            qam::{EqCell, Mapping, PackedEqCell},
+        };
+        // The empty permutation cache consists of zero-initialized integers.
+        let mut orders = alloc::boxed::Box::<ModeEOrders>::new_uninit();
+        let mut orders = unsafe {
+            orders.as_mut_ptr().write_bytes(0, 1);
+            orders.assume_init()
         };
         for (mapping, sizes) in [
             (Mapping::Qam4, [3727, 4969, 5962, 7454]),
@@ -359,6 +371,11 @@ mod tests {
                 let mut workspace = alloc::vec![BitMetric::ERASURE; mapping.coded_bits_per_level(cells.len())];
                 decoder.decode_with_metrics(&cells, &mut output, &mut workspace);
                 assert_eq!(output, source, "borrowed metrics, {mapping:?}, protection {part_b}");
+                let packed: alloc::vec::Vec<_> = cells.into_iter().map(PackedEqCell::pack).collect();
+                let mut weights = alloc::vec![0; workspace.len()];
+                output.clear();
+                assert!(decoder.decode_mode_e_compact(&packed, &mut output, &mut weights, &mut orders));
+                assert_eq!(output, source, "compact metrics, {mapping:?}, protection {part_b}");
             }
         }
     }
@@ -414,10 +431,13 @@ mod tests {
         let mut frontend = Frontend::default();
         let mut locked = 0u32;
         let mut fac = FrameDecoder::default();
-        let mut metrics: alloc::boxed::Box<MscMetrics> = alloc::vec![
-            decdrm_embedded_core::fec::BitMetric::ERASURE;
-            size_of::<MscMetrics>() / size_of::<decdrm_embedded_core::fec::BitMetric>()
-        ].into_boxed_slice().try_into().unwrap();
+        let mut metrics = alloc::boxed::Box::<MscMetrics>::new_uninit();
+        // SAFETY: The workspace contains only integers and finite f32
+        // zero values. The target receiver initializes it the same way.
+        let mut metrics = unsafe {
+            metrics.as_mut_ptr().write_bytes(0, 1);
+            metrics.assume_init()
+        };
         let mut services = crate::lionel_drm::receiver::Services::for_firmware();
         let mut crc_good = 0;
         let mut sdc_good = 0;

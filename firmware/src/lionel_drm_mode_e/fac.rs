@@ -3,7 +3,6 @@ use super::N;
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
     fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
-    interleave::CellDeinterleaver,
     mux::sdc::{self, EntityBody, MultiplexDescription},
 };
 use super::msc::{self, ModeEMsc, MscMetrics};
@@ -125,8 +124,7 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
-    // Allocate the large banks before capture starts and reuse them on loss of lock.
-    msc_cells: Option<CellDeinterleaver>,
+    msc_cells: Option<msc::CellBanks>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
 }
@@ -160,7 +158,7 @@ impl FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
-            msc_cells: decode_payload.then(msc::new_interleaver),
+            msc_cells: decode_payload.then(msc::CellBanks::new),
             multiplex: None,
             msc: None,
         }
@@ -194,6 +192,11 @@ fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
 }
 
 fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
+    equalize_sample(bin(bins, carrier + offset), carrier, first_gain, channel)
+}
+
+#[inline(always)]
+fn equalize_sample(raw: Cplx, carrier: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
     let position = (carrier - first_gain).clamp(0, 16 * (channel.len() - 1) as i32) as usize;
     let lo = position / 16;
     let hi = (lo + 1).min(channel.len() - 1);
@@ -201,7 +204,7 @@ fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channe
     let h = channel[lo] * (1.0 - fraction) + channel[hi] * fraction;
     let power = h.norm_sqr();
     EqCell {
-        sig: bin(bins, carrier + offset) * h.conj() * (1.0 / power.max(1e-12)),
+        sig: raw * h.conj() * (1.0 / power.max(1e-12)),
         chan: power,
     }
 }
@@ -252,6 +255,7 @@ impl FrameDecoder {
         self.push_symbol_with_metrics(bins, None)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_frame"))]
     pub fn push_symbol_with_metrics(
         &mut self,
         bins: &[Cplx; N],
@@ -295,27 +299,33 @@ impl FrameDecoder {
             && k >= first_fac && k <= 90 && (k - first_fac) % 16 == 0
             && (k - first_fac) / 16 < fac_count;
         if symbol < 5 || self.multiplex.is_some() {
-            for carrier in -106i32..=106 {
+            let first = (N as i32 - 106 + self.offset) as usize;
+            let last = 213 - (N - first);
+            let samples = bins[first..].iter().chain(&bins[..last]);
+            let store_msc = self.frame.is_some_and(|frame| frame != 0 || symbol >= 5);
+            let trim_afs = self.frame == Some(3) && symbol == 39;
+            for (carrier, &raw) in (-106..=106).zip(samples) {
                 if (carrier - first_gain).rem_euclid(16) == 0
                     || (symbol == 0 && TIME.iter().any(|&(time, _)| time == carrier))
                 {
                     continue;
                 }
                 let afs = carrier.rem_euclid(4) == 2;
-                if symbol < 5 && !(symbol == 4 && afs) {
-                    self.sdc_cells.push(equalize(bins, carrier, self.offset, first_gain, channel));
+                let store_sdc = symbol < 5 && !(symbol == 4 && afs);
+                let store_payload = store_msc && !(trim_afs && afs) && !is_fac(carrier)
+                    && self.multiplex.is_some();
+                if !store_sdc && !store_payload {
+                    continue;
                 }
-                if let Some(msc) = &mut self.multiplex
+                let cell = equalize_sample(raw, carrier, first_gain, channel);
+                if store_sdc {
+                    self.sdc_cells.push(cell);
+                }
+                if store_payload
+                    && let Some(msc) = &mut self.multiplex
                     && let Some(msc_cells) = &mut self.msc_cells
-                    && let Some(frame) = self.frame
-                    && !(frame == 0 && symbol < 5)
-                    && !(frame == 3 && symbol == 39 && afs)
-                    && !is_fac(carrier)
-                    && let Some(result) = msc.push(
-                        msc_cells,
-                        equalize(bins, carrier, self.offset, first_gain, channel),
-                        metrics.as_deref_mut(),
-                    )
+                    && msc.store(msc_cells, cell)
+                    && let Some(result) = msc.decode_frame(msc_cells, metrics.as_deref_mut())
                 {
                     self.msc = Some(result);
                 }

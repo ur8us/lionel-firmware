@@ -139,7 +139,7 @@ impl MlcParams {
             2 * r.rx * (multiple / r.ry)
         }).sum();
         let n1 = part_a_bytes.checked_mul(8)?.div_ceil(bits_per_multiple).checked_mul(multiple)?;
-        let cells = 7460usize;
+        let cells = MODE_E_MSC_CELLS;
         let n2 = cells.checked_sub(n1)?;
         if n2 < 6 { return None; }
         let levels: Vec<_> = rates_a.iter().zip(rates_b).enumerate().map(|(i, (&a, &b))| {
@@ -456,6 +456,29 @@ pub struct MlcDecodeInfo {
     pub path_metrics: Vec<f32>,
 }
 
+pub const MODE_E_MSC_CELLS: usize = 7_460;
+
+/// Mode E bit permutations reserved in the active decoder workspace.
+#[repr(C)]
+pub struct ModeEOrders {
+    key: u32,
+    positions: [[u16; 2 * MODE_E_MSC_CELLS]; 2],
+}
+
+impl ModeEOrders {
+    fn prepare(&mut self, key: u32, layouts: &[BitInterleaver; 2]) {
+        if self.key == key {
+            return;
+        }
+        for (slots, layout) in self.positions.iter_mut().zip(layouts) {
+            for (slot, position) in slots.iter_mut().zip(layout.positions()) {
+                *slot = position as u16;
+            }
+        }
+        self.key = key;
+    }
+}
+
 /// Iterative multistage decoder (receiver side).
 #[derive(Debug)]
 pub struct MlcDecoder {
@@ -471,6 +494,7 @@ pub struct MlcDecoder {
     info: Vec<Vec<u8>>,
     hard_symbols: Vec<u8>,
     hard_bits: Vec<u8>,
+    mode_e_coded: Vec<u8>,
 }
 
 impl MlcDecoder {
@@ -495,6 +519,7 @@ impl MlcDecoder {
             info: vec![Vec::new(); n],
             hard_symbols: Vec::new(),
             hard_bits: Vec::new(),
+            mode_e_coded: Vec::new(),
         }
     }
 
@@ -525,6 +550,64 @@ impl MlcDecoder {
     ) -> MlcDecodeInfo {
         self.try_exact_constellation(cells, out)
             .unwrap_or_else(|| self.decode_soft(cells, out, metrics))
+    }
+
+    /// Mode E 4/16-QAM, one multilevel pass. Metric differences retain the
+    /// per-bit likelihood since the bias is common to every candidate path.
+    pub fn decode_mode_e_compact(
+        &mut self, cells: &[super::qam::PackedEqCell], out: &mut Vec<u8>, metrics: &mut [i16],
+        orders: &mut ModeEOrders,
+    ) -> bool {
+        let p = &self.params;
+        if !matches!(p.mapping, Mapping::Qam4 | Mapping::Qam16)
+            || self.metric != MetricKind::DreamLinear
+            || metrics.len() != orders.positions[0].len()
+            || metrics.len() != cells.len() * 2 || cells.len() != p.cells
+        {
+            return false;
+        }
+        let peak = cells.iter().fold(0.0f32, |max, cell| max.max(cell.chan));
+        if !peak.is_finite() || peak <= 0.0 {
+            return false;
+        }
+        let scale = 127.5 / crate::dsp::sqrt(peak);
+        if !scale.is_finite() {
+            return false;
+        }
+        // With a fixed Mode E frame length, the part-A length determines
+        // both permutations. The addition reserves zero for an empty cache.
+        orders.prepare(p.n1 as u32 + 1, &self.interleavers);
+        for (level, params) in p.levels.iter().enumerate() {
+            let Some(permutation) = params.interleaver else {
+                return false;
+            };
+            let order = &orders.positions[permutation];
+            let signs = (level != 0).then(|| self.decided[0].as_slice());
+            compact_mode_e_metrics(cells, p.mapping, order, signs, scale, metrics);
+            let exact = ViterbiDecoder::verify_bits(
+                metrics.iter().map(|&value| u8::from(value < 0)),
+                &self.masks[level], &mut self.info[level],
+            );
+            if !exact && self.viterbi.decode_packed_costs(
+                metrics, &self.masks[level], &mut self.info[level],
+            ).is_none() {
+                return false;
+            }
+            if level + 1 < p.levels.len() {
+                let decided = &mut self.decided[level];
+                if exact {
+                    decided.clear();
+                    decided.extend(order.iter().map(|&position| u8::from(metrics[usize::from(position)] < 0)));
+                } else {
+                    conv::encode(&self.info[level], &self.masks[level], &mut self.mode_e_coded);
+                    decided.clear();
+                    decided.extend(order.iter().map(|&position| self.mode_e_coded[usize::from(position)]));
+                }
+            }
+        }
+        p.departition(&self.info, out);
+        dispersal::apply(out, p.bits_vspp);
+        true
     }
 
     /// If every sliced level forms a codeword, it simultaneously minimises
@@ -641,6 +724,45 @@ impl MlcDecoder {
         p.departition(&self.info, out);
         dispersal::apply(out, p.bits_vspp);
         info
+    }
+}
+
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
+fn compact_mode_e_metrics(
+    cells: &[super::qam::PackedEqCell], mapping: Mapping, order: &[u16], signs: Option<&[u8]>,
+    scale: f32, metrics: &mut [i16],
+) {
+    use crate::tables::{QAM4, QAM16};
+    let branch = |value: f32, sign: Option<u8>| {
+        const INNER: f32 = QAM16[2];
+        const OUTER: f32 = QAM16[0];
+        if let Some(bit) = sign {
+            let mid = if bit == 0 { INNER } else { -INNER };
+            2.0 * (value - mid).clamp(-2.0 * INNER, 2.0 * INNER)
+        } else if mapping == Mapping::Qam4 {
+            2.0 * value.clamp(-QAM4[0], QAM4[0])
+        } else {
+            let cost = 2.0 * ((value.abs().min(OUTER) - INNER).abs() - INNER);
+            if value < 0.0 { -cost } else { cost }
+        }
+    };
+    let weights = cells.iter().enumerate().flat_map(|(i, packed)| {
+        let cell = packed.unpack();
+        let w = if cell.chan.is_finite() && cell.chan > 0.0 {
+            crate::dsp::sqrt(cell.chan) * scale
+        } else {
+            0.0
+        };
+        let (re, im) = signs.map_or((None, None), |bits| {
+            (Some(bits[2 * i]), Some(bits[2 * i + 1]))
+        });
+        [w * branch(cell.sig.re, re), w * branch(cell.sig.im, im)]
+    });
+    for (&target, weight) in order.iter().zip(weights) {
+        // Preserve the direction of sub-LSB costs so a genuine codeword is
+        // still recognizable. The trellis accepts bounded ±255 branch weights.
+        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
+        metrics[usize::from(target)] = if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 };
     }
 }
 

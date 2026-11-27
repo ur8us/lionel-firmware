@@ -45,6 +45,37 @@ pub struct EqCell {
     /// Channel power |H|² at this cell (the reliability weight).
     pub chan: f32,
 }
+/// Mode E bank cells. Two bfloat16 components share one 32-bit word,
+/// while the channel weight keeps its full precision and dynamic range.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackedEqCell {
+    signal: u32,
+    pub chan: f32,
+}
+
+impl PackedEqCell {
+    #[inline(always)]
+    pub fn pack(input: EqCell) -> Self {
+        let narrow = |value: f32| {
+            let bits = value.to_bits();
+            bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16
+        };
+        Self {
+            signal: narrow(input.sig.re) | narrow(input.sig.im) << 16,
+            chan: input.chan,
+        }
+    }
+
+    #[inline(always)]
+    pub fn unpack(self) -> EqCell {
+        EqCell {
+            sig: crate::Cplx::new(f32::from_bits(self.signal << 16), f32::from_bits(self.signal & 0xffff_0000)),
+            chan: self.chan,
+        }
+    }
+}
+
 
 /// How branch metrics are computed from the distance to a constellation point.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -241,6 +272,7 @@ impl Mapping {
         self.write_metrics_into(cells, level, decided, iteration, kind, order, out);
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_metrics"))]
     pub(crate) fn write_metrics_into(
         self,
         cells: &[EqCell],

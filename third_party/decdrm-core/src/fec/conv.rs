@@ -18,6 +18,21 @@ pub const fn mother_output(reg: u8, j: usize) -> u8 {
     ((reg & GENERATORS[j]).count_ones() & 1) as u8
 }
 
+/// Six mother bits for each seven-bit encoder register.
+pub(super) const MOTHER_WORDS: [u8; 128] = {
+    let mut words = [0; 128];
+    let mut register = 0;
+    while register < words.len() {
+        let mut tap = 0;
+        while tap < GENERATORS.len() {
+            words[register] |= mother_output(register as u8, tap) << tap;
+            tap += 1;
+        }
+        register += 1;
+    }
+    words
+};
+
 /// Encode `bits` (values 0/1) followed by six zero tail bits, keeping the outputs
 /// selected by `masks` (one mask per input bit incl. tail, from
 /// [`super::puncture::mask_table`]). Outputs of one input bit are emitted in order
@@ -29,10 +44,11 @@ pub fn encode(bits: &[u8], masks: &[PunctureMask], out: &mut Vec<u8>) {
     for (i, &mask) in masks.iter().enumerate() {
         let input = bits.get(i).copied().unwrap_or(0) & 1;
         reg = ((reg << 1) | input) & 0x7F;
-        for j in 0..GENERATORS.len() {
-            if mask & (1 << j) != 0 {
-                out.push(mother_output(reg, j));
-            }
+        let word = MOTHER_WORDS[usize::from(reg)];
+        let mut taps = mask & ((1 << GENERATORS.len()) - 1);
+        while taps != 0 {
+            out.push((word >> taps.trailing_zeros()) & 1);
+            taps &= taps - 1;
         }
     }
 }

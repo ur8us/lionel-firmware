@@ -118,8 +118,8 @@ def main():
     if drm not in drm_features:
         raise ValueError("LIONEL_DRM must be off, receive or audio")
     clock_mhz = os.environ.get("LIONEL_CLOCK_MHZ", "150")
-    if clock_mhz not in ("150", "180"):
-        raise ValueError("LIONEL_CLOCK_MHZ must be 150 or 180")
+    if clock_mhz not in ("150", "180", "240"):
+        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180 or 240")
     artifacts = root / "artifacts"
     if drm != "off":
         artifacts /= "drm-" + drm
@@ -132,9 +132,9 @@ def main():
         artifacts = artifacts / ("lionel" + suffix) if drm == "off" else artifacts.with_name(artifacts.name + suffix)
     elif drm == "off" and full_receiver:
         artifacts /= "lionel-full"
-    if clock_mhz == "180":
-        artifacts = (artifacts / "lionel-180mhz" if artifacts == root / "artifacts"
-                     else artifacts.with_name(artifacts.name + "-180mhz"))
+    if clock_mhz != "150":
+        artifacts = (artifacts / f"lionel-{clock_mhz}mhz" if artifacts == root / "artifacts"
+                     else artifacts.with_name(artifacts.name + f"-{clock_mhz}mhz"))
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "build.json").unlink(missing_ok=True)
     before = source_hash(root)
