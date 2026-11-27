@@ -13,6 +13,25 @@ pub use msc::{ModeEMsc, MscMetrics};
 const N: usize = 270;
 /// Every bin from -106 through 106 carries a Mode E cell, including DC.
 pub const CARRIER_COUNT: u16 = 213;
+pub const FFT_BINS: usize = N;
+pub const MAX_INTEGER_OFFSET: i32 = 8;
+
+/// Encode one FFT bin as two rounded bfloat16 values for inter-core transport.
+/// The exponent range stays unchanged; each component retains eight
+/// significant bits. An FFT of normalized receiver samples is finite.
+#[inline(always)]
+pub fn pack_symbol_bin(bin: Cplx) -> u32 {
+    let round = |value: f32| {
+        let bits = value.to_bits();
+        (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+    };
+    round(bin.re) | (round(bin.im) << 16)
+}
+
+#[inline(always)]
+pub fn unpack_symbol_bin(pair: u32) -> Cplx {
+    Cplx::new(f32::from_bits(pair << 16), f32::from_bits(pair & 0xffff_0000))
+}
 const GUARD: usize = 30;
 const SYMBOL: usize = N + GUARD;
 const INPUT_RATE: u32 = 240_000;
@@ -39,6 +58,19 @@ pub struct Timing {
     pub offset_hz: f32,
 }
 
+impl Timing {
+    /// The two copies of the cyclic prefix share signal power. With
+    /// uncorrelated noise their normalized correlation is S/(S+N).
+    pub fn snr_db(self) -> i16 {
+        Self::snr_for_confidence(self.confidence)
+    }
+
+    pub fn snr_for_confidence(confidence: f32) -> i16 {
+        let signal_fraction = confidence.clamp(0.001, 0.9999);
+        libm::roundf(10.0 * libm::log10f(signal_fraction / (1.0 - signal_fraction))) as i16
+    }
+}
+
 pub struct Frontend {
     fir: [(i16, i16); FILTER_TAPS * 2],
     fir_head: usize,
@@ -50,10 +82,13 @@ pub struct Frontend {
     energy: [f32; SYMBOL],
     phase: usize,
     symbols: u32,
+    samples: u32,
+    next_fft: u32,
     measure_prefix: bool,
     rolling_corr: Cplx,
     rolling_energy: f32,
     timing: Option<Timing>,
+    missed_timing_update: bool,
     fft: SymbolFft,
     correction: [Cplx; N],
     carriers: [Cplx; N],
@@ -72,10 +107,13 @@ impl Default for Frontend {
             energy: [0.0; SYMBOL],
             phase: 0,
             symbols: 0,
+            samples: 0,
+            next_fft: 0,
             measure_prefix: true,
             rolling_corr: ZERO,
             rolling_energy: 0.0,
             timing: None,
+            missed_timing_update: false,
             fft: SymbolFft::default(),
             correction: [ZERO; N],
             carriers: [ZERO; N],
@@ -95,10 +133,13 @@ impl Frontend {
         self.energy.fill(0.0);
         self.phase = 0;
         self.symbols = 0;
+        self.samples = 0;
+        self.next_fft = 0;
         self.measure_prefix = true;
         self.rolling_corr = ZERO;
         self.rolling_energy = 0.0;
         self.timing = None;
+        self.missed_timing_update = false;
     }
 
     pub fn timing(&self) -> Option<Timing> {
@@ -162,6 +203,7 @@ impl Frontend {
         }
         self.ring[phase] = sample;
         self.phase = if phase + 1 == SYMBOL { 0 } else { phase + 1 };
+        self.samples = self.samples.wrapping_add(1);
         if self.phase == 0 {
             self.symbols = self.symbols.saturating_add(1);
             let cycle = self.symbols % TRACK_PERIOD;
@@ -177,7 +219,8 @@ impl Frontend {
             self.measure_prefix = measure;
         }
 
-        if self.timing.is_some_and(|timing| phase == timing.phase) {
+        if self.timing.is_some() && self.samples.wrapping_sub(self.next_fft) as i32 >= 0 {
+            self.next_fft = self.next_fft.wrapping_add(SYMBOL as u32);
             self.transform();
             return true;
         }
@@ -213,26 +256,49 @@ impl Frontend {
                 best = phase;
             }
         }
-        self.timing = if peak > 0.09 && peak > 4.0 * sum / SYMBOL as f32 {
-            let corr = self.corr[best];
-            Some(Timing {
-                phase: best,
-                confidence: libm::sqrtf(peak),
-                offset_hz: libm::atan2f(corr.im, corr.re) * OUTPUT_RATE
-                    / (core::f32::consts::TAU * N as f32),
-            })
-        } else {
-            None
-        };
-        if let Some(timing) = self.timing {
-            let step = -core::f32::consts::TAU * timing.offset_hz / OUTPUT_RATE;
-            let rotation = Cplx::new(libm::cosf(step), libm::sinf(step));
-            let mut phasor = Cplx::new(1.0, 0.0);
-            for value in &mut self.correction {
-                *value = phasor;
-                phasor *= rotation;
+        if peak <= 0.09 || peak <= 4.0 * sum / SYMBOL as f32 {
+            if self.timing.is_some() && !self.missed_timing_update {
+                // Use the previous phase and carrier correction until the next
+                // 40 ms estimate. Skipping FFTs here would also lose framing.
+                self.missed_timing_update = true;
+            } else {
+                self.timing = None;
             }
+            return;
         }
+        let corr = self.corr[best];
+        let timing = Timing {
+            phase: best,
+            confidence: libm::sqrtf(peak),
+            offset_hz: libm::atan2f(corr.im, corr.re) * OUTPUT_RATE
+                / (core::f32::consts::TAU * N as f32),
+        };
+        self.schedule_fft(timing);
+        self.missed_timing_update = false;
+        let step = -core::f32::consts::TAU * timing.offset_hz / OUTPUT_RATE;
+        let rotation = Cplx::new(libm::cosf(step), libm::sinf(step));
+        let mut phasor = Cplx::new(1.0, 0.0);
+        for value in &mut self.correction {
+            *value = phasor;
+            phasor *= rotation;
+        }
+    }
+
+    fn schedule_fft(&mut self, timing: Timing) {
+        if let Some(previous) = self.timing {
+            // Shift the next symbol by the shortest circular phase change.
+            // Comparing phases directly could skip or repeat an FFT when a
+            // new estimate moves between sample 299 and sample 0.
+            let half = SYMBOL as i32 / 2;
+            let adjustment = (timing.phase as i32 - previous.phase as i32 + half)
+                .rem_euclid(SYMBOL as i32) - half;
+            self.next_fft = self.next_fft.wrapping_add_signed(adjustment);
+        } else {
+            let last = if self.phase == 0 { SYMBOL - 1 } else { self.phase - 1 };
+            let wait = (timing.phase + SYMBOL - last) % SYMBOL;
+            self.next_fft = self.samples.wrapping_add(wait as u32);
+        }
+        self.timing = Some(timing);
     }
 
     #[inline(never)]
@@ -251,6 +317,54 @@ mod tests {
     extern crate std;
     use super::*;
     use decdrm_embedded_core::dsp::fft::Fft;
+
+    #[test]
+    fn prefix_correlation_reports_snr_in_db() {
+        for (ratio, expected) in [(0.5, -3), (1.0, 0), (10.0, 10), (100.0, 20)] {
+            let timing = Timing { phase: 0, confidence: ratio / (1.0 + ratio), offset_hz: 0.0 };
+            assert_eq!(timing.snr_db(), expected);
+        }
+    }
+
+    #[test]
+    fn an_isolated_bad_prefix_estimate_does_not_stop_fft_symbols() {
+        let mut frontend = Frontend {
+            timing: Some(Timing { phase: 17, confidence: 0.9, offset_hz: 7.0 }),
+            next_fft: 18,
+            ..Frontend::default()
+        };
+        let correction = frontend.correction;
+        frontend.update_timing();
+        assert_eq!(frontend.timing().unwrap().phase, 17);
+        assert_eq!(frontend.timing().unwrap().offset_hz, 7.0);
+        assert_eq!(frontend.correction, correction);
+        let outputs = (0..SYMBOL).filter(|_| frontend.push_decimated(ZERO)).count();
+        assert_eq!(outputs, 1);
+        frontend.update_timing();
+        assert!(frontend.timing().is_none());
+    }
+
+    #[test]
+    fn prefix_phase_wrap_preserves_the_next_symbol() {
+        let mut frontend = Frontend::default();
+        let timing = |phase| Timing { phase, confidence: 0.9, offset_hz: 0.0 };
+        frontend.schedule_fft(timing(0));
+        assert!(frontend.push_decimated(ZERO));
+        for _ in 0..SYMBOL - 2 {
+            assert!(!frontend.push_decimated(ZERO));
+        }
+        // A one-sample shift earlier moves the next FFT into the current
+        // period without emitting a second copy of the previous symbol.
+        frontend.schedule_fft(timing(SYMBOL - 1));
+        assert!(frontend.push_decimated(ZERO));
+        for _ in 0..SYMBOL - 1 {
+            assert!(!frontend.push_decimated(ZERO));
+        }
+        // Move across the same wrap in the opposite direction.
+        frontend.schedule_fft(timing(0));
+        assert!(!frontend.push_decimated(ZERO));
+        assert!(frontend.push_decimated(ZERO));
+    }
 
     #[test]
     fn linear_qam_costs_match_constellation_search() {

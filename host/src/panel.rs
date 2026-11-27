@@ -1,5 +1,5 @@
 use astra918_firmware::{
-    lionel::{Receiver, Settings},
+    lionel::{Mode, Receiver, Settings},
     lionel_ui::{Panel, Screen, draw},
 };
 use embedded_graphics::{pixelcolor::Rgb565, prelude::*};
@@ -65,46 +65,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 SimulatorEvent::Quit => return Ok(()),
                 SimulatorEvent::MouseButtonDown { point, .. } => {
-                    if let Some((x, y)) = panel_coordinate(&panel, point) {
-                        panel.down(x, y);
+                    let mode = receiver.applied().mode;
+                    if let Some((x, y)) = panel_coordinate(&panel, point, mode) {
+                        panel.down_in_mode(x, y, mode);
                     }
                 }
                 SimulatorEvent::MouseMove { point } => {
-                    let (x, y) = panel_coordinate(&panel, point).unwrap_or((u16::MAX, u16::MAX));
+                    let (x, y) = panel_coordinate(&panel, point, receiver.applied().mode)
+                        .unwrap_or((u16::MAX, u16::MAX));
                     panel.move_to(x, y);
                 }
                 SimulatorEvent::MouseButtonUp { point, .. } => {
-                    if let Some((x, y)) = panel_coordinate(&panel, point) {
-                        let applied: Settings = receiver.applied();
-                        let edit = panel.up(x, y, applied);
-                        let preset = panel.take_preset();
-                        let candidate = preset.map(|p| p.tune(applied)).or(edit);
-                        let accepted = candidate.is_some_and(|value| receiver.prepare(value));
-                        if preset.is_some() {
-                            panel.preset_completed(accepted);
-                        }
-                        if accepted {
-                            receiver.finish(true);
-                            panel.settings_changed();
-                            let orientation = if receiver.applied().rotation == 4 {
-                                0
+                    let applied: Settings = receiver.applied();
+                    let (x, y) = panel_coordinate(&panel, point, applied.mode)
+                        .unwrap_or((u16::MAX, u16::MAX));
+                    let edit = panel.up(x, y, applied);
+                    let preset = panel.take_preset();
+                    let candidate = preset.map(|p| p.tune(applied)).or(edit);
+                    let accepted = candidate.is_some_and(|value| receiver.prepare(value));
+                    if preset.is_some() {
+                        panel.preset_completed(accepted);
+                    }
+                    if accepted {
+                        receiver.finish(true);
+                        panel.settings_changed();
+                        let orientation = if receiver.applied().rotation == 4 {
+                            0
+                        } else {
+                            receiver.applied().rotation
+                        };
+                        if panel.orientation != orientation {
+                            panel.orientation = orientation;
+                            panel.cancel();
+                            let size = if orientation % 2 == 1 {
+                                Size::new(172, 640)
                             } else {
-                                receiver.applied().rotation
+                                Size::new(640, 172)
                             };
-                            if panel.orientation != orientation {
-                                panel.orientation = orientation;
-                                panel.cancel();
-                                let size = if orientation % 2 == 1 {
-                                    Size::new(172, 640)
-                                } else {
-                                    Size::new(640, 172)
-                                };
-                                display = SimulatorDisplay::<Rgb565>::new(size);
-                                window = Window::new("Lionel receiver", &output);
-                            }
+                            display = SimulatorDisplay::<Rgb565>::new(size);
+                            window = Window::new("Lionel receiver", &output);
                         }
-                    } else {
-                        panel.cancel();
                     }
                 }
                 _ => {}
@@ -147,7 +147,7 @@ fn render_walkthrough(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         Ok(())
     };
     let tap = |panel: &mut Panel, receiver: &mut Receiver, x, y| {
-        panel.down(x, y);
+        panel.down_in_mode(x, y, receiver.applied().mode);
         if let Some(candidate) = panel.up(x, y, receiver.applied()) {
             assert!(receiver.prepare(candidate));
             receiver.finish(true);
@@ -419,10 +419,10 @@ fn coordinate(point: Point) -> Result<(u16, u16), std::num::TryFromIntError> {
     Ok((u16::try_from(point.x)?, u16::try_from(point.y)?))
 }
 
-fn panel_coordinate(panel: &Panel, point: Point) -> Option<(u16, u16)> {
+fn panel_coordinate(panel: &Panel, point: Point, mode: Mode) -> Option<(u16, u16)> {
     let (x, y) = coordinate(point).ok()?;
     if panel.orientation % 2 == 1 {
-        astra918_firmware::lionel_portrait::logical(panel.screen, x, y)
+        astra918_firmware::lionel_portrait::logical_in_mode(panel.screen, x, y, mode)
     } else {
         Some((x, y))
     }

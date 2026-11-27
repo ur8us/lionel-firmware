@@ -9,7 +9,7 @@ use heapless::String;
 pub enum DecoderKind {
     Ft8 = 1,
     Dcf77 = 2,
-    Dcf138 = 3,
+    Dcf39 = 3,
     Rds = 4,
     Cw = 5,
     Ft4 = 6,
@@ -26,13 +26,34 @@ pub enum DecoderKind {
     DrmSpectrumE = 17,
     DrmInfoB = 18,
     DrmInfoE = 19,
+    Dcf49 = 20,
+    Hga22 = 21,
+    Ddh47 = 22,
+    Ddk2 = 23,
+    Ddh7 = 24,
+    Ddk9 = 25,
+    Ddh9 = 26,
+    Ddh8 = 27,
+    Als162 = 28,
+    Eczas225 = 29,
 }
+
+pub const DCF_STATIONS: [DecoderKind; 6] = [
+    DecoderKind::Dcf77, DecoderKind::Dcf39, DecoderKind::Dcf49,
+    DecoderKind::Hga22, DecoderKind::Als162, DecoderKind::Eczas225,
+];
+
+pub const PINNEBERG_STATIONS: [DecoderKind; 6] = [
+    DecoderKind::Ddh47, DecoderKind::Ddk2, DecoderKind::Ddh7,
+    DecoderKind::Ddk9, DecoderKind::Ddh9, DecoderKind::Ddh8,
+];
+
 impl DecoderKind {
     pub fn from_code(code: u32) -> Option<Self> {
         match code {
             1 => Some(Self::Ft8),
             2 => Some(Self::Dcf77),
-            3 => Some(Self::Dcf138),
+            3 => Some(Self::Dcf39),
             4 => Some(Self::Rds),
             5 => Some(Self::Cw),
             6 => Some(Self::Ft4),
@@ -49,14 +70,34 @@ impl DecoderKind {
             17 => Some(Self::DrmSpectrumE),
             18 => Some(Self::DrmInfoB),
             19 => Some(Self::DrmInfoE),
+            20 => Some(Self::Dcf49),
+            21 => Some(Self::Hga22),
+            22 => Some(Self::Ddh47),
+            23 => Some(Self::Ddk2),
+            24 => Some(Self::Ddh7),
+            25 => Some(Self::Ddk9),
+            26 => Some(Self::Ddh9),
+            27 => Some(Self::Ddh8),
+            28 => Some(Self::Als162),
+            29 => Some(Self::Eczas225),
             _ => None,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Ft8 => "FT8",
-            Self::Dcf77 => "DCF-77",
-            Self::Dcf138 => "DCF-138",
+            Self::Dcf77 => "DCF77",
+            Self::Dcf39 => "DCF39",
+            Self::Dcf49 => "DCF49",
+            Self::Hga22 => "HGA22",
+            Self::Ddh47 => "DDH47",
+            Self::Ddk2 => "DDK2",
+            Self::Ddh7 => "DDH7",
+            Self::Ddk9 => "DDK9",
+            Self::Ddh9 => "DDH9",
+            Self::Ddh8 => "DDH8",
+            Self::Als162 => "ALS162",
+            Self::Eczas225 => "E-CZAS",
             Self::Rds => "RDS",
             Self::Cw => "CW TEXT",
             Self::Ft4 => "FT4",
@@ -74,6 +115,50 @@ impl DecoderKind {
             Self::DrmInfoB => "DRM B STATION INFO",
             Self::DrmInfoE => "DRM E STATION INFO",
         }
+    }
+
+    pub const fn is_efr(self) -> bool {
+        matches!(self, Self::Dcf39 | Self::Dcf49 | Self::Hga22)
+    }
+
+    pub const fn can_set_clock(self) -> bool {
+        matches!(self, Self::Dcf77 | Self::Als162) || self.is_efr()
+    }
+
+    pub const fn rtty_shift(self) -> Option<u16> {
+        match self {
+            Self::Ddh47 => Some(85),
+            Self::Ddk2 | Self::Ddh7 | Self::Ddk9 | Self::Ddh9 | Self::Ddh8 => Some(450),
+            _ => None,
+        }
+    }
+
+    pub fn station_choices(self) -> &'static [Self] {
+        if self.can_set_clock() || self == Self::Eczas225 {
+            &DCF_STATIONS
+        } else if self.rtty_shift().is_some() {
+            &PINNEBERG_STATIONS
+        } else {
+            &[]
+        }
+    }
+
+    pub const fn station_frequency(self) -> Option<u32> {
+        Some(match self {
+            Self::Dcf77 => 77_500,
+            Self::Dcf39 => 139_000,
+            Self::Dcf49 => 129_100,
+            Self::Hga22 => 135_600,
+            Self::Ddh47 => 147_300,
+            Self::Ddk2 => 4_583_000,
+            Self::Ddh7 => 7_646_000,
+            Self::Ddk9 => 10_100_800,
+            Self::Ddh9 => 11_039_000,
+            Self::Ddh8 => 14_467_300,
+            Self::Als162 => 162_000,
+            Self::Eczas225 => 225_000,
+            _ => return None,
+        })
     }
 
     pub const fn is_freedv(self) -> bool {
@@ -120,33 +205,42 @@ impl DecoderKind {
     }
 }
 
-/// Temporary receiver configuration for the two time services. DCF-138
-/// denotes the DCF39 service, nominally 139 kHz (tones 138830/139170 Hz).
-pub fn time_receiver_settings(
+/// Tune a named station for its decoder or audio monitor.
+pub fn station_receiver_settings(
     mut settings: crate::lionel::Settings,
     kind: DecoderKind,
 ) -> Option<crate::lionel::Settings> {
     use crate::lionel::Mode;
-    // Freeze the current physical input before changing frequency. Auto routing
-    // otherwise selects LF as soon as a time-service frequency is applied.
-    let input = settings.controls().input.actual(settings.frequency);
+    let carrier = kind.station_frequency()?;
+    if kind.rtty_shift().is_none() {
+        // Keep the physical input unchanged while receiving time signals.
+        settings.rf_input = settings.controls().input.actual(settings.frequency) as u8;
+    }
     match kind {
-        DecoderKind::Dcf77 => {
-            settings.frequency = 77_500;
+        DecoderKind::Dcf77 | DecoderKind::Eczas225 => {
+            settings.frequency = carrier;
             settings.mode = Mode::Am;
         }
-        DecoderKind::Dcf138 => {
-            settings.frequency = 137_830;
+        DecoderKind::Als162 => {
+            settings.frequency = carrier;
+            settings.mode = Mode::Nfm;
+        }
+        _ => {
+            let offset = if kind.is_efr() {
+                // The 340 Hz EFR tones fall at 1000 and 1340 Hz.
+                1_170
+            } else {
+                crate::lionel_rtty::CENTER_HZ
+            };
+            settings.frequency = carrier - offset;
             settings.mode = Mode::Usb;
         }
-        _ => return None,
     }
-    settings.rf_input = input as u8;
     Some(settings)
 }
 
-/// Restore the fields changed for time reception, preserving unrelated edits.
-pub fn restore_time_settings(
+/// Restore tuning and input selection while keeping volume edits.
+pub fn restore_station_settings(
     mut current: crate::lionel::Settings,
     original: crate::lionel::Settings,
 ) -> crate::lionel::Settings {
@@ -202,7 +296,13 @@ impl DecoderResult {
         let mut text = String::new();
         let _ = text.push_str(match kind {
             DecoderKind::Rds => "SEARCHING RDS",
-            DecoderKind::Dcf77 | DecoderKind::Dcf138 => "SEARCHING  PACKETS 0",
+            DecoderKind::Dcf77 | DecoderKind::Dcf39 | DecoderKind::Dcf49
+            | DecoderKind::Hga22 | DecoderKind::Als162 => {
+                "SEARCHING  PACKETS 0"
+            }
+            DecoderKind::Eczas225 => "AM MONITOR\nTUNE ONLY",
+            DecoderKind::Ddh47 | DecoderKind::Ddk2 | DecoderKind::Ddh7
+            | DecoderKind::Ddk9 | DecoderKind::Ddh9 | DecoderKind::Ddh8 => "LISTENING FOR RTTY",
             DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr | DecoderKind::Fst4w => {
                 "WAITING FOR UTC SLOT"
             }
@@ -257,18 +357,18 @@ mod tests {
     #[test]
     fn time_receivers_preserve_physical_input_and_expected_tuning() {
         let s = crate::lionel::Settings::default();
-        let dcf = time_receiver_settings(s, DecoderKind::Dcf77).unwrap();
+        let dcf = station_receiver_settings(s, DecoderKind::Dcf77).unwrap();
         assert_eq!(
             (dcf.frequency, dcf.mode, dcf.rf_input),
             (77_500, crate::lionel::Mode::Am, 2)
         );
-        let efr = time_receiver_settings(s, DecoderKind::Dcf138).unwrap();
+        let efr = station_receiver_settings(s, DecoderKind::Dcf39).unwrap();
         assert_eq!(
             (efr.frequency, efr.mode, efr.rf_input),
             (137_830, crate::lionel::Mode::Usb, 2)
         );
         let changed = crate::lionel::Settings { volume: 15, ..dcf };
-        let restored = restore_time_settings(changed, s);
+        let restored = restore_station_settings(changed, s);
         assert_eq!(
             (
                 restored.frequency,
@@ -278,18 +378,45 @@ mod tests {
             ),
             (s.frequency, s.mode, s.rf_input, 15)
         );
-        assert!(time_receiver_settings(s, DecoderKind::Ft8).is_none());
+        assert!(station_receiver_settings(s, DecoderKind::Ft8).is_none());
         for (frequency, expected_input) in [(100_000, 1), (14_200_000, 2), (100_000_000, 3)] {
             let auto = crate::lionel::Settings {
                 frequency,
                 rf_input: 0,
                 ..s
             };
-            for kind in [DecoderKind::Dcf77, DecoderKind::Dcf138] {
-                let tuned = time_receiver_settings(auto, kind).unwrap();
+            for kind in DCF_STATIONS {
+                let tuned = station_receiver_settings(auto, kind).unwrap();
                 assert_eq!(tuned.rf_input, expected_input);
-                assert_eq!(restore_time_settings(tuned, auto).rf_input, 0);
+                assert_eq!(restore_station_settings(tuned, auto).rf_input, 0);
             }
+        }
+    }
+
+    #[test]
+    fn each_station_has_a_valid_receiver_profile() {
+        use crate::lionel::{Mode, Receiver, Settings};
+        use DecoderKind::*;
+        let original = Settings { frequency: 7_240_000, rf_input: 0, ..Settings::default() };
+        let mut receiver = Receiver::default();
+        for (kind, dial, mode, input) in [
+            (Dcf77, 77_500, Mode::Am, 2),
+            (Dcf39, 137_830, Mode::Usb, 2),
+            (Dcf49, 127_930, Mode::Usb, 2),
+            (Hga22, 134_430, Mode::Usb, 2),
+            (Als162, 162_000, Mode::Nfm, 2),
+            (Eczas225, 225_000, Mode::Am, 2),
+            (Ddh47, 145_800, Mode::Usb, 0),
+            (Ddk2, 4_581_500, Mode::Usb, 0),
+            (Ddh7, 7_644_500, Mode::Usb, 0),
+            (Ddk9, 10_099_300, Mode::Usb, 0),
+            (Ddh9, 11_037_500, Mode::Usb, 0),
+            (Ddh8, 14_465_800, Mode::Usb, 0),
+        ] {
+            let tuned = station_receiver_settings(original, kind).unwrap();
+            assert_eq!((tuned.frequency, tuned.mode, tuned.rf_input), (dial, mode, input));
+            assert!(receiver.prepare(tuned), "{kind:?}");
+            receiver.finish(true);
         }
     }
     #[test]

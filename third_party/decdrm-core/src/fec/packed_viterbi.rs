@@ -34,6 +34,7 @@ fn survivors<const BASE: usize>(
         core::arch::asm!(
             ".cpu cortex-m33",
             "movs {decisions}, #0",
+            ".set .Ldrm_shift, 0",
             ".irp label,{l0},{l2},{l4},{l6},{l8},{l10},{l12},{l14}",
             "ldr {lo}, [{lower}], #4",
             "ldr {hi}, [{upper}], #4",
@@ -44,15 +45,14 @@ fn survivors<const BASE: usize>(
             "usub16 {odd}, {high_result}, {low_result}",
             "sel {low_result}, {low_result}, {high_result}",
             "sel {odd}, {zero}, {flags}",
-            "usad8 {odd}, {odd}, {zero}",
             "uadd16 {hi}, {hi}, {even}",
             "usub16 {high_result}, {hi}, {lo}",
             "sel {lo}, {lo}, {hi}",
             "sel {even}, {zero}, {flags}",
-            "usad8 {even}, {even}, {zero}",
-            "lsrs {decisions}, {decisions}, #4",
-            "orr {decisions}, {decisions}, {odd}, lsl #28",
-            "orr {decisions}, {decisions}, {even}, lsl #29",
+            "orr {odd}, {odd}, {even}, lsl #1",
+            "usad8 {odd}, {odd}, {zero}",
+            "orr {decisions}, {decisions}, {odd}, lsl #.Ldrm_shift",
+            ".set .Ldrm_shift, .Ldrm_shift + 4",
             "pkhbt {hi}, {low_result}, {lo}, lsl #16",
             "pkhtb {lo}, {lo}, {low_result}, asr #16",
             "strd {hi}, {lo}, [{next}], #8",
@@ -122,7 +122,7 @@ union States {
 
 const TRACEBACK: usize = 48;
 const CHUNK: usize = 64;
-const HISTORY: usize = TRACEBACK + CHUNK;
+const HISTORY: usize = (TRACEBACK + CHUNK).next_power_of_two();
 
 #[inline(always)]
 fn compact_pairs(mut bits: u32) -> u32 {
@@ -256,7 +256,7 @@ impl ViterbiDecoder {
         let size = masks.len().checked_sub(CONSTRAINT_LENGTH - 1)?;
         let mut emitted = 0;
         let mut processed = 0;
-        let mut next_prefix = HISTORY;
+        let mut next_prefix = TRACEBACK + CHUNK;
         let mut long_history = !WINDOW;
         out.clear();
         out.resize(size, 0);
@@ -266,13 +266,29 @@ impl ViterbiDecoder {
         }
 
         for &mask in masks {
-            let mut biases = [0i32; 3];
-            let mut remaining = mask;
-            while remaining != 0 {
-                let tap = remaining.trailing_zeros() as usize;
-                biases[tap % 3] += i32::from(coded.next()?);
-                remaining &= remaining - 1;
-            }
+            // These puncturing patterns dominate Mode E. Read their weights
+            // in transmission order without stepping through the mask.
+            let mut weight = || coded.next().map(i32::from);
+            let biases = match mask {
+                1 => [weight()?, 0, 0],
+                3 => [weight()?, weight()?, 0],
+                5 => [weight()?, 0, weight()?],
+                7 => [weight()?, weight()?, weight()?],
+                15 => {
+                    let (a, b, c) = (weight()?, weight()?, weight()?);
+                    [a + weight()?, b, c]
+                }
+                _ => {
+                    let mut sums = [0; 3];
+                    let mut remaining = mask;
+                    while remaining != 0 {
+                        let tap = remaining.trailing_zeros() as usize;
+                        sums[tap % 3] += weight()?;
+                        remaining &= remaining - 1;
+                    }
+                    sums
+                }
+            };
             // Consecutive predecessors differ in register bit 1. Pack
             // their costs into the low and high lanes and calculate both
             // together. The newest bit inverts every encoder output.

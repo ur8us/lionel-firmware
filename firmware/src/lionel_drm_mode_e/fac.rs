@@ -1,5 +1,5 @@
 //! DRM Mode E frame acquisition and fast-access channel (ETSI ES 201 980).
-use super::N;
+use super::{MAX_INTEGER_OFFSET, N};
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
     fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
@@ -124,6 +124,7 @@ pub struct FrameDecoder {
     sdc_decoder: Option<(bool, MlcDecoder)>,
     sdc: Option<ModeESdc>,
     frame: Option<u8>,
+    missed_fac: bool,
     msc_cells: Option<msc::CellBanks>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
@@ -158,6 +159,7 @@ impl FrameDecoder {
             sdc_decoder: None,
             sdc: None,
             frame: None,
+            missed_fac: false,
             msc_cells: decode_payload.then(msc::CellBanks::new),
             multiplex: None,
             msc: None,
@@ -220,6 +222,7 @@ impl FrameDecoder {
         self.sdc_cells.clear();
         self.sdc = None;
         self.frame = None;
+        self.missed_fac = false;
         self.multiplex = None;
         self.msc = None;
     }
@@ -237,7 +240,7 @@ impl FrameDecoder {
     fn sync(&self, bins: &[Cplx; N]) -> Option<i32> {
         let mut best = 0.55;
         let mut offset = None;
-        for ofs in -8..=8 {
+        for ofs in -MAX_INTEGER_OFFSET..=MAX_INTEGER_OFFSET {
             let mut sum = Cplx::new(0.0, 0.0);
             let mut power = 0.0;
             for ((k, _), pilot) in TIME.iter().zip(&self.time_refs) {
@@ -347,6 +350,7 @@ impl FrameDecoder {
         };
         self.filled = 0;
         if let Some(fac) = fac {
+            self.missed_fac = false;
             let frame = fac.frame_index();
             if self.frame.is_some_and(|expected| expected != frame) {
                 self.multiplex = None;
@@ -377,9 +381,107 @@ impl FrameDecoder {
                     }
                 }
             }
+        } else if self.frame.is_some() && !self.missed_fac {
+            // Keep the validated multiplex and symbol clock through one
+            // damaged FAC. A second consecutive miss resumes acquisition.
+            self.missed_fac = true;
         } else {
             self.reset();
         }
         fac
     }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn one_bad_fac_keeps_frame_alignment_but_two_restart_acquisition() {
+        let mut decoder = FrameDecoder::default();
+        decoder.frame = Some(2);
+        decoder.symbol = Some(26);
+
+        let empty = [Cplx::new(0.0, 0.0); N];
+        assert!(decoder.push_symbol(&empty).is_none());
+        assert_eq!(decoder.symbol, Some(27));
+        assert_eq!(decoder.frame, Some(2));
+
+        decoder.symbol = Some(26);
+        assert!(decoder.push_symbol(&empty).is_none());
+        assert!(decoder.symbol.is_none());
+        assert!(decoder.frame.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the Mode E I/Q recording in LIONEL_MODE_E_PCM"]
+    fn replay_loses_one_fac_without_losing_multiplex() {
+        use crate::lionel_drm_mode_e::Frontend;
+        use alloc::{boxed::Box, vec::Vec};
+
+        fn replay(samples: &[u8], erase_fac: bool) -> (usize, Vec<Vec<u8>>) {
+            let mut frontend = Frontend::default();
+            let mut decoder = FrameDecoder::default();
+            let mut metrics = Box::<MscMetrics>::new_uninit();
+            // The metrics workspace consists of finite floats and integers.
+            let mut metrics = unsafe {
+                metrics.as_mut_ptr().write_bytes(0, 1);
+                metrics.assume_init()
+            };
+            let mut symbols = 0;
+            let mut damaged = 0;
+            let mut control_frames = 0;
+            let mut payload = Vec::new();
+
+            for sample in samples.chunks_exact(4) {
+                let i = i16::from_le_bytes([sample[0], sample[1]]);
+                let q = i16::from_le_bytes([sample[2], sample[3]]);
+                if !frontend.push(i, q) {
+                    continue;
+                }
+                symbols += 1;
+                let bins = frontend.carriers();
+                let mut erased;
+                let input = if erase_fac
+                    && symbols > 850
+                    && damaged < 22
+                    && let Some(symbol @ 5..=26) = decoder.symbol
+                    && (damaged > 0 || symbol == 5)
+                {
+                    damaged += 1;
+                    erased = *bins;
+                    let first = [-82, -78, -90, -86][usize::from(symbol % 4)];
+                    let count = if symbol == 26 { 3 } else { 12 };
+                    for carrier in (first..=90).step_by(16).take(count) {
+                        let index = (carrier + decoder.offset).rem_euclid(N as i32) as usize;
+                        erased[index] = Cplx::new(0.0, 0.0);
+                    }
+                    &erased
+                } else {
+                    bins
+                };
+                if decoder.push_symbol_with_metrics(input, Some(&mut metrics)).is_some() {
+                    control_frames += 1;
+                }
+                if let Some(block) = decoder.take_msc() {
+                    payload.push(block.frame.bits);
+                }
+            }
+            if erase_fac {
+                assert_eq!(damaged, 22);
+            }
+            (control_frames, payload)
+        }
+
+        let path = std::env::var_os("LIONEL_MODE_E_PCM").unwrap();
+        let samples = std::fs::read(path).unwrap();
+        let (good_control_frames, good_payload) = replay(&samples, false);
+        let (damaged_control_frames, damaged_payload) = replay(&samples, true);
+        assert!(good_payload.len() > 20);
+        assert_eq!(damaged_control_frames + 1, good_control_frames);
+        assert_eq!(damaged_payload.len(), good_payload.len());
+        assert!(damaged_payload == good_payload);
+    }
+
 }

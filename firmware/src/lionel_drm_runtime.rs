@@ -13,13 +13,17 @@ use core::{
     mem::MaybeUninit,
     ops::Range,
     ptr::{NonNull, null_mut},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 #[cfg(feature = "drm-hf-audio")]
 use embassy_sync::channel::Channel;
 use linked_list_allocator::Heap;
-use decdrm_embedded_core::fec::BitMetric;
+use decdrm_embedded_core::{Cplx, fec::BitMetric};
+use astra918_firmware::lionel_drm_mode_e::{
+    CARRIER_COUNT, FFT_BINS, Frontend as ModeEFrontend, MAX_INTEGER_OFFSET, Timing as ModeETiming,
+    pack_symbol_bin, unpack_symbol_bin,
+};
 
 struct Storage {
     fast: Heap,
@@ -231,22 +235,23 @@ const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
 const _: () = assert!(SPILL_BYTES < MIN_PSRAM_BYTES as usize);
 const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
 static SPILL_BASE: AtomicUsize = AtomicUsize::new(0);
-static IQ: IqRing<IQ_BLOCKS> = IqRing::new();
-static IQ_SPILL: IqRing<SPILL_BLOCKS> = IqRing::new();
+static IQ: CaptureRing<IQ_BLOCKS> = CaptureRing::new();
+static IQ_SPILL: CaptureRing<SPILL_BLOCKS> = CaptureRing::new();
 static SCAN_CAPTURED: AtomicU32 = AtomicU32::new(0);
 static MODE_E_READY: AtomicU32 = AtomicU32::new(0);
 pub fn accepting_iq(generation: u32) -> bool {
+    let mode_e = MODE_E_READY.load(Ordering::Acquire);
+    let requested_mode_e = generation & crate::DECODER_MASK == crate::DecoderKind::DrmVhf as u32;
     SCAN_CAPTURED.load(Ordering::Acquire) != generation
-        && (generation & crate::DECODER_MASK != crate::DecoderKind::DrmVhf as u32
-            || MODE_E_READY.load(Ordering::Acquire) == generation)
+        && mode_e == if requested_mode_e { generation } else { 0 }
 }
 
-struct IqRing<const N: usize> {
+struct CaptureRing<const N: usize> {
     write: AtomicU32,
     read: AtomicU32,
 }
 
-impl<const N: usize> IqRing<N> {
+impl<const N: usize> CaptureRing<N> {
     const fn new() -> Self {
         assert!(N.is_power_of_two());
         Self { write: AtomicU32::new(0), read: AtomicU32::new(0) }
@@ -257,7 +262,7 @@ impl<const N: usize> IqRing<N> {
         self.write.load(Ordering::Acquire).wrapping_sub(read).min(N as u32)
     }
 
-    fn writable(&self, base: *mut Iq) -> Option<(u32, *mut Iq)> {
+    fn writable<T>(&self, base: *mut T) -> Option<(u32, *mut T)> {
         let write = self.write.load(Ordering::Relaxed);
         if base.is_null() || write.wrapping_sub(self.read.load(Ordering::Acquire)) == N as u32 {
             return None;
@@ -271,17 +276,17 @@ impl<const N: usize> IqRing<N> {
         self.write.store(write.wrapping_add(1), Ordering::Release);
     }
 
-    fn front_order(&self, base: *mut Iq) -> Option<u32> {
+    fn front_order<T>(&self, base: *mut T, order: impl FnOnce(&T) -> u32) -> Option<u32> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
             return None;
         }
         // Only the consumer releases this slot. The write index publishes
         // the complete record before the consumer can see its order.
-        Some(unsafe { (&raw const (*base.add(read as usize & (N - 1))).order).read() })
+        Some(order(unsafe { &*base.add(read as usize & (N - 1)) }))
     }
 
-    fn consume<T>(&self, base: *mut Iq, process: impl FnOnce(&Iq) -> T) -> Option<T> {
+    fn consume<T, R>(&self, base: *mut T, process: impl FnOnce(&T) -> R) -> Option<R> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
             return None;
@@ -293,7 +298,7 @@ impl<const N: usize> IqRing<N> {
         Some(result)
     }
 
-    fn take(&self, base: *mut Iq) -> Option<Iq> {
+    fn take<T: Copy>(&self, base: *mut T) -> Option<T> {
         self.consume(base, |block| *block)
     }
 }
@@ -305,7 +310,7 @@ pub fn capture_iq<const STRIDE: usize>(
     generation: u32,
     allow_spill: bool,
 ) -> Result<Option<bool>, astra918_firmware::Error> {
-    let fast = IQ.writable((&raw mut FAST_HEAP).cast());
+    let fast = IQ.writable((&raw mut FAST_HEAP).cast::<Iq>());
     let slot = fast.or_else(|| {
         if allow_spill {
             IQ_SPILL.writable(SPILL_BASE.load(Ordering::Acquire) as *mut Iq)
@@ -338,32 +343,240 @@ pub fn capture_iq<const STRIDE: usize>(
 }
 
 fn read_iq<T>(process: impl FnOnce(&Iq) -> T) -> Option<T> {
-    let fast = (&raw mut FAST_HEAP).cast();
+    let fast = (&raw mut FAST_HEAP).cast::<Iq>();
     let spill = SPILL_BASE.load(Ordering::Acquire) as *mut Iq;
-    let mut first = IQ.front_order(fast);
-    let mut second = IQ_SPILL.front_order(spill);
+    if capture_in_spill(&IQ, fast, &IQ_SPILL, spill, |block| block.order) {
+        // Stage the spilled record in SRAM before processing it.
+        IQ_SPILL.take(spill).as_ref().map(process)
+    } else {
+        IQ.consume(fast, process)
+    }
+}
+
+fn capture_in_spill<const FAST: usize, const SPILL: usize, T>(
+    fast_ring: &CaptureRing<FAST>, fast: *mut T, spill_ring: &CaptureRing<SPILL>, spill: *mut T,
+    order: impl Fn(&T) -> u32,
+) -> bool {
+    let mut first = fast_ring.front_order(fast, &order);
+    let mut second = spill_ring.front_order(spill, &order);
     // The other queue may have published an earlier block between the
     // two checks. An acquire of the later block makes it visible.
     if first.is_none() && second.is_some() {
-        first = IQ.front_order(fast);
+        first = fast_ring.front_order(fast, &order);
     } else if first.is_some() && second.is_none() {
-        second = IQ_SPILL.front_order(spill);
+        second = spill_ring.front_order(spill, &order);
     }
     match (first, second) {
-        (None, None) => None,
-        (None, Some(_)) => IQ_SPILL.take(spill).as_ref().map(process),
+        (None, Some(_)) => true,
         // At most the capacity of the two rings can separate the heads.
-        (Some(a), Some(b)) if (a.wrapping_sub(b) as i32) > 0 => {
-            // Stage only the 256-byte payload of a spill slot before DSP
-            // to avoid holding it or repeatedly fetching it across QSPI.
-            IQ_SPILL.take(spill).as_ref().map(process)
-        }
-        (Some(_), _) => IQ.consume(fast, process),
+        (Some(a), Some(b)) => (a.wrapping_sub(b) as i32) > 0,
+        _ => false,
     }
 }
 
 fn dequeue_iq() -> Option<Iq> {
     read_iq(|block| *block)
+}
+
+const MODE_E_FAST_SLOTS: usize = 32;
+const MODE_E_SPILL_SLOTS: usize = 512;
+const MODE_E_RATE: u32 = astra918_firmware::USB_DECIMATED_RATE;
+const MODE_E_EDGE: usize = CARRIER_COUNT as usize / 2 + MAX_INTEGER_OFFSET as usize;
+
+#[derive(Clone, Copy)]
+struct ModeESymbolStamp {
+    index: u64,
+    order: u32,
+    epoch: u32,
+}
+
+struct ModeESymbol {
+    // A complex value fits in one word as two bfloat16 values.
+    // Preserve the whole occupied band and every integer CFO search bin.
+    carriers: [u32; 2 * MODE_E_EDGE + 1],
+    stamp: ModeESymbolStamp,
+}
+
+fn read_mode_e_symbol(bins: &mut [Cplx; FFT_BINS]) -> Option<ModeESymbolStamp> {
+    let fast = (&raw mut FAST_HEAP).cast::<ModeESymbol>();
+    let spill = SPILL_BASE.load(Ordering::Relaxed) as *mut ModeESymbol;
+    let unpack = |symbol: &ModeESymbol| {
+        let (positive, negative) = bins.split_at_mut(FFT_BINS - MODE_E_EDGE);
+        for (bin, &packed) in positive[..=MODE_E_EDGE].iter_mut().chain(negative).zip(&symbol.carriers) {
+            *bin = unpack_symbol_bin(packed);
+        }
+        symbol.stamp
+    };
+    if capture_in_spill(&MODE_E_SYMBOLS, fast, &MODE_E_SPILL, spill, |slot| slot.stamp.order) {
+        MODE_E_SPILL.consume(spill, unpack)
+    } else {
+        MODE_E_SYMBOLS.consume(fast, unpack)
+    }
+}
+
+const _: () = assert!(MODE_E_FAST_SLOTS * size_of::<ModeESymbol>() <= IQ_BYTES);
+const _: () = assert!(MODE_E_SPILL_SLOTS * size_of::<ModeESymbol>() <= SPILL_BYTES);
+const _: () = assert!(align_of::<ModeESymbol>() <= align_of::<u64>());
+static MODE_E_SYMBOLS: CaptureRing<MODE_E_FAST_SLOTS> = CaptureRing::new();
+static MODE_E_SPILL: CaptureRing<MODE_E_SPILL_SLOTS> = CaptureRing::new();
+static MODE_E_FRONTEND: AtomicPtr<ModeEInput> = AtomicPtr::new(null_mut());
+static MODE_E_LEASE: AtomicBool = AtomicBool::new(false);
+static MODE_E_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static MODE_E_CONFIDENCE: AtomicU32 = AtomicU32::new(0);
+static MODE_E_TIMING: AtomicU32 = AtomicU32::new(0);
+static MODE_E_POWER: AtomicU32 = AtomicU32::new(0);
+static MODE_E_PADDED: AtomicU32 = AtomicU32::new(0);
+static MODE_E_IQ_LOST: AtomicU32 = AtomicU32::new(0);
+static MODE_E_FRONTEND_US: AtomicU32 = AtomicU32::new(0);
+static MODE_E_FRONTEND_PEAK: AtomicU32 = AtomicU32::new(0);
+
+struct ModeEInput {
+    frontend: ModeEFrontend,
+    next: Option<u64>,
+    epoch: u32,
+    order: u32,
+    power: u32,
+}
+
+struct ModeELease;
+
+impl ModeELease {
+    fn try_lock() -> Option<Self> {
+        MODE_E_LEASE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| Self)
+    }
+}
+
+impl Drop for ModeELease {
+    fn drop(&mut self) {
+        MODE_E_LEASE.store(false, Ordering::Release);
+    }
+}
+
+struct ModeESession<'a>(PhantomData<&'a mut ModeEInput>);
+
+impl<'a> ModeESession<'a> {
+    fn start(memory: &'a mut MaybeUninit<ModeEInput>, command: u32) -> Self {
+        // No other DRM reader runs during this session. Core 0 starts
+        // publishing to the shared PSRAM ring after MODE_E_READY is set.
+        while dequeue_iq().is_some() {}
+        let fast_end = MODE_E_SYMBOLS.write.load(Ordering::Relaxed);
+        MODE_E_SYMBOLS.read.store(fast_end, Ordering::Relaxed);
+        let spill_end = MODE_E_SPILL.write.load(Ordering::Relaxed);
+        MODE_E_SPILL.read.store(spill_end, Ordering::Relaxed);
+        for stat in [&MODE_E_SAMPLES, &MODE_E_CONFIDENCE, &MODE_E_TIMING, &MODE_E_POWER,
+            &MODE_E_PADDED, &MODE_E_IQ_LOST, &MODE_E_FRONTEND_US, &MODE_E_FRONTEND_PEAK]
+        {
+            stat.store(0, Ordering::Relaxed);
+        }
+        let input = memory.write(ModeEInput {
+            frontend: ModeEFrontend::default(), next: None, epoch: 0, order: 0, power: 0,
+        });
+        MODE_E_FRONTEND.store(input, Ordering::Release);
+        MODE_E_READY.store(command, Ordering::Release);
+        cortex_m::asm::sev();
+        Self(PhantomData)
+    }
+}
+
+impl Drop for ModeESession<'_> {
+    fn drop(&mut self) {
+        // Wait for the current capture block before releasing the workspace
+        // or returning the shared PSRAM region to the raw I/Q ring.
+        loop {
+            if let Some(_lease) = ModeELease::try_lock() {
+                MODE_E_FRONTEND.store(null_mut(), Ordering::Relaxed);
+                MODE_E_READY.store(0, Ordering::Release);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+pub fn capture_mode_e(
+    capture: &mut crate::capture::Capture,
+    generation: u32,
+) -> Result<Option<bool>, astra918_firmware::Error> {
+    let Some(_lease) = ModeELease::try_lock() else { return Ok(None) };
+    if MODE_E_READY.load(Ordering::Acquire) != generation
+        || crate::DECODER_COMMAND.load(Ordering::Acquire) != generation
+    {
+        return Ok(None);
+    }
+    let ptr = MODE_E_FRONTEND.load(Ordering::Acquire);
+    // SAFETY: The published object remains live until the core 1 session
+    // takes this lease, and only this capture task can change its contents.
+    let Some(input) = (unsafe { ptr.as_mut() }) else { return Ok(None) };
+    let started = embassy_time::Instant::now();
+    let mut block = [(0, 0); IQ_SAMPLES];
+    let Some(index) = capture.read_stride::<2>(IQ_SAMPLES, |offset, sample| block[offset] = sample)?
+    else {
+        return Ok(None);
+    };
+    let mut padding = 0;
+    if let Some(expected) = input.next.filter(|&next| next != index) {
+        let missing = index.saturating_sub(expected).div_ceil(IQ_SAMPLES as u64).max(1);
+        MODE_E_IQ_LOST.fetch_add(missing.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+        if input.frontend.timing().is_some()
+            && index.checked_sub(expected) == Some(IQ_SAMPLES as u64)
+        {
+            padding = IQ_SAMPLES;
+            MODE_E_PADDED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            input.frontend.reset();
+            input.epoch = input.epoch.wrapping_add(1);
+        }
+    }
+    input.next = Some(index + IQ_SAMPLES as u64);
+    let (i, q) = block[0];
+    let power = i32::from(i).unsigned_abs().pow(2) + i32::from(q).unsigned_abs().pow(2);
+    input.power = input.power - input.power / 256 + power / 256;
+    let mut accepted = true;
+    for (i, q) in core::iter::repeat_n((0, 0), padding).chain(block) {
+        if input.frontend.push_filtered(i, q) {
+            let fast = MODE_E_SYMBOLS.writable((&raw mut FAST_HEAP).cast::<ModeESymbol>());
+            let slot = fast.or_else(|| {
+                MODE_E_SPILL.writable(SPILL_BASE.load(Ordering::Relaxed) as *mut ModeESymbol)
+            });
+            if let Some((write, slot)) = slot {
+                // SAFETY: The producer exclusively owns this unpublished slot.
+                let bins = input.frontend.carriers();
+                let occupied = bins[..=MODE_E_EDGE].iter().chain(&bins[FFT_BINS - MODE_E_EDGE..]);
+                unsafe {
+                    let carriers = (&raw mut (*slot).carriers).cast::<u32>();
+                    for (offset, &bin) in occupied.enumerate() {
+                        carriers.add(offset).write(pack_symbol_bin(bin));
+                    }
+                    (&raw mut (*slot).stamp).write(ModeESymbolStamp {
+                        index, order: input.order, epoch: input.epoch,
+                    });
+                }
+                if fast.is_some() {
+                    MODE_E_SYMBOLS.publish(write);
+                } else {
+                    MODE_E_SPILL.publish(write);
+                }
+            } else {
+                accepted = false;
+            }
+            input.order = input.order.wrapping_add(1);
+        }
+    }
+    let timing = input.frontend.timing();
+    let confidence = timing.map_or(0, |timing| timing.confidence.to_bits());
+    MODE_E_CONFIDENCE.store(confidence, Ordering::Relaxed);
+    let timing_word = timing.map_or(0, |timing| {
+        let centihz = (timing.offset_hz * 100.0) as i16;
+        (u32::from(centihz as u16) << 16) | timing.phase as u32
+    });
+    MODE_E_TIMING.store(timing_word, Ordering::Relaxed);
+    MODE_E_POWER.store(input.power, Ordering::Relaxed);
+    MODE_E_SAMPLES.store(index as u32, Ordering::Relaxed);
+    let elapsed = started.elapsed().as_micros() as u32;
+    MODE_E_FRONTEND_US.fetch_add(elapsed, Ordering::Relaxed);
+    MODE_E_FRONTEND_PEAK.fetch_max(elapsed, Ordering::Relaxed);
+    Ok(Some(accepted))
 }
 pub static SELECT: AtomicU32 = AtomicU32::new(u32::MAX);
 pub static CHANNEL: AtomicU32 = AtomicU32::new(0);
@@ -1040,18 +1253,15 @@ pub fn receive_mode_e(
 ) {
     use astra918_firmware::{
         lionel_drm::{Lock, receiver::Services},
-        lionel_drm_mode_e::{CARRIER_COUNT, FrameDecoder, Frontend, MscMetrics},
+        lionel_drm_mode_e::{CARRIER_COUNT, FrameDecoder, MscMetrics},
     };
-    use embassy_time::Instant;
+    use embassy_time::{Duration, Instant};
 
-    const SYMBOL_SAMPLES: u64 = 300;
-    const RATE: u32 = astra918_firmware::USB_DECIMATED_RATE;
-    const REPORT_BLOCKS: usize = RATE as usize / IQ_SAMPLES;
-    const METRIC_COUNT: usize = size_of::<MscMetrics>().div_ceil(size_of::<u64>());
-    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(METRIC_COUNT));
-    let mut metrics = (metric_words.len() >= METRIC_COUNT).then(|| {
-        // SAFETY: this exclusive aligned workspace is large enough. Zero
-        // initializes every f32 member of the equalizer cells and i16 cost.
+    const METRIC_WORDS: usize = size_of::<MscMetrics>().div_ceil(size_of::<u64>());
+    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(METRIC_WORDS));
+    let mut metrics = (metric_words.len() >= METRIC_WORDS).then(|| {
+        // SAFETY: This exclusive aligned workspace is large enough. Each
+        // member of MscMetrics has a valid all-zero representation.
         unsafe {
             let ptr = metric_words.as_mut_ptr().cast::<MscMetrics>();
             ptr.write_bytes(0, 1);
@@ -1059,125 +1269,133 @@ pub fn receive_mode_e(
         }
     });
     let _receive_sram = ReceiveSram::borrow(spare);
-
     let initial_drops = dropped.load(Ordering::Relaxed);
-    let mut frontend = Frontend::default();
     let mut decoder = FrameDecoder::default();
     let mut services = Services::default();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
     let mut last_fac = None;
-    let mut next = None;
-    let mut report_blocks = 0;
-    let mut power_sum = 0u64;
-    let mut bucket = 0;
-    let mut bucket_us = 0;
-    let mut peak_us = 0;
+    let mut last_index = 0u32;
+    let mut expected_order = 0;
+    let mut epoch = 0;
+    let mut report_at = Instant::now() + Duration::from_secs(1);
+    let mut status_at = Instant::now();
+    let mut decode_us = 0u32;
+    let mut peak_us = 0u32;
     let mut selected = u32::MAX;
-    // Do not start feeding the short SRAM queue while this core allocates
-    // the demodulator and clears its metrics.
-    MODE_E_READY.store(command, Ordering::Release);
-    cortex_m::asm::sev();
+    let mut capture_resets = 0u32;
+    let mut bins = [Cplx::new(0.0, 0.0); FFT_BINS];
+    // The frontend uses the same session stack space as before. Core 0
+    // borrows it until the session releases the last outstanding update.
+    let mut frontend = MaybeUninit::uninit();
+    let _session = ModeESession::start(&mut frontend, command);
     while command == current.load(Ordering::Acquire) {
-        if read_iq(|iq| {
-            if iq.generation != command {
-                return;
-            }
-            if next.is_some_and(|n| n != iq.index) {
-                frontend.reset();
+        let stage = services.stage();
+        let started = Instant::now();
+        let symbol = read_mode_e_symbol(&mut bins);
+        if let Some(symbol) = symbol {
+            if symbol.order != expected_order || symbol.epoch != epoch {
+                epoch = symbol.epoch;
                 decoder.reset();
                 services.reset();
                 last_fac = None;
                 AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                previous = Status::default();
-                REPORT.signal((command, Status::default()));
+                capture_resets = capture_resets.saturating_add(1);
             }
-            next = Some(iq.index + iq.samples.len() as u64);
-            let started = Instant::now();
-            let (i, q) = iq.samples[0];
-            power_sum += u64::from(i32::from(i).unsigned_abs().pow(2))
-                + u64::from(i32::from(q).unsigned_abs().pow(2));
-            let stage = services.stage();
-            for &(i, q) in &iq.samples {
-                if frontend.push_filtered(i, q) {
-                    if let Some(frame) =
-                        decoder.push_symbol_with_metrics(frontend.carriers(), metrics.as_deref_mut())
-                    {
-                        fac = fac.saturating_add(1);
-                        services.update_mode_e_fac(frame);
-                        last_fac = Some(iq.index);
-                    }
-                    if let Some(block) = decoder.take_sdc() {
-                        sdc = sdc.saturating_add(1);
-                        services.update_sdc(&block.data);
-                    }
-                    if let Some(block) = decoder.take_msc() {
-                        msc = msc.saturating_add(1);
-                        let request = SELECT.load(Ordering::Relaxed);
-                        if request != selected {
-                            selected = request;
-                            services.select(u8::try_from(selected).ok());
-                            AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                            AUDIO_GENERATION.store(0, Ordering::Release);
-                        }
-                        services.push_mode_e(&block, |id, params, data, crc| {
-                            queue_audio(command, current, id, &params.type9_bytes, data, crc);
-                        });
-                    }
+            expected_order = symbol.order.wrapping_add(1);
+            last_index = symbol.index as u32;
+
+            if let Some(frame) =
+                decoder.push_symbol_with_metrics(&bins, metrics.as_deref_mut())
+            {
+                fac = fac.saturating_add(1);
+                services.update_mode_e_fac(frame);
+                last_fac = Some(last_index);
+            }
+            if let Some(block) = decoder.take_sdc() {
+                sdc = sdc.saturating_add(1);
+                services.update_sdc(&block.data);
+            }
+            if let Some(block) = decoder.take_msc() {
+                msc = msc.saturating_add(1);
+                let request = SELECT.load(Ordering::Relaxed);
+                if request != selected {
+                    selected = request;
+                    services.select(u8::try_from(selected).ok());
+                    AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    AUDIO_GENERATION.store(0, Ordering::Release);
                 }
+                services.push_mode_e(&block, |id, params, data, crc| {
+                    queue_audio(command, current, id, &params.type9_bytes, data, crc);
+                });
             }
-            let current_bucket = iq.index / SYMBOL_SAMPLES;
-            if current_bucket != bucket {
-                peak_us = peak_us.max(bucket_us);
-                bucket = current_bucket;
-                bucket_us = 0;
+            let elapsed = started.elapsed().as_micros() as u32;
+            decode_us += elapsed;
+            peak_us = peak_us.max(elapsed);
+        }
+        let now = Instant::now();
+        if stage != services.stage() || now >= status_at {
+            status_at = now + Duration::from_millis(100);
+            let page = PAGE.load(Ordering::Relaxed);
+            services.page = page as u16;
+            services.offset = (page >> 16) as u16;
+            services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
+            let confidence = f32::from_bits(MODE_E_CONFIDENCE.load(Ordering::Relaxed));
+            let index = if symbol.is_some() {
+                last_index
+            } else {
+                MODE_E_SAMPLES.load(Ordering::Relaxed)
+            };
+            let lock = if last_fac.is_some_and(|last| index.wrapping_sub(last) < MODE_E_RATE / 4) {
+                Lock::Locked
+            } else if confidence > 0.0 {
+                Lock::Tracking
+            } else {
+                Lock::Searching
+            };
+            let mut status = Status {
+                lock,
+                mode: 'E',
+                bandwidth_hz: 100_000,
+                carriers: (lock == Lock::Locked).then_some(CARRIER_COUNT),
+                snr_db: (lock == Lock::Locked && confidence > 0.0).then(|| {
+                    ModeETiming::snr_for_confidence(confidence)
+                }),
+                audio: lock == Lock::Locked && AUDIO_GENERATION.load(Ordering::Acquire) == command,
+                audio_backend: cfg!(feature = "drm-hf-audio"),
+                ..Status::default()
+            };
+            if lock == Lock::Locked {
+                status = services.status(status);
             }
-            bucket_us += started.elapsed().as_micros();
-            report_blocks += 1;
-            if stage != services.stage() || report_blocks == REPORT_BLOCKS {
-                let page = PAGE.load(Ordering::Relaxed);
-                services.page = page as u16;
-                services.offset = (page >> 16) as u16;
-                services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
-                let timing = frontend.timing();
-                let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < u64::from(RATE / 4)) {
-                    Lock::Locked
-                } else if timing.is_some() {
-                    Lock::Tracking
-                } else {
-                    Lock::Searching
-                };
-                let mut status = Status {
-                    lock,
-                    mode: 'E',
-                    bandwidth_hz: 100_000,
-                    carriers: (lock == Lock::Locked).then_some(CARRIER_COUNT),
-                    audio: lock == Lock::Locked && AUDIO_GENERATION.load(Ordering::Acquire) == command,
-                    audio_backend: cfg!(feature = "drm-hf-audio"),
-                    ..Status::default()
-                };
-                if lock == Lock::Locked {
-                    status = services.status(status);
-                }
-                if status != previous {
-                    previous = status.clone();
-                    REPORT.signal((command, status));
-                }
+            if status != previous {
+                previous = status.clone();
+                REPORT.signal((command, status));
             }
-            if report_blocks == REPORT_BLOCKS {
-                let timing = frontend.timing();
-                let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
-                let power = (power_sum / REPORT_BLOCKS as u64) as u32;
-                let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);
-                defmt::info!(
-                    "DRM Mode E: fac={} sdc={} msc={} aac={} peak_us={} iq_lost={} power={} cp={} queued={}",
-                    fac, sdc, msc, services.access_units, peak_us, drops, power, cp, IQ.pending() + IQ_SPILL.pending()
-                );
-                report_blocks = 0;
-                power_sum = 0;
-                peak_us = 0;
-            }
-        }).is_none() {
+        }
+        if now >= report_at {
+            report_at = now + Duration::from_secs(1);
+            let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
+            let power = MODE_E_POWER.load(Ordering::Relaxed);
+            let cp = (f32::from_bits(MODE_E_CONFIDENCE.load(Ordering::Relaxed)) * 100.0) as u32;
+            defmt::info!(
+                "DRM Mode E: fac={} sdc={} msc={} aac={} peak_us={} iq_lost={} power={} cp={} queued={} padded_gaps={} capture_resets={}",
+                fac, sdc, msc, services.access_units, peak_us,
+                MODE_E_IQ_LOST.load(Ordering::Relaxed), power, cp,
+                MODE_E_SYMBOLS.pending() + MODE_E_SPILL.pending(),
+                MODE_E_PADDED.load(Ordering::Relaxed), capture_resets
+            );
+            let timing = MODE_E_TIMING.load(Ordering::Relaxed);
+            defmt::info!(
+                "DRM Mode E CPU: frontend_us={} frontend_peak={} decode_us={} symbols_lost={} phase={} cfo_centihz={}",
+                MODE_E_FRONTEND_US.swap(0, Ordering::Relaxed),
+                MODE_E_FRONTEND_PEAK.swap(0, Ordering::Relaxed), decode_us, drops,
+                timing as u16, (timing >> 16) as i16
+            );
+            decode_us = 0;
+            peak_us = 0;
+        }
+        if symbol.is_none() {
             cortex_m::asm::wfe();
         }
     }

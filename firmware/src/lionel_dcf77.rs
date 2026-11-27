@@ -346,4 +346,33 @@ mod tests {
         assert_eq!(found, decode(&b));
         assert_eq!(d.packets, 1);
     }
+
+    #[test]
+    fn als162_phase_code_survives_discriminator_offset_and_noise() {
+        let bits = frame();
+        let mut phase = crate::lionel_als162::PhasePulse::default();
+        let mut decoder = Decoder::default();
+        let mut found = None;
+        for second in 57..=120 {
+            let position = second % 60;
+            let duration = match position {
+                59 => 0,
+                position if second >= 60 && bits[position] => 2400,
+                _ => 1200,
+            };
+            for sample in 0..12_000 {
+                // The 25/50/25 ms phase slopes produce ±6.37 Hz deviation.
+                let slope = if sample < duration {
+                    if (300..900).contains(&((sample + 31) % 1200)) { -83 } else { 83 }
+                } else {
+                    0
+                };
+                let noise = (sample * 997 % 131) as i16 - 65;
+                let envelope = phase.envelope(420 + slope + noise);
+                found = decoder.push(envelope).or(found);
+            }
+        }
+        assert_eq!(found, decode(&bits));
+        assert_eq!(decoder.packets, 1);
+    }
 }

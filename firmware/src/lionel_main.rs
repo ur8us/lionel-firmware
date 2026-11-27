@@ -31,7 +31,7 @@ use astra918_firmware::{
     lionel_codec::{self, Rate},
     lionel_dcf39, lionel_dcf77,
     lionel_decoder::{AudioBlock, BLOCK_SAMPLES, DecoderKind, DecoderResult, StreamTracker},
-    lionel_dsp::ReceiveDsp,
+    lionel_dsp::{NarrowSpeakerGain, ReceiveDsp},
     lionel_fst4w, lionel_ft8,
     lionel_meter::SignalMeter,
     lionel_persistence, lionel_rds,
@@ -473,8 +473,9 @@ impl<'a> TimedSession<'a> {
 enum DecoderSession<'a> {
     Idle,
     Timed(TimedSession<'a>),
-    Dcf77(lionel_dcf77::Decoder),
-    Dcf138(lionel_dcf39::Decoder),
+    TimePulse(lionel_dcf77::Decoder, Option<astra918_firmware::lionel_als162::PhasePulse>),
+    Efr(lionel_dcf39::Decoder),
+    Rtty(astra918_firmware::lionel_rtty::Decoder),
     Rds(lionel_rds::Decoder, astra918_firmware::lionel_dsp::FmMultiplex),
     Fm(astra918_firmware::lionel_analyzer::FmAnalyzer, astra918_firmware::lionel_dsp::FmMultiplex),
     Cw(astra918_firmware::lionel_cw::Decoder),
@@ -484,8 +485,13 @@ enum DecoderSession<'a> {
 impl<'a> DecoderSession<'a> {
     fn new(workspace: &'a mut [MaybeUninit<u64>], kind: DecoderKind) -> Self {
         match kind {
-            DecoderKind::Dcf77 => Self::Dcf77(Default::default()),
-            DecoderKind::Dcf138 => Self::Dcf138(Default::default()),
+            DecoderKind::Dcf77 => Self::TimePulse(Default::default(), None),
+            DecoderKind::Als162 => Self::TimePulse(Default::default(), Some(Default::default())),
+            _ if kind.is_efr() => Self::Efr(Default::default()),
+            DecoderKind::Ddh47 | DecoderKind::Ddk2 | DecoderKind::Ddh7
+            | DecoderKind::Ddk9 | DecoderKind::Ddh9 | DecoderKind::Ddh8 => {
+                Self::Rtty(astra918_firmware::lionel_rtty::Decoder::new(kind.rtty_shift().unwrap()))
+            }
             DecoderKind::Rds => Self::Rds(Default::default(), Default::default()),
             DecoderKind::FmAnalysis => Self::Fm(Default::default(), Default::default()),
             DecoderKind::Cw => Self::Cw(Default::default()),
@@ -626,6 +632,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut previous_efr: Option<(u32, u64)> = None;
     let mut efr_packets = 0u32;
     let mut last_efr_time: Option<lionel_dcf77::DateTime> = None;
+    let mut rtty_changed = false;
     let mut last_page = u32::MAX;
     let mut session = DecoderSession::new(workspace, kind);
     let mut timed_head = 0usize;
@@ -650,16 +657,20 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 continue;
             }
             let continuous = stream.accept(&block);
-            if let DecoderSession::Dcf77(dcf) = &mut session
-                && block.mode == Mode::Am
+            if let DecoderSession::TimePulse(dcf, phase) = &mut session
+                && block.mode == if phase.is_some() { Mode::Nfm } else { Mode::Am }
                 && block.sample_rate == 12_000
             {
                 if !continuous {
                     *dcf = lionel_dcf77::Decoder::default();
+                    if let Some(phase) = phase {
+                        *phase = Default::default();
+                    }
                     previous_minute = None;
                 }
                 for sample in &block.samples[..usize::from(block.len)] {
-                    if let Some(utc) = dcf.push(*sample) {
+                    let envelope = phase.as_mut().map_or(*sample, |phase| phase.envelope(*sample));
+                    if let Some(utc) = dcf.push(envelope) {
                         dcf_packets = dcf_packets.saturating_add(1);
                         last_dcf_time = Some(utc);
                         let current_minute = utc.minute_number();
@@ -677,7 +688,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     let mut text = String::new();
                     let _ = write!(
                         text,
-                        "{}  PACKETS {}\nBITS {}/59  ERR {}",
+                        "{}\nPACKETS {}\nBITS {}/59 ERR {}",
                         match DECODER_CLOCK_STATE.load(Ordering::Acquire) {
                             1 => "CLOCK SET",
                             2 => "CLOCK ERROR",
@@ -693,13 +704,13 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     }
                     let _ = DECODER_RESULTS.try_send(DecoderResult {
                         generation: command,
-                        kind: DecoderKind::Dcf77,
+                        kind,
                         page: 0,
                         page_count: 1,
                         text,
                     });
                 }
-            } else if let DecoderSession::Dcf138(efr) = &mut session
+            } else if let DecoderSession::Efr(efr) = &mut session
                 && block.mode == Mode::Usb
                 && block.sample_rate == 12_000
             {
@@ -735,11 +746,12 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     let mut text = String::new();
                     let _ = write!(
                         text,
-                        "{} PACKETS {}\nUART ERR {} FRAME ERR {}",
+                        "{}\nPACKETS {}\nUART {} FRAME {}",
                         match DECODER_CLOCK_STATE.load(Ordering::Acquire) {
                             1 => "CLOCK SET",
                             2 => "CLOCK ERROR",
-                            _ => "DCF39",
+                            _ if efr_packets > 0 => "RECEIVING",
+                            _ => "SEARCHING",
                         },
                         efr_packets,
                         efr.framing_errors,
@@ -754,11 +766,29 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     }
                     let _ = DECODER_RESULTS.try_send(DecoderResult {
                         generation: command,
-                        kind: DecoderKind::Dcf138,
+                        kind,
                         page: 0,
                         page_count: 1,
                         text,
                     });
+                }
+            } else if let DecoderSession::Rtty(rtty) = &mut session
+                && block.mode == Mode::Usb && block.sample_rate == 12_000
+            {
+                if !continuous {
+                    *rtty = astra918_firmware::lionel_rtty::Decoder::new(kind.rtty_shift().unwrap());
+                    rtty_changed = false;
+                }
+                for &sample in &block.samples[..usize::from(block.len)] {
+                    rtty_changed |= rtty.push(sample);
+                }
+                if rtty_changed && block.sample_index.wrapping_sub(last_report) >= 2400
+                    && DECODER_RESULTS.try_send(DecoderResult {
+                        generation: command, kind, page: 0, page_count: 1, text: rtty.text(),
+                    }).is_ok()
+                {
+                    last_report = block.sample_index;
+                    rtty_changed = false;
                 }
             } else if let Some(period_us) = kind.slot_period_us() {
                 let DecoderSession::Timed(TimedSession {
@@ -1519,29 +1549,44 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut touch_quiet_at = Instant::now();
     let mut was_down = false;
     let mut dirty = true;
-    let mut press_rows = None;
+    let mut press_rows: Option<core::ops::Range<usize>> = None;
     let mut tuning_feedback = false;
     let mut shown_status = None;
     let mut status_at = Instant::now();
     let mut selected_decoder = None;
-    let mut display_ready = display.initialize_checked().await;
-    if display_ready {
+    let mut display_ready = false;
+    for attempt in 1..=2 {
+        if !display.initialize_checked().await {
+            continue;
+        }
         let startup = loop {
             if let Some((settings, _)) = UI_SETTINGS.lock(|v| *v.borrow()) {
                 break settings;
             }
             Timer::after_millis(10).await;
         };
-        panel.screen = astra918_firmware::lionel_ui::Screen::Splash;
+        panel.screen = Screen::Splash;
         display_ready = display
             .redraw(&panel, &startup, 0, false, ReceiverStatus::Starting, None)
             .await;
         if display_ready {
+            // Refresh while dark so the controller has settled before the
+            // first image becomes visible.
+            Timer::after_millis(35).await;
+            display_ready = display
+                .redraw(&panel, &startup, 0, false, ReceiverStatus::Starting, None)
+                .await;
+            if !display_ready {
+                continue;
+            }
             display.set_brightness(startup.brightness.max(35));
+            PANEL_SCREEN.store(Screen::Splash as u32, Ordering::Relaxed);
+            defmt::info!("Lionel startup logo ready before backlight on, attempt {}", attempt);
             Timer::after_millis(1500).await;
+            break;
         }
-        panel.screen = astra918_firmware::lionel_ui::Screen::Home;
     }
+    panel.screen = Screen::Home;
     TOUCH_READY.store(display_ready, Ordering::Release);
     let mut display_retry_at = Instant::now() + Duration::from_secs(2);
     #[cfg(not(feature = "basic-receiver"))]
@@ -1677,11 +1722,13 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             let accepted = UI_REPLY.wait().await;
             if accepted {
                 selected_decoder = desired_decoder;
-                decoder_command(desired_decoder);
+                decoder_command(desired_decoder.filter(|kind| *kind != DecoderKind::Eczas225));
             } else if desired_decoder.is_none() && selected_decoder.is_some() {
                 // Keep autosave suspended until restoration can be retried.
                 panel.screen = if selected_decoder.is_some_and(DecoderKind::uses_drm_iq) {
                     astra918_firmware::lionel_ui::Screen::Drm
+                } else if selected_decoder.and_then(DecoderKind::station_frequency).is_some() {
+                    astra918_firmware::lionel_ui::Screen::StationDecoder
                 } else {
                     astra918_firmware::lionel_ui::Screen::Decoder
                 };
@@ -1730,17 +1777,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 }
                 if result.page == panel.decoder_page {
                     panel.decoder_text = result.text;
-                    dirty = true;
+                    dirty |= panel.screen != Screen::DecoderStations;
                 }
             }
             cortex_m::asm::sev();
         }
         while let Ok((generation, utc, timestamp)) = DECODER_CLOCK.try_receive() {
             if generation == DECODER_COMMAND.load(Ordering::Acquire)
-                && matches!(
-                    desired_decoder,
-                    Some(DecoderKind::Dcf77 | DecoderKind::Dcf138)
-                )
+                && desired_decoder.is_some_and(DecoderKind::can_set_clock)
             {
                 UI_REQUESTS
                     .send(UiRequest::DecoderTime(utc, timestamp))
@@ -1877,8 +1921,15 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             } else if display_ready && (displayed != Some(settings) || dirty) {
                 let frame_started = Instant::now();
                 let view_changed = !presented.is_current(panel.screen, panel.display_orientation());
+                let volume_rows = (!dirty && !view_changed && panel.screen.is_drm_playback()
+                    && panel.display_orientation() % 2 == 0
+                    && press_rows.as_ref().is_none_or(|rows| rows.end <= 128)
+                    && displayed.is_some_and(|old| {
+                        Settings { volume: settings.volume, muted: settings.muted, ..old } == settings
+                    }))
+                    .then_some(0..128);
                 display_ready = display
-                    .redraw(&panel, &settings, status.0 as u8, status.1, status.2, None)
+                    .redraw(&panel, &settings, status.0 as u8, status.1, status.2, volume_rows)
                     .await;
                 if display_ready {
                     display.set_brightness(settings.brightness.max(35));
@@ -2038,6 +2089,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 let released = contact.is_release() && was_down;
                 was_down = started || (was_down && matches!(contact, Contact::Single(_)));
                 let is_home = panel.screen == astra918_firmware::lionel_ui::Screen::Home;
+                #[cfg(feature = "drm-hf")]
+                let volume_pressed = panel.drm_volume_pressed();
                 let old_press = panel.pressed_bounds();
                 let old_tuning = panel.tuning_direction();
                 let old_screen=panel.screen;
@@ -2109,7 +2162,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 // example the frequency entry). Motion or a cancelled gesture
                 // changes only its outline.
                 #[cfg(feature = "drm-hf")]
-                if released && old_press.is_some() {
+                if released && old_press.is_some() && !volume_pressed {
                     drm_status_at = Instant::now();
                 }
                 dirty |= released && old_press.is_some() && !tuning_outline_changed
@@ -2183,7 +2236,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
 enum Engine {
     Stop,
     Retune(Settings),
-    Squelch(Settings),
+    AudioControls(Settings),
     Start {
         settings: Settings,
         iq_rate: u32,
@@ -2220,6 +2273,7 @@ async fn engine_task(mut capture: capture::Capture) {
     #[cfg(feature = "drm-hf")]
     const BATCH: usize = 64;
     let mut block = [(0i16, 0i16); BATCH];
+    let mut narrow_speaker_gain = NarrowSpeakerGain::default();
     let mut signal_meter = SignalMeter::default();
     let mut meter_time = Instant::now();
     #[cfg(not(feature = "basic-receiver"))]
@@ -2261,7 +2315,9 @@ async fn engine_task(mut capture: capture::Capture) {
         };
         match request {
             Either::First((ticket, command)) => {
-                decoder_stream_boundary();
+                if !matches!(command, Engine::AudioControls(_)) {
+                    decoder_stream_boundary();
+                }
                 let result = match command {
                     Engine::Stop => {
                         #[cfg(feature = "drm-hf")]
@@ -2278,9 +2334,22 @@ async fn engine_task(mut capture: capture::Capture) {
                         SPEAKER.lock(|q| q.borrow_mut().clear());
                         capture.stop()
                     }
-                    Engine::Squelch(settings) => {
-                        if stream_settings.is_some() { decoder.set_squelch(settings.effective_squelch()); stream_settings=Some(settings); Ok(()) }
-                        else { Err(Error::Capture) }
+                    Engine::AudioControls(settings) => {
+                        if let Some(previous) = stream_settings {
+                            if previous.squelch != settings.squelch
+                                || previous.squelch_enabled != settings.squelch_enabled
+                            {
+                                decoder_stream_boundary();
+                                decoder.set_squelch(settings.effective_squelch());
+                            }
+                            if previous.audio_agc_mode().enabled() != settings.audio_agc_mode().enabled() {
+                                narrow_speaker_gain = NarrowSpeakerGain::default();
+                            }
+                            stream_settings = Some(settings);
+                            Ok(())
+                        } else {
+                            Err(Error::Capture)
+                        }
                     }
                     Engine::Retune(settings) => {
                         if stream_settings.is_some() {
@@ -2296,6 +2365,7 @@ async fn engine_task(mut capture: capture::Capture) {
                         #[cfg(feature = "drm-hf")]
                         capture_mode,
                     } => {
+                        narrow_speaker_gain = NarrowSpeakerGain::default();
                         let rate_limit = iq_rate + iq_rate / 4;
                         #[cfg(feature = "drm-hf")]
                         {
@@ -2355,8 +2425,6 @@ async fn engine_task(mut capture: capture::Capture) {
             }
         }
         if !capture_failed && let Some(settings) = stream_settings {
-            #[cfg(feature = "basic-receiver")]
-            let _ = settings;
             input_pending = true;
             for _ in 0..8 {
                 #[cfg(feature = "drm-hf")]
@@ -2375,7 +2443,7 @@ async fn engine_task(mut capture: capture::Capture) {
                         break;
                     }
                     let read = if capture_mode == DecoderKind::DrmVhf {
-                        lionel_drm_runtime::capture_iq::<2>(&mut capture, generation, true)
+                        lionel_drm_runtime::capture_mode_e(&mut capture, generation)
                     } else {
                         let spill = capture_mode.drm_spectrum_profile().is_none();
                         lionel_drm_runtime::capture_iq::<1>(&mut capture, generation, spill)
@@ -2506,7 +2574,11 @@ async fn engine_task(mut capture: capture::Capture) {
                                         let i_scaled = i32::from(i) >> 8;
                                         let q_scaled = i32::from(q) >> 8;
                                         block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                        let audio = decoder.process_for_decoder(i, q, selected);
+                                        let audio = if kind == Some(DecoderKind::Als162) {
+                                            decoder.process_nfm_discriminator(i, q)
+                                        } else {
+                                            decoder.process_for_decoder(i, q, selected)
+                                        };
                                         if let Some(sample) = audio.decoder {
                                             enqueue(sample);
                                         }
@@ -2539,9 +2611,22 @@ async fn engine_task(mut capture: capture::Capture) {
                         }
                         SQUELCH_CLOSED.store(decoder.squelch_closed(),Ordering::Relaxed);
                         signal_meter.add_block(block_power, block.len() as u32);
-                        SPEAKER_FULL_SCALE.fetch_add(speaker_full_scale, Ordering::Relaxed);
+                        let playback = &mut speaker[..speaker_count];
+                        let agc = settings.audio_agc_mode();
+                        let speaker_gain = match settings.mode {
+                            Mode::Lsb | Mode::Usb | Mode::Cw => {
+                                if agc.enabled() { 100.0 } else { 10.0 }
+                            }
+                            Mode::Am if agc.enabled() => 10.0,
+                            _ => 1.0,
+                        };
+                        if speaker_gain > 1.0 {
+                            narrow_speaker_gain.apply(playback, speaker_gain, agc);
+                        } else {
+                            SPEAKER_FULL_SCALE.fetch_add(speaker_full_scale, Ordering::Relaxed);
+                        }
                         USB_FULL_SCALE.fetch_add(usb_full_scale, Ordering::Relaxed);
-                        SPEAKER.lock(|q| q.borrow_mut().push(&speaker[..speaker_count]));
+                        SPEAKER.lock(|q| q.borrow_mut().push(playback));
                         if ACTIVE.load(Ordering::Acquire) {
                             AUDIO.lock(|q| q.borrow_mut().push(&usb[..usb_count]));
                         }
@@ -2813,9 +2898,18 @@ async fn apply(
     next: Settings,
     initialized: bool,
 ) -> Result<(), Error> {
-    let mut squelch_only=current; squelch_only.squelch=next.squelch; squelch_only.squelch_enabled=next.squelch_enabled;
-    if initialized && drm_capture().is_none() && squelch_only==next && (current.squelch!=next.squelch || current.squelch_enabled!=next.squelch_enabled) {
-        engine(Engine::Squelch(next)).await?;
+    let audio_controls = Settings {
+        squelch: next.squelch,
+        squelch_enabled: next.squelch_enabled,
+        audio_agc: next.audio_agc,
+        ..current
+    };
+    let squelch_changed = current.squelch != next.squelch || current.squelch_enabled != next.squelch_enabled;
+    let live_audio = initialized && drm_capture().is_none();
+    if live_audio && audio_controls == next && current != next {
+        if squelch_changed || CAPTURE_RUNNING.load(Ordering::Acquire) {
+            engine(Engine::AudioControls(next)).await?;
+        }
         return Ok(());
     }
     if initialized && drm_capture().is_none()
@@ -2900,6 +2994,10 @@ async fn apply(
             }
         }
         let if_frequency = capture_settings.if_frequency();
+        if let Some(kind) = drm_capture {
+            defmt::info!("DRM capture: mode={} frequency={} input={} iq_rate={}",
+                kind.name(), next.frequency, capture_settings.antenna_label(), config.chip_rate());
+        }
         with_timeout(
             Duration::from_secs(3),
             chip.configure_recovering_clock_with_if(
@@ -2932,6 +3030,11 @@ async fn apply(
         lionel_codec::mute(chip.bus_mut(), next.muted || QUICK_MUTED.load(Ordering::Acquire))
             .await
             .map_err(|_| Error::I2c)?;
+    }
+    if !rf_change && live_audio && current.audio_agc != next.audio_agc
+        && CAPTURE_RUNNING.load(Ordering::Acquire)
+    {
+        engine(Engine::AudioControls(next)).await?;
     }
     Ok(())
 }
@@ -3270,7 +3373,7 @@ async fn control_task(
                 RX_FAULT.store(false, Ordering::Release);
                 AUDIO.lock(|q| q.borrow_mut().clear());
                 if let Some(original) = decoder_original.take() {
-                    let restored = astra918_firmware::lionel_decoder::restore_time_settings(receiver.applied(), original);
+                    let restored = astra918_firmware::lionel_decoder::restore_station_settings(receiver.applied(), original);
                     if receiver.prepare(restored) { receiver.finish(true); }
                 }
                 let current = receiver.applied();
@@ -3596,10 +3699,10 @@ async fn control_task(
             }
             let desired = match kind {
                 Some(kind) => {
-                    astra918_firmware::lionel_decoder::time_receiver_settings(current, kind)
+                    astra918_firmware::lionel_decoder::station_receiver_settings(current, kind)
                 }
                 None => decoder_original.map(|original| {
-                    astra918_firmware::lionel_decoder::restore_time_settings(current, original)
+                    astra918_firmware::lionel_decoder::restore_station_settings(current, original)
                 }),
             };
             let mut ok = true;

@@ -208,6 +208,7 @@ impl Display {
     }
 
     pub async fn initialize(&mut self) {
+        self.set_brightness(0);
         Timer::after_millis(200).await;
         self.reset.set_low();
         Timer::after_millis(200).await;
@@ -216,10 +217,16 @@ impl Display {
         for &(command, data) in crate::lcd_init::INIT {
             self.register(command, data).await;
         }
+        // The controller's cold-start sequence calls for more than 120 ms
+        // between Sleep Out and Display On.
+        self.register(0x11, &[]).await;
+        Timer::after_millis(130).await;
         self.register(0x3a, &[0x55]).await; // RGB565
         #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
         self.register(0x35, &[0x00]).await; // TE pulses at vertical blanking.
-        // Keep the backlight off until valid pixel data has been transferred.
+        self.register(0x29, &[]).await;
+        // Let the controller start scanning while the backlight is still off.
+        Timer::after_millis(35).await;
     }
 
     /// Leave CS inactive and discard partial framing after a timed-out write.

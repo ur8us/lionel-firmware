@@ -372,8 +372,6 @@ fn decoder_navigation_opens_each_window_and_returns_to_menu() {
     assert_eq!(panel.screen, Screen::Decoders);
     for (x, y, kind) in [
         (200, 40, DecoderKind::Ft8),
-        (350, 40, DecoderKind::Dcf77),
-        (550, 40, DecoderKind::Dcf138),
         (200, 130, DecoderKind::Rds),
     ] {
         tap(&mut panel, &mut rx, x, y);
@@ -385,6 +383,64 @@ fn decoder_navigation_opens_each_window_and_returns_to_menu() {
     }
     tap(&mut panel, &mut rx, 50, 140);
     assert_eq!(panel.screen, Screen::More);
+}
+
+#[test]
+#[cfg(not(feature = "basic-receiver"))]
+fn station_decoders_select_every_frequency_with_off_button_releases() {
+    use astra918_firmware::lionel_decoder::{DCF_STATIONS, PINNEBERG_STATIONS};
+    use astra918_firmware::lionel_touch::{Contact, Point, Tracker};
+
+    for orientation in 0..4 {
+        for (menu, stations) in [(1, DCF_STATIONS), (2, PINNEBERG_STATIONS)] {
+            let mut panel = Panel::default();
+            let mut rx = Receiver::default();
+            let mut tracker = Tracker::default();
+            panel.orientation = orientation;
+            panel.screen = Screen::Decoders;
+            let mut touch = |panel: &mut Panel, wide: (u16, u16), tall: (u16, u16)| {
+                let start = match orientation {
+                    0 => Point { x: wide.0, y: wide.1 },
+                    1 => Point { x: 639 - tall.1, y: tall.0 },
+                    2 => Point { x: 639 - wide.0, y: 171 - wide.1 },
+                    _ => Point { x: tall.1, y: 171 - tall.0 },
+                };
+                let end = Point { x: 639, y: 171 };
+                let settings = rx.applied();
+                assert!(tracker.update(panel, Contact::Pressed(start), settings).is_none());
+                assert!(tracker.update(panel, Contact::Single(end), settings).is_none());
+                if let Some(next) = tracker.update(panel, Contact::Lifted(end), settings) {
+                    assert!(rx.prepare(next));
+                    rx.finish(true);
+                }
+                rx.applied().volume
+            };
+            touch(&mut panel, ([200, 350, 550][menu], 40), (85, 100 + menu as u16 * 80));
+            assert_eq!(panel.active_decoder(), Some(stations[0]));
+            for (index, kind) in stations.iter().enumerate() {
+                touch(&mut panel, (250, 35), (85, 35));
+                assert_eq!(panel.screen, Screen::DecoderStations);
+                assert!(panel.active_decoder().is_some());
+                touch(
+                    &mut panel,
+                    ([200, 350, 550][index % 3], 40 + (index / 3) as u16 * 90),
+                    (85, 95 + index as u16 * 80),
+                );
+                assert_eq!(panel.screen, Screen::StationDecoder);
+                assert_eq!(panel.active_decoder(), Some(*kind));
+            }
+            let raised = touch(&mut panel, (95, 38), (128, 544));
+            assert!(touch(&mut panel, (33, 38), (44, 544)) < raised);
+            let back = ((64, 139), (86, 615));
+            touch(&mut panel, (250, 35), (85, 35));
+            touch(&mut panel, back.0, (86, 29));
+            assert_eq!(panel.screen, Screen::StationDecoder);
+            assert_eq!(panel.active_decoder(), stations.last().copied());
+            touch(&mut panel, back.0, back.1);
+            assert_eq!(panel.screen, Screen::Decoders);
+            assert_eq!(panel.active_decoder(), None);
+        }
+    }
 }
 
 #[test]

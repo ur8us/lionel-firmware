@@ -71,6 +71,36 @@ pub enum Mode {
     Wfm,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AudioAgc {
+    Off,
+    Fast,
+    Slow,
+}
+
+impl AudioAgc {
+    const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Fast,
+            Self::Fast => Self::Slow,
+            Self::Slow => Self::Off,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Fast => "FAST",
+            Self::Slow => "SLOW",
+        }
+    }
+
+    pub const fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum AmDetector {
@@ -171,6 +201,11 @@ impl Edit {
             if self.base.squelch_enabled[index]!=self.next.squelch_enabled[index] {current.squelch_enabled[index]=self.next.squelch_enabled[index];}
             if self.base.squelch[index]!=self.next.squelch[index] {current.squelch[index]=self.next.squelch[index];}
         }
+        for index in 0..current.audio_agc.len() {
+            if self.base.audio_agc[index] != self.next.audio_agc[index] {
+                current.audio_agc[index] = self.next.audio_agc[index];
+            }
+        }
         if self.base.volume != self.next.volume {
             current.volume = self.next.volume;
         }
@@ -246,6 +281,8 @@ pub struct Settings {
     pub lf_attenuator: u8,
     pub lf_capacitor: u16,
     pub filter_hz: [u16; 6],
+    /// Local speaker AGC for LSB, USB, CW and AM, respectively.
+    pub audio_agc: [AudioAgc; 4],
 }
 
 impl Default for Settings {
@@ -265,11 +302,12 @@ impl Default for Settings {
             am_detector: AmDetector::Envelope,
             rotation: 0,
             theme: 0,
-            rf_input: 2,
+            rf_input: crate::controls::RfInput::Hf as u8,
             gain_profiles: [GainProfile::default(),GainProfile::default(),GainProfile{rf:15,..GainProfile::default()}],
             lf_attenuator:15,
             lf_capacitor:0,
             filter_hz: [2400, 2400, 500, 3500, 2700, 12000],
+            audio_agc: [AudioAgc::Slow, AudioAgc::Slow, AudioAgc::Fast, AudioAgc::Slow],
         }
     }
 }
@@ -279,6 +317,7 @@ pub const VOLUME_LEVELS: &[u8] = &[
     0, 1, 2, 3, 5, 7, 10, 13, 15, 18, 20, 25, 30, 35, 40, 45,
     50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
 ];
+pub(crate) const AM_NFM_STEPS: [u32; 2] = [1_000, 10_000];
 pub fn volume_step(volume: u8, up: bool) -> u8 {
     if up {
         VOLUME_LEVELS.iter().copied().find(|&v| v > volume).unwrap_or(100)
@@ -467,11 +506,21 @@ impl Settings {
     pub fn set_squelch_enabled(&mut self,value:bool) {self.squelch_enabled[self.mode.index()]=value;}
     pub const fn effective_squelch(&self)->u8 { if self.squelch_is_enabled() {self.squelch_level()} else {0} }
 
+    pub fn audio_agc_mode(&self) -> AudioAgc {
+        self.audio_agc.get(self.mode.index()).copied().unwrap_or(AudioAgc::Off)
+    }
+
+    pub fn cycle_audio_agc(&mut self) {
+        if let Some(profile) = self.audio_agc.get_mut(self.mode.index()) {
+            *profile = profile.next();
+        }
+    }
+
     pub fn cycle_tuning_step(&mut self) {
         let choices:&[u32]=match self.mode {
             Mode::Wfm=>&[50_000,100_000],
             Mode::Lsb|Mode::Usb=>&[10,100,1_000],
-            Mode::Am|Mode::Nfm=>&[100,1_000],
+            Mode::Am | Mode::Nfm => &AM_NFM_STEPS,
             Mode::Cw=>return,
         };
         let next=choices.iter().position(|&s|s==self.tuning_step()).map_or(0,|i|(i+1)%choices.len());
@@ -484,7 +533,12 @@ impl Settings {
             return false;
         }
         if let Some(index) = self.mode.step_index() {
-            if [10, 100, 1_000, 10_000, 100_000].contains(&step) {
+            let allowed: &[u32] = if matches!(self.mode, Mode::Am | Mode::Nfm) {
+                &AM_NFM_STEPS
+            } else {
+                &[10, 100, 1_000, 10_000, 100_000]
+            };
+            if allowed.contains(&step) {
                 self.steps[index] = step;
                 return true;
             }
@@ -503,6 +557,10 @@ impl Settings {
 }
 
 impl Mode {
+    pub const fn supports_audio_agc(self) -> bool {
+        matches!(self, Self::Lsb | Self::Usb | Self::Cw | Self::Am)
+    }
+
     pub const fn step_index(self) -> Option<usize> {
         match self {
             Self::Lsb | Self::Usb => Some(0),
@@ -550,9 +608,10 @@ impl Receiver {
         if self.pending.is_some()
             || !(MIN_FREQUENCY..=MAX_FREQUENCY).contains(&settings.frequency)
             || settings
-                .steps
+                .steps[..2]
                 .iter()
                 .any(|step| ![10, 100, 1_000, 10_000, 100_000].contains(step))
+            || settings.steps[2..].iter().any(|step| !AM_NFM_STEPS.contains(step))
             || ![50_000,100_000].contains(&settings.wfm_step)
             || settings.volume > 100
             || settings.squelch.iter().any(|v|*v>100)
@@ -703,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn rf_and_if_controls_are_independent_and_default_to_hf_auto() {
+    fn rf_and_if_controls_are_independent_and_default_to_hf_with_automatic_gain() {
         let s = Settings::default();
         let controls = s.controls();
         assert_eq!(controls.input, crate::controls::RfInput::Hf);
@@ -909,15 +968,18 @@ mod tests {
         s.mode = Mode::Cw;
         assert!(s.set_tuning_step(100));
         s.mode = Mode::Am;
-        assert!(s.set_tuning_step(10));
+        assert!(!s.set_tuning_step(100));
+        assert!(s.set_tuning_step(10_000));
         s.mode = Mode::Nfm;
         assert_eq!(s.tuning_step(), 1_000);
+        assert!(!s.set_tuning_step(100));
+        assert!(s.set_tuning_step(10_000));
         s.mode = Mode::Wfm;
         assert!(!s.set_tuning_step(10));
         s.mode = Mode::Cw;
         assert_eq!(s.tuning_step(), 100);
         s.mode = Mode::Am;
-        assert_eq!(s.tuning_step(), 10);
+        assert_eq!(s.tuning_step(), 10_000);
     }
 
     #[test]

@@ -313,7 +313,7 @@ impl Tracker {
                 };
                 let logical = captured
                     .and_then(|key| crate::lionel_portrait::audio_gesture(x, y, key))
-                    .or_else(|| crate::lionel_portrait::logical(panel.screen, x, y));
+                    .or_else(|| crate::lionel_portrait::logical_in_mode(panel.screen, x, y, settings.mode));
                 match logical {
                     Some((x, y)) => Contact::Single(Point { x, y }),
                     None => Contact::Single(Point {
@@ -342,7 +342,7 @@ impl Tracker {
             }
             Contact::Single(point) if !self.blocked && (fresh || self.last.is_some()) => {
                 if self.last.is_none() {
-                    panel.down(point.x, point.y);
+                    panel.down_in_mode(point.x, point.y, settings.mode);
                 } else {
                     panel.move_to(point.x, point.y);
                 }
@@ -358,6 +358,59 @@ impl Tracker {
 mod tests {
     use super::*;
     use embedded_hal::i2c::{ErrorKind, ErrorType, Operation};
+
+    #[test]
+    fn audio_agc_and_squelch_have_separate_buttons_in_every_orientation() {
+        use crate::lionel::{AudioAgc, Mode, Settings};
+        use crate::lionel_ui::{Panel, Screen};
+
+        for orientation in 0..4 {
+            let physical = |(x, y): (u16, u16)| match orientation {
+                0 => Point { x, y },
+                1 => Point { x: 639 - y, y: x },
+                2 => Point { x: 639 - x, y: 171 - y },
+                _ => Point { x: y, y: 171 - x },
+            };
+            let (agc, squelch) = if orientation % 2 == 0 {
+                (physical((178, 120)), physical((250, 120)))
+            } else {
+                (physical((34, 584)), physical((115, 584)))
+            };
+            let mut panel = Panel::default();
+            panel.orientation = orientation;
+            panel.screen = Screen::Audio;
+            let mut tracker = Tracker::default();
+            let settings = Settings { mode: Mode::Cw, ..Settings::default() };
+
+            let mut drag_and_release = |point, end, settings| {
+                tracker.update(&mut panel, Contact::Pressed(point), settings);
+                tracker.update(&mut panel, Contact::Single(end), settings);
+                tracker.update(&mut panel, Contact::Lifted(end), settings)
+            };
+            let next = drag_and_release(agc, squelch, settings).unwrap();
+            assert_eq!(next.audio_agc_mode(), AudioAgc::Slow);
+            assert_eq!(next.audio_agc, [AudioAgc::Slow; 4]);
+            assert!(next.squelch_is_enabled());
+            let next = drag_and_release(squelch, agc, next).unwrap();
+            assert!(!next.squelch_is_enabled());
+            assert_eq!(next.audio_agc_mode(), AudioAgc::Slow);
+            let next = drag_and_release(agc, squelch, next).unwrap();
+            assert_eq!(next.audio_agc_mode(), AudioAgc::Off);
+            assert_eq!(
+                drag_and_release(agc, squelch, next).unwrap().audio_agc_mode(),
+                AudioAgc::Fast
+            );
+
+            let fm = Settings::default();
+            if orientation % 2 == 0 {
+                // The full-width FM squelch button still accepts its left edge.
+                assert!(!drag_and_release(agc, physical((90, 90)), fm).unwrap().squelch_is_enabled());
+            } else {
+                assert!(drag_and_release(agc, squelch, fm).is_none());
+                assert!(!drag_and_release(squelch, agc, fm).unwrap().squelch_is_enabled());
+            }
+        }
+    }
 
     fn report(slots:&[(u8,u8,u16,u16)])->[u8;32] {
         let mut raw=[0;32];raw[1]=slots.len() as u8;

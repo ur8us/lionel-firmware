@@ -1,4 +1,8 @@
 //! Bounded information exchanged between the DRM worker and the display.
+use embedded_graphics::{
+    geometry::{Point, Size},
+    primitives::Rectangle,
+};
 use heapless::String;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -102,6 +106,7 @@ pub struct Status {
     pub mode: char,
     pub bandwidth_hz: u32,
     pub carriers: Option<u16>,
+    pub snr_db: Option<i16>,
     pub mer_db: Option<i16>,
     pub digital: DigitalStream,
     pub selected: Option<u8>,
@@ -603,6 +608,8 @@ pub mod receiver {
                     .filter(|_| status.fac_ok != 0)
                     .and_then(|(mode, occupancy)| decdrm_embedded_core::params::ChannelLayout::new(mode, occupancy))
                     .map(decdrm_embedded_core::params::ChannelLayout::active_carriers),
+                snr_db: (status.state == RxState::Locked)
+                    .then_some(status.snr_db).flatten().map(|db| libm::roundf(db) as i16),
                 mer_db: status.mer_db.map(|v| v as i16),
                 audio,
                 audio_backend: cfg!(feature = "drm-hf-audio"),
@@ -897,18 +904,95 @@ pub mod receiver {
     }
 }
 
+pub(crate) const VOLUME_DOWN: u8 = 17;
+pub(crate) const VOLUME_UP: u8 = 18;
+
+pub(crate) const fn is_volume_key(key: u8) -> bool {
+    matches!(key, VOLUME_DOWN | VOLUME_UP)
+}
+
+pub(crate) fn playback_control_bounds(portrait: bool, key: u8) -> Option<Rectangle> {
+    let (x, y, w, h) = match (portrait, key) {
+        (false, 0) => (5, 110, 118, 56),
+        (false, VOLUME_DOWN) => (5, 12, 56, 52),
+        (false, VOLUME_UP) => (67, 12, 56, 52),
+        (true, 0) => (5, 595, 162, 40),
+        (true, VOLUME_DOWN) => (5, 522, 78, 44),
+        (true, VOLUME_UP) => (89, 522, 78, 44),
+        _ => return None,
+    };
+    Some(Rectangle::new(Point::new(x, y), Size::new(w, h)))
+}
+
+pub(crate) fn playback_control(portrait: bool, x: u16, y: u16) -> Option<u8> {
+    let point = Point::new(i32::from(x), i32::from(y));
+    [VOLUME_DOWN, VOLUME_UP, 0].into_iter().find(|&key| {
+        playback_control_bounds(portrait, key).is_some_and(|bounds| bounds.contains(point))
+    })
+}
+
+pub(crate) fn portrait_option_bounds(index: usize) -> Rectangle {
+    Rectangle::new(Point::new(5, 65 + index as i32 * 76), Size::new(162, 66))
+}
+
+pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>>(
+    target: &mut D, panel: &crate::lionel_ui::Panel, settings: &crate::lionel::Settings,
+    portrait: bool,
+) -> Result<(), D::Error> {
+    use crate::lionel_ui::{ACCENT, DIM, draw_menu_label};
+    use core::fmt::Write;
+    use embedded_graphics::{
+        mono_font::{MonoTextStyle, ascii::FONT_10X20},
+        pixelcolor::Rgb565,
+        prelude::*,
+        primitives::PrimitiveStyle,
+        text::{Alignment, Text},
+    };
+    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
+    let volume = if settings.muted { 0 } else { settings.volume };
+    let mut volume_label = String::<12>::new();
+    let _ = write!(volume_label, "VOL {volume}%");
+    let label_position = if portrait {
+        Point::new(86, 587)
+    } else {
+        Point::new(64, 94)
+    };
+    Text::with_alignment(
+        &volume_label,
+        label_position,
+        MonoTextStyle::new(&FONT_10X20, ACCENT),
+        Alignment::Center,
+    )
+    .draw(target)?;
+
+    for (key, label, enabled) in [
+        (VOLUME_DOWN, "-", volume > 0),
+        (VOLUME_UP, "+", volume < 100),
+        (0, "BACK", true),
+    ] {
+        let bounds = playback_control_bounds(portrait, key).unwrap();
+        bounds.into_styled(fill).draw(target)?;
+        draw_menu_label(target, label, bounds, if enabled { Rgb565::WHITE } else { DIM })?;
+        if portrait {
+            crate::lionel_portrait::press_outline(target, panel, key, bounds)?;
+        }
+    }
+
+    Ok(())
+}
+
 pub fn draw<
     D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>,
 >(
     target: &mut D,
     panel: &crate::lionel_ui::Panel,
-    frequency: u32,
+    settings: &crate::lionel::Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    use crate::lionel_ui::{Screen, draw_decoder_text};
+    use crate::lionel_ui::{ACCENT, Screen, draw_decoder_text};
     use core::fmt::Write;
     use embedded_graphics::{
-        mono_font::{MonoTextStyle, ascii::FONT_10X20},
+        mono_font::{MonoTextStyle, ascii::{FONT_7X13, FONT_10X20}},
         pixelcolor::Rgb565,
         prelude::*,
         primitives::{PrimitiveStyle, Rectangle},
@@ -920,22 +1004,22 @@ pub fn draw<
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
     let x = if portrait { 8 } else { 146 };
-    let heading_y = if portrait { 90 } else { 25 };
+    let heading_y = if portrait { 31 } else { 25 };
+
+    draw_playback_volume(target, panel, settings, portrait)?;
+
     let button = |index: usize, label: &str, second: &str, highlight: bool, target: &mut D| {
-        let (x, y, w, h, line) = if portrait {
-            (5, 105 + index as i32 * 80, 162, 70, 29)
+        let bounds = if portrait {
+            portrait_option_bounds(index)
         } else {
-            (
-                129 + (index % 3) as i32 * 171,
-                29 + (index / 3) as i32 * 72,
-                169,
-                56,
-                22,
+            Rectangle::new(
+                Point::new(129 + (index % 3) as i32 * 171, 29 + (index / 3) as i32 * 72),
+                Size::new(169, 56),
             )
         };
-        Rectangle::new(Point::new(x, y), Size::new(w, h))
-            .into_styled(fill)
-            .draw(target)?;
+        let Point { x, y } = bounds.top_left;
+        let line = if portrait { 27 } else { 22 };
+        bounds.into_styled(fill).draw(target)?;
         Text::new(
             label,
             Point::new(x + 7, y + line),
@@ -949,6 +1033,18 @@ pub fn draw<
         Screen::Drm => {
             let title = panel.active_decoder().map_or("DRM B", |kind| kind.name());
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
+            let mut snr = String::<16>::new();
+            if let Some(db) = status.snr_db {
+                let _ = write!(snr, "SNR {db} dB");
+            } else {
+                let _ = snr.push_str("SNR --");
+            }
+            let (snr_position, snr_font) = if portrait {
+                (Point::new(90, heading_y), &FONT_7X13)
+            } else {
+                (Point::new(520, 18), &FONT_10X20)
+            };
+            Text::new(&snr, snr_position, MonoTextStyle::new(snr_font, ACCENT)).draw(target)?;
             let lock = match status.lock {
                 Lock::Searching => "Searching",
                 Lock::Tracking => "Tracking",
@@ -956,7 +1052,7 @@ pub fn draw<
                 Lock::Fault => "Receiver error",
             };
             let mut line = String::<48>::new();
-            let _ = write!(line, "{} MHz", crate::lionel::frequency_label(frequency));
+            let _ = write!(line, "{} MHz", crate::lionel::frequency_label(settings.frequency));
             Text::new(&line, Point::new(x, heading_y + 25), text).draw(target)?;
             if status.lock == Lock::Fault && !panel.decoder_text.is_empty() {
                 return draw_decoder_text(
@@ -990,21 +1086,28 @@ pub fn draw<
                     stream.sdc.min(999), count(stream.sdc),
                     stream.msc.min(999), count(stream.msc));
                 Text::new(&line, Point::new(x, heading_y + 94), text).draw(target)?;
-                let (dx, dy) = if portrait { (x, 554) } else { (520, 39) };
-                Text::new(stream.modulation, Point::new(dx, dy), accent).draw(target)?;
+                let [modulation, streams, bitrate, mer_position] = if portrait {
+                    [Point::new(8, 276), Point::new(90, 276), Point::new(8, 298), Point::new(90, 298)]
+                } else {
+                    [Point::new(520, 39), Point::new(520, 62), Point::new(520, 85), Point::new(520, 108)]
+                };
+                let status_font = if portrait { &FONT_7X13 } else { &FONT_10X20 };
+                let status_text = MonoTextStyle::new(status_font, Rgb565::WHITE);
+                Text::new(stream.modulation, modulation, MonoTextStyle::new(status_font, ACCENT))
+                    .draw(target)?;
                 if stream.streams > 0 {
                     line.clear();
                     let _ = write!(line, "{} streams", stream.streams);
-                    Text::new(&line, Point::new(dx, dy + 23), text).draw(target)?;
+                    Text::new(&line, streams, status_text).draw(target)?;
                     line.clear();
                     let _ = write!(line, "{}.{:02} kbps", stream.bitrate / 1000,
                         stream.bitrate % 1000 / 10);
-                    Text::new(&line, Point::new(dx, dy + 46), text).draw(target)?;
+                    Text::new(&line, bitrate, status_text).draw(target)?;
                 }
                 if let Some(mer) = status.mer_db {
                     line.clear();
                     let _ = write!(line, "MER {mer} dB");
-                    Text::new(&line, Point::new(dx, dy + 69), text).draw(target)?;
+                    Text::new(&line, mer_position, status_text).draw(target)?;
                 }
             }
             if let Some(service) = status
@@ -1012,7 +1115,7 @@ pub fn draw<
                 .iter()
                 .find(|s| Some(s.id) == status.selected)
             {
-                let (sx, sy) = if portrait { (x, 205) } else { (329, 39) };
+                let (sx, sy) = if portrait { (x, 160) } else { (329, 39) };
                 draw_decoder_text(
                     target,
                     &service.label,
@@ -1052,8 +1155,10 @@ pub fn draw<
                     let (bx, by, w, h) = if portrait {
                         if index == 3 {
                             (5, 316, 162, 56)
+                        } else if index == 5 {
+                            (5, 460, 162, 58)
                         } else {
-                            (5, 60 + index * 80, 162, 72)
+                            (5, 380, 162, 72)
                         }
                     } else {
                         (129 + (index - 3) * 171, 123, 169, 47)

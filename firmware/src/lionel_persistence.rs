@@ -1,5 +1,5 @@
 //! Two-page Lionel settings record, compatible with Astra's commit marker.
-use crate::lionel::{AmDetector, Mode, Receiver, Settings, GainProfile};
+use crate::lionel::{AmDetector, AudioAgc, GainProfile, Mode, Receiver, Settings};
 use crate::persistence::{PAGE, commit_page, crc32};
 
 /// Eight committed two-page records in each of the two reserved sectors.
@@ -66,6 +66,10 @@ pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
     }
     page[77]=settings.lf_attenuator;
     page[78..80].copy_from_slice(&settings.lf_capacitor.to_le_bytes());
+    page[80] = settings.audio_agc.iter().enumerate()
+        .fold(0, |bits, (i, &profile)| bits | (u8::from(profile.enabled()) << i));
+    page[81] = settings.audio_agc.iter().enumerate()
+        .fold(0, |bits, (i, &profile)| bits | (u8::from(profile == AudioAgc::Fast) << i));
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -114,6 +118,11 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
         // old stored value was the SSB/narrowband step, since WFM was fixed.
         steps[mode.step_index().unwrap_or(0)] = old_step;
     }
+    for step in &mut steps[2..] {
+        if matches!(*step, 10 | 100 | 100_000) {
+            *step = 1_000;
+        }
+    }
     if (&page[..4] == b"LNV3" || &page[..4] == b"LNV4" || &page[..4] == b"LNV5") && page[48] > 1 {
         return None;
     }
@@ -146,8 +155,26 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
         }
         (page[77],u16::from_le_bytes(page[78..80].try_into().ok()?))
     } else {(15,0)};
+    let mut audio_agc = Settings::default().audio_agc;
+    if is_v6 {
+        // The old on/off mask still determines whether AGC is enabled.
+        // An erased speed mask uses the default profile for each mode.
+        let enabled = page[80];
+        let fast = page[81];
+        if [enabled, fast].into_iter().any(|mask| mask != 0xff && mask & 0xf0 != 0) {
+            return None;
+        }
+        for (i, profile) in audio_agc.iter_mut().enumerate() {
+            if enabled & (1 << i) == 0 {
+                *profile = AudioAgc::Off;
+            } else if fast != 0xff {
+                *profile = if fast & (1 << i) != 0 { AudioAgc::Fast } else { AudioAgc::Slow };
+            }
+        }
+    }
     let settings = Settings {
         squelch_enabled,
+        audio_agc,
         wfm_step: if is_v6 && page[58] == 0 { 50_000 } else { crate::lionel::WFM_TUNING_STEP },
         am_detector,
         frequency: u32::from_le_bytes(page[8..12].try_into().ok()?),
@@ -297,6 +324,31 @@ mod tests {
     }
 
     #[test]
+    fn audio_agc_preserves_independent_profiles_and_upgrades_old_flags() {
+        use AudioAgc::{Fast, Off, Slow};
+        let settings = Settings {
+            audio_agc: [Fast, Off, Slow, Fast],
+            steps: [100, 10, 10_000, 1_000],
+            ..Settings::default()
+        };
+        let mut page = record(settings, 78);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 78)));
+        page[81] = 0xff;
+        page[40..44].copy_from_slice(&100u32.to_le_bytes());
+        page[44..48].copy_from_slice(&100u32.to_le_bytes());
+        let crc = crc32(&page[..252]);
+        page[252..].copy_from_slice(&crc.to_le_bytes());
+        let loaded = decode(&page, &commit_page(&page)).unwrap().0;
+        assert_eq!(loaded.audio_agc, [Slow, Off, Fast, Slow]);
+        assert_eq!(loaded.steps, [100, 10, 1_000, 1_000]);
+        page[80] = 0xff;
+        let crc = crc32(&page[..252]);
+        page[252..].copy_from_slice(&crc.to_le_bytes());
+        let loaded = decode(&page, &commit_page(&page)).unwrap().0;
+        assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
     fn record_rejects_interrupted_and_corrupt_writes() {
         let mut settings = Settings::default();
         settings.frequency = 7_074_000;
@@ -313,7 +365,7 @@ mod tests {
     fn step_groups_survive_save_and_legacy_records_migrate() {
         let settings = Settings {
             mode: Mode::Cw,
-            steps: [10_000, 100, 10, 100_000],
+            steps: [10_000, 100, 10_000, 1_000],
             ..Settings::default()
         };
         let page = record(settings, 5);

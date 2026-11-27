@@ -463,6 +463,7 @@ pub const MODE_E_MSC_CELLS: usize = 7_460;
 pub struct ModeEOrders {
     key: u32,
     positions: [[u16; 2 * MODE_E_MSC_CELLS]; 2],
+    first_level: [u8; (2 * MODE_E_MSC_CELLS).div_ceil(8)],
 }
 
 impl ModeEOrders {
@@ -494,7 +495,6 @@ pub struct MlcDecoder {
     info: Vec<Vec<u8>>,
     hard_symbols: Vec<u8>,
     hard_bits: Vec<u8>,
-    mode_e_coded: Vec<u8>,
     quantized: bool,
     weights: Vec<i16>,
 }
@@ -521,7 +521,6 @@ impl MlcDecoder {
             info: vec![Vec::new(); n],
             hard_symbols: Vec::new(),
             hard_bits: Vec::new(),
-            mode_e_coded: Vec::new(),
             quantized: false,
             weights: Vec::new(),
         }
@@ -599,7 +598,7 @@ impl MlcDecoder {
                 return false;
             };
             let order = &orders.positions[permutation];
-            let signs = (level != 0).then(|| self.decided[0].as_slice());
+            let signs = (level != 0).then_some((&orders.first_level[..], &orders.positions[0][..]));
             compact_mode_e_metrics(cells, p.mapping, order, signs, scale, metrics);
             let exact = ViterbiDecoder::verify_bits(
                 metrics.iter().map(|&value| u8::from(value < 0)),
@@ -611,15 +610,8 @@ impl MlcDecoder {
                 return false;
             }
             if level + 1 < p.levels.len() {
-                let decided = &mut self.decided[level];
-                if exact {
-                    decided.clear();
-                    decided.extend(order.iter().map(|&position| u8::from(metrics[usize::from(position)] < 0)));
-                } else {
-                    conv::encode(&self.info[level], &self.masks[level], &mut self.mode_e_coded);
-                    decided.clear();
-                    decided.extend(order.iter().map(|&position| self.mode_e_coded[usize::from(position)]));
-                }
+                store_mode_e_signs(exact, metrics, &self.info[level], &self.masks[level],
+                    &mut orders.first_level);
             }
         }
         p.departition(&self.info, out);
@@ -749,23 +741,44 @@ impl MlcDecoder {
     }
 }
 
+// Keep the first level in punctured encoder order. The second-level demapper
+// uses the existing permutation to read it without materializing a second copy.
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_signs"))]
+fn store_mode_e_signs(
+    exact: bool, metrics: &[i16], info: &[u8], masks: &[PunctureMask], output: &mut [u8],
+) {
+    if exact {
+        for (target, group) in output.iter_mut().zip(metrics.chunks_exact(8)) {
+            *target = group.iter().enumerate().fold(0, |byte, (bit, &weight)| {
+                byte | (u8::from(weight < 0) << bit)
+            });
+        }
+    } else {
+        conv::encode_bytes(info, masks, output);
+    }
+}
+
 #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
 fn compact_mode_e_metrics(
-    cells: &[super::qam::PackedEqCell], mapping: Mapping, order: &[u16], signs: Option<&[u8]>,
+    cells: &[super::qam::PackedEqCell], mapping: Mapping, order: &[u16], signs: Option<(&[u8], &[u16])>,
     scale: f32, metrics: &mut [i16],
 ) {
     use crate::tables::{QAM4, QAM16};
     const INNER: f32 = QAM16[2];
     const OUTER: f32 = QAM16[0];
 
-    if let Some(signs) = signs {
+    if let Some((signs, first_order)) = signs {
         let constellation = |value: f32, bit: u8| {
             let mid = if bit == 0 { INNER } else { -INNER };
             2.0 * (value - mid).clamp(-2.0 * INNER, 2.0 * INNER)
         };
+        let bit = |position: u16| {
+            let position = usize::from(position);
+            (signs[position / 8] >> (position % 8)) & 1
+        };
         write_mode_e_weights(
-            cells, order, scale, metrics, signs.chunks_exact(2),
-            |sig, signs| (constellation(sig.re, signs[0]), constellation(sig.im, signs[1])),
+            cells, order, scale, metrics, first_order.chunks_exact(2),
+            |sig, first| (constellation(sig.re, bit(first[0])), constellation(sig.im, bit(first[1]))),
         );
     } else if mapping == Mapping::Qam4 {
         let constellation = |value: f32| 2.0 * value.clamp(-QAM4[0], QAM4[0]);

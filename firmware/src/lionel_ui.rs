@@ -14,7 +14,7 @@ use core::fmt::Write;
 use heapless::String;
 
 pub const FREQUENCY_KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "<", "6", "7", "8", "9", "0", "."];
-pub const HORIZONTAL_FREQUENCY_KEYS:[usize;12]=[0,2,4,7,9,5,1,3,6,8,10,11];
+pub const HORIZONTAL_FREQUENCY_KEYS: [usize; 12] = [0, 2, 4, 7, 9, 11, 1, 3, 6, 8, 10, 5];
 pub fn frequency_key_point(index:usize)->(u16,u16) {
     let visual=HORIZONTAL_FREQUENCY_KEYS.iter().position(|&i|i==index).unwrap();
     (128+(visual%6) as u16*85+35,(visual/6) as u16*86+40)
@@ -32,6 +32,14 @@ pub(crate) fn filter_mode_label(settings: &Settings) -> String<16> {
 const PRESETS_PER_PAGE: usize = 4;
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
+
+pub(crate) const AUDIO_SQUELCH: u8 = 15;
+pub(crate) const AUDIO_AGC: u8 = 17;
+pub(crate) const AUDIO_COMPACT_SQUELCH: u8 = 18;
+const AUDIO_SQUELCH_BOUNDS: Rectangle = Rectangle::new(Point::new(144, 88), Size::new(140, 72));
+const AUDIO_AGC_BOUNDS: Rectangle = Rectangle::new(Point::new(144, 88), Size::new(68, 72));
+const AUDIO_COMPACT_SQUELCH_BOUNDS: Rectangle =
+    Rectangle::new(Point::new(216, 88), Size::new(68, 72));
 
 /// Translate the shared renderer's semantic colors for the selected theme.
 pub struct ThemeTarget<'a, D> {
@@ -158,6 +166,18 @@ pub enum Screen {
     RdsDetails,
     DrmSpectrum,
     DrmTestInfo,
+    StationDecoder,
+    DecoderStations,
+}
+
+impl Screen {
+    pub const fn is_drm_playback(self) -> bool {
+        matches!(self, Self::Drm | Self::DrmServices | Self::DrmJournaline)
+    }
+
+    pub const fn has_playback_controls(self) -> bool {
+        self.is_drm_playback() || matches!(self, Self::StationDecoder)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -248,7 +268,8 @@ impl Panel {
     pub fn active_decoder(&self) -> Option<crate::lionel_decoder::DecoderKind> {
         use crate::lionel_decoder::DecoderKind;
         match self.screen {
-            Screen::Decoder | Screen::DecoderPresets | Screen::RdsDetails => self.decoder,
+            Screen::Decoder | Screen::DecoderPresets | Screen::RdsDetails
+            | Screen::StationDecoder | Screen::DecoderStations => self.decoder,
             Screen::FmAnalysis => Some(DecoderKind::FmAnalysis),
             Screen::DrmSpectrum => Some(if self.spectrum_e {
                 DecoderKind::DrmSpectrumE
@@ -275,6 +296,16 @@ impl Panel {
         let _ = self.decoder_text.push_str("SEARCHING RDS");
         self.rds_from_fm = from_fm;
         self.screen = Screen::RdsDetails;
+    }
+
+    fn open_station(&mut self, station: crate::lionel_decoder::DecoderKind) {
+        if self.decoder != Some(station) {
+            self.decoder = Some(station);
+            self.decoder_page = 0;
+            self.decoder_page_count = 1;
+            self.decoder_text = crate::lionel_decoder::DecoderResult::placeholder(0, station).text;
+        }
+        self.screen = Screen::StationDecoder;
     }
 
     pub(crate) fn decoder_presets(&self) -> &'static [Preset] {
@@ -306,6 +337,11 @@ impl Panel {
         matches!(self.screen, Screen::Audio | Screen::Squelch | Screen::Gain | Screen::LfAntenna)
             && matches!(self.captured_key(), Some(14 | 16))
     }
+    pub fn drm_volume_pressed(&self) -> bool {
+        self.screen.is_drm_playback()
+            && self.captured_key().is_some_and(crate::lionel_drm::is_volume_key)
+    }
+
     /// Editors that preview one choice at a time while the button is held.
     pub fn is_choice_screen(&self) -> bool {
         matches!(self.screen,
@@ -376,6 +412,9 @@ impl Panel {
         if x >= 640 || y >= 172 {
             return None;
         }
+        if self.screen.has_playback_controls() && x < 128 {
+            return crate::lionel_drm::playback_control(false, x, y);
+        }
         if x < 128 {
             if self.screen==Screen::Frequency {
                 return if y<66 {Some(0)} else if y>=70 && self.entry_frequency().is_some() {Some(13)} else {None};
@@ -383,6 +422,16 @@ impl Panel {
             return Some(0);
         }
         if self.screen == Screen::DeviceInfo { return None; }
+        if self.screen == Screen::StationDecoder {
+            return station_selector_bounds(false)
+                .contains(Point::new(i32::from(x), i32::from(y))).then_some(STATION_SELECT_KEY);
+        }
+        if self.screen == Screen::DecoderStations {
+            let point = Point::new(i32::from(x), i32::from(y));
+            let stations = self.decoder.map_or(&[][..], |station| station.station_choices());
+            return (0..stations.len()).find(|&index| station_option_bounds(false, index).contains(point))
+                .map(|index| index as u8 + 1);
+        }
         if self.screen == Screen::FmAnalysis {
             return (x >= 470).then_some(if y < 86 { 3 } else { 6 });
         }
@@ -417,7 +466,7 @@ impl Panel {
         }
         if matches!(self.screen, Screen::Audio | Screen::Squelch) {
             return if (144..=624).contains(&x) && (25..=78).contains(&y) { Some(14) }
-                else if (144..=284).contains(&x) && (88..=160).contains(&y) { Some(15) }
+                else if AUDIO_SQUELCH_BOUNDS.contains(Point::new(i32::from(x), i32::from(y))) { Some(AUDIO_SQUELCH) }
                 else if (304..=624).contains(&x) && (126..=164).contains(&y) { Some(16) }
                 else { None };
         }
@@ -494,8 +543,26 @@ impl Panel {
     }
 
     pub fn down(&mut self, x: u16, y: u16) {
-        self.pressed = self.key(x, y).map(|key| (self.screen, key));
+        self.down_in_mode(x, y, Mode::Wfm);
+    }
+
+    pub fn down_in_mode(&mut self, x: u16, y: u16, mode: Mode) {
+        self.pressed = self.key_in_mode(x, y, mode).map(|key| (self.screen, key));
         self.inside_pressed = self.pressed.is_some();
+    }
+
+    fn key_in_mode(&self, x: u16, y: u16, mode: Mode) -> Option<u8> {
+        let key = self.key(x, y)?;
+        if key == AUDIO_SQUELCH && mode.supports_audio_agc()
+            && matches!(self.screen, Screen::Audio | Screen::Squelch)
+        {
+            let point = Point::new(i32::from(x), i32::from(y));
+            return [
+                (AUDIO_AGC, AUDIO_AGC_BOUNDS),
+                (AUDIO_COMPACT_SQUELCH, AUDIO_COMPACT_SQUELCH_BOUNDS),
+            ].into_iter().find_map(|(key, bounds)| bounds.contains(point).then_some(key));
+        }
+        Some(key)
     }
 
     /// Buttons retain their frame through the gesture. Sliders use position.
@@ -510,7 +577,7 @@ impl Panel {
         self.inside_pressed = false;
     }
 
-    /// Return a candidate settings change. The caller applies it transactionally.
+    /// Activate the captured button on lift. Only sliders use the lift position.
     pub fn up(&mut self, x: u16, y: u16, settings: Settings) -> Option<Settings> {
         self.inside_pressed = false;
         let slider = self.slider_captured();
@@ -564,7 +631,19 @@ impl Panel {
                     if let Some(hz) = self.entry_frequency() { next.frequency = hz; self.screen = Screen::Home; }
                 }
             }
-        } else if key==15 && matches!(screen,Screen::Audio|Screen::Squelch) {
+        } else if screen.has_playback_controls() && crate::lionel_drm::is_volume_key(key) {
+            let up = key == crate::lionel_drm::VOLUME_UP;
+            let volume = if settings.muted { 0 } else { settings.volume };
+            next.volume = crate::lionel::volume_step(volume, up);
+            if next.volume == volume {
+                return None;
+            }
+            next.muted = false;
+        } else if key == AUDIO_AGC && matches!(screen, Screen::Audio | Screen::Squelch) {
+            next.cycle_audio_agc();
+        } else if matches!(key, AUDIO_SQUELCH | AUDIO_COMPACT_SQUELCH)
+            && matches!(screen, Screen::Audio | Screen::Squelch)
+        {
             next.set_squelch_enabled(!settings.squelch_is_enabled());
         } else if matches!(key,14|16) && matches!(screen, Screen::Audio | Screen::Squelch) {
             return self.slider_value_at(x, settings,key==16);
@@ -586,6 +665,11 @@ impl Panel {
                 Screen::DecodersMore => Screen::Decoders,
                 Screen::DecodersExtra => Screen::DecodersMore,
                 Screen::DecoderPresets => Screen::Decoder,
+                Screen::DecoderStations => Screen::StationDecoder,
+                Screen::StationDecoder => {
+                    self.decoder = None;
+                    Screen::Decoders
+                }
                 Screen::Drm => {
                     self.decoder = None;
                     Screen::DecodersMore
@@ -691,6 +775,18 @@ impl Panel {
                     self.scan_service = (self.scan_service + 1) % self.drm.services.len();
                 }
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
+                Screen::Decoders if index == 1 => self.open_station(crate::lionel_decoder::DecoderKind::Dcf77),
+                Screen::Decoders if index == 2 => self.open_station(crate::lionel_decoder::DecoderKind::Ddh47),
+                Screen::StationDecoder if key == STATION_SELECT_KEY => self.screen = Screen::DecoderStations,
+                Screen::DecoderStations => {
+                    if let Some(station) = self.decoder.and_then(|kind| kind.station_choices().get(index)).copied() {
+                        if self.decoder == Some(station) {
+                            self.screen = Screen::StationDecoder;
+                        } else {
+                            self.open_station(station);
+                        }
+                    }
+                }
                 Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
                 Screen::DecodersMore if matches!(index, 2 | 4) && self.drm_available => {
                     use crate::lionel_decoder::DecoderKind;
@@ -1098,12 +1194,14 @@ fn draw_level_screen<D: DrawTarget<Color=Rgb565>>(
     let mut label=String::<24>::new();let _=write!(label,"VOLUME {}%",volume);
     Text::new(&label,Point::new(150,23),text).draw(target)?;
     track(target,168,608,50,30,fraction,false)?;
-    let toggle=Rectangle::new(Point::new(144,88),Size::new(140,72));
-    toggle.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3,13,10))).draw(target)?;
     let disabled=!settings.squelch_is_enabled();
-    let state=if disabled {"OFF"} else {"ON"};
-    Text::new("SQUELCH",toggle.top_left+Point::new(8,27),text).draw(target)?;
-    Text::new(state,toggle.top_left+Point::new(8,55),text).draw(target)?;
+    let squelch = if disabled { "OFF" } else { "ON" };
+    if settings.mode.supports_audio_agc() {
+        draw_audio_toggle(target, "AGC", settings.audio_agc_mode().label(), AUDIO_AGC_BOUNDS)?;
+        draw_audio_toggle(target, "SQL", squelch, AUDIO_COMPACT_SQUELCH_BOUNDS)?;
+    } else {
+        draw_audio_toggle(target, "SQUELCH", squelch, AUDIO_SQUELCH_BOUNDS)?;
+    }
     label.clear();let _=write!(label,"SQ {}%",settings.squelch_level());
     Text::new(&label,Point::new(316,121),text).draw(target)?;
     track(target,320,608,141,24,u32::from(settings.squelch_level()),disabled)?;
@@ -1111,6 +1209,20 @@ fn draw_level_screen<D: DrawTarget<Color=Rgb565>>(
     bar.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3,13,10))).draw(target)?;
     Rectangle::new(bar.top_left,Size::new(bar.size.width*u32::from(panel.meter.min(100))/100,bar.size.height))
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(18,60,24))).draw(target)?;
+    Ok(())
+}
+
+pub(crate) fn draw_audio_toggle<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, label: &str, state: &str, bounds: Rectangle,
+) -> Result<(), D::Error> {
+    bounds.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10))).draw(target)?;
+    let center = bounds.center();
+    let white = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    Text::new(label, Point::new(center.x - label.len() as i32 * 5, center.y - 5), white)
+        .draw(target)?;
+    Text::new(state, Point::new(center.x - state.len() as i32 * 5, center.y + 18),
+        MonoTextStyle::new(&FONT_10X20, if state == "OFF" { Rgb565::WHITE } else { ACCENT }))
+        .draw(target)?;
     Ok(())
 }
 
@@ -1197,7 +1309,13 @@ pub(crate) fn audio_label(settings:&Settings,quick_muted:bool)->String<16> {
     let mut label=String::new();
     if settings.muted||quick_muted {let _=label.push_str("MUTE");}
     else {let _=write!(label,"{}%",settings.volume);}
-    if settings.squelch_is_enabled() {let _=label.push_str(" SQ");}
+    let indicators = match (settings.audio_agc_mode().enabled(), settings.squelch_is_enabled()) {
+        (true, true) => " AS",
+        (true, false) => " A",
+        (false, true) => " S",
+        (false, false) => "",
+    };
+    let _ = label.push_str(indicators);
     label
 }
 
@@ -1644,6 +1762,99 @@ pub(crate) fn draw_decoder_frequency<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+const STATION_SELECT_KEY: u8 = 16;
+
+pub(crate) fn station_selector_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(5, 7), Size::new(162, 58))
+    } else {
+        Rectangle::new(Point::new(142, 7), Size::new(224, 54))
+    }
+}
+
+fn station_option_bounds(portrait: bool, index: usize) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(5, 60 + index as i32 * 80), Size::new(162, 72))
+    } else {
+        Rectangle::new(
+            Point::new(129 + (index % 3) as i32 * 171, 1 + (index / 3) as i32 * 86),
+            Size::new(169, 84),
+        )
+    }
+}
+
+fn draw_station_button<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, station: crate::lionel_decoder::DecoderKind, bounds: Rectangle,
+    selected: bool,
+) -> Result<(), D::Error> {
+    use embedded_graphics::text::Alignment;
+    let Some(hz) = station.station_frequency() else { return Ok(()) };
+    let mut frequency = String::<16>::new();
+    let _ = write!(frequency, "{}.{} kHz", hz / 1000, hz % 1000 / 100);
+    bounds.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10))).draw(target)?;
+    let center = bounds.center();
+    Text::with_alignment(station.name(), center + Point::new(0, -3),
+        MonoTextStyle::new(&FONT_10X20, if selected { ACCENT } else { Rgb565::WHITE }),
+        Alignment::Center).draw(target)?;
+    Text::with_alignment(&frequency, center + Point::new(0, 19),
+        MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE), Alignment::Center).draw(target)?;
+    Ok(())
+}
+
+pub(crate) fn draw_station_decoder<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, panel: &Panel, settings: &Settings, portrait: bool,
+) -> Result<(), D::Error> {
+    crate::lionel_drm::draw_playback_volume(target, panel, settings, portrait)?;
+    if let Some(station) = panel.decoder {
+        let bounds = station_selector_bounds(portrait);
+        draw_station_button(target, station, bounds, true)?;
+        if portrait {
+            crate::lionel_portrait::press_outline(target, panel, STATION_SELECT_KEY, bounds)?;
+        }
+        let (x, y, columns, rows) = if portrait { (8, 96, 15, 17) } else { (145, 82, 48, 4) };
+        let text = if station.rtty_shift().is_some() {
+            recent_rtty_lines(&panel.decoder_text, columns, rows)
+        } else {
+            panel.decoder_text.as_str()
+        };
+        draw_decoder_text(target, text, x, y, columns, rows)?;
+    }
+    Ok(())
+}
+
+// Keep the newest text visible as the rolling buffer wraps or receives newlines.
+fn recent_rtty_lines(text: &str, columns: usize, rows: usize) -> &str {
+    let mut starts = heapless::Deque::<usize, 17>::new();
+    let _ = starts.push_back(0);
+    let mut width = 0;
+    for (index, ch) in text.char_indices() {
+        if ch == '\n' || width == columns {
+            if starts.len() == rows {
+                starts.pop_front();
+            }
+            let _ = starts.push_back(index + if ch == '\n' { 1 } else { 0 });
+            width = 0;
+        }
+        width += usize::from(ch != '\n');
+    }
+    &text[*starts.front().unwrap()..]
+}
+
+pub(crate) fn draw_station_options<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, panel: &Panel, portrait: bool,
+) -> Result<(), D::Error> {
+    if let Some(current) = panel.decoder {
+        for (i, &station) in current.station_choices().iter().enumerate() {
+            let bounds = station_option_bounds(portrait, i);
+            draw_station_button(target, station, bounds, station == current)?;
+            if portrait {
+                crate::lionel_portrait::press_outline(target, panel, i as u8 + 1, bounds)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn draw_content<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
@@ -1688,6 +1899,12 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     Rectangle::new(Point::zero(), Size::new(640, 172))
         .into_styled(background)
         .draw(target)?;
+    if screen.is_drm_playback() {
+        return crate::lionel_drm::draw(target, panel, settings, false);
+    }
+    if screen == Screen::StationDecoder {
+        return draw_station_decoder(target, panel, settings, false);
+    }
     Rectangle::new(Point::new(1, 1), Size::new(126, 170))
         .into_styled(button)
         .draw(target)?;
@@ -1706,11 +1923,8 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::DecoderPresets {
         return draw_decoder_presets(target, panel, settings, false);
     }
-    if matches!(
-        screen,
-        Screen::Drm | Screen::DrmServices | Screen::DrmJournaline
-    ) {
-        return crate::lionel_drm::draw(target, panel, settings.frequency, false);
+    if screen == Screen::DecoderStations {
+        return draw_station_options(target, panel, false);
     }
     if matches!(screen,Screen::Gain|Screen::LfAntenna) {return draw_gain_screen(target,panel,settings,false,screen==Screen::LfAntenna);}
     if matches!(screen, Screen::Audio | Screen::Squelch) {
@@ -1769,7 +1983,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
             if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "", "MORE"],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
@@ -1837,6 +2051,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::Frequency => unreachable!(),
         Screen::Home => unreachable!(),
         Screen::Splash => unreachable!(),
+        Screen::StationDecoder | Screen::DecoderStations => unreachable!(),
     };
     let highlighted = panel.highlighted_choice(settings, &labels);
     for (index, label) in labels.into_iter().enumerate() {
@@ -1944,6 +2159,22 @@ impl Panel {
         let Some((screen, key)) = self.pressed.filter(|(screen, _)| *screen == self.screen) else {
             return None;
         };
+        if screen.has_playback_controls()
+            && let Some(bounds) = crate::lionel_drm::playback_control_bounds(false, key)
+        {
+            return Some(bounds);
+        }
+        if screen == Screen::StationDecoder && key == STATION_SELECT_KEY {
+            return Some(station_selector_bounds(false));
+        }
+        if matches!(screen, Screen::Audio | Screen::Squelch) {
+            match key {
+                AUDIO_AGC => return Some(AUDIO_AGC_BOUNDS),
+                AUDIO_COMPACT_SQUELCH => return Some(AUDIO_COMPACT_SQUELCH_BOUNDS),
+                AUDIO_SQUELCH => return Some(AUDIO_SQUELCH_BOUNDS),
+                _ => {}
+            }
+        }
         let (x, y, width, height) = if screen == Screen::Home {
             match key {
                 k if k == Action::EnterFrequency as u8 => (0, 0, 416, 80),
@@ -1985,8 +2216,6 @@ impl Panel {
             (144,25,480,54)
         } else if key==16 && matches!(screen,Screen::Audio|Screen::Squelch) {
             (304,126,320,39)
-        } else if matches!(screen,Screen::Audio|Screen::Squelch) && key==15 {
-            (144,88,140,72)
         } else if key == 0 {
             (0, 0, 128, 172)
         } else {
@@ -2072,13 +2301,25 @@ mod tests {
         }
         let settings=Settings {frequency:100_000_000,..Settings::default()};
         assert!(!frequency_digit_dimmed(&settings,1));
-        assert_eq!(audio_label(&settings,false),"55% SQ");
+        assert_eq!(audio_label(&settings,false),"55% S");
+    }
+
+    #[test]
+    fn home_audio_shows_agc_and_squelch_independently() {
+        let mut settings = Settings { mode: Mode::Usb, volume: 100, ..Settings::default() };
+        assert_eq!(audio_label(&settings, false), "100% AS");
+        settings.set_squelch_enabled(false);
+        assert_eq!(audio_label(&settings, false), "100% A");
+        settings.cycle_audio_agc();
+        assert_eq!(audio_label(&settings, false), "100%");
+        settings.set_squelch_enabled(true);
+        assert_eq!(audio_label(&settings, true), "MUTE S");
     }
 
     #[test]
     fn horizontal_key_columns_and_left_buttons_match_the_display() {
         let mut panel=Panel::default();panel.screen=Screen::Frequency;
-        for (column,chars) in ["12","34","56","78","90","<."].into_iter().enumerate() {
+        for (column,chars) in ["12","34","56","78","90",".<"].into_iter().enumerate() {
             for (row,ch) in chars.chars().enumerate() {
                 let key=panel.key(128+column as u16*85+35,row as u16*86+40).unwrap();
                 assert_eq!(FREQUENCY_KEYS[usize::from(key-1)].chars().next(),Some(ch));
@@ -2118,6 +2359,52 @@ mod tests {
         assert!(panel.entry_frequency().is_none());
         panel.down(20,100); assert!(panel.up(20,100,settings).is_none());
         assert_eq!(panel.screen,Screen::Frequency);
+    }
+
+    #[test]
+    fn playback_volume_and_back_work_after_drifting_off_in_each_rotation() {
+        use crate::lionel::{requires_rf_restart, volume_step};
+        use crate::lionel_drm::{VOLUME_DOWN, VOLUME_UP, playback_control_bounds};
+        use crate::lionel_touch::{Contact, Point as TouchPoint, Tracker};
+
+        for (screen, parent) in [
+            (Screen::Drm, Screen::DecodersMore),
+            (Screen::DrmServices, Screen::Drm),
+            (Screen::DrmJournaline, Screen::Drm),
+            (Screen::StationDecoder, Screen::Decoders),
+        ] {
+            for orientation in 0..4 {
+                let mut panel = Panel { screen, orientation, ..Panel::default() };
+                let mut tracker = Tracker::default();
+                let native_point = |key| {
+                    let point = playback_control_bounds(orientation % 2 == 1, key).unwrap().center();
+                    let (x, y) = (point.x as u16, point.y as u16);
+                    let (x, y) = match orientation {
+                        1 => (639 - y, x),
+                        2 => (639 - x, 171 - y),
+                        3 => (y, 171 - x),
+                        _ => (x, y),
+                    };
+                    TouchPoint { x, y }
+                };
+                let before = Settings { volume: 50, ..Settings::default() };
+                let down = native_point(VOLUME_DOWN);
+                let up = native_point(VOLUME_UP);
+                let back = native_point(0);
+                for (point, end, increase) in [(down, back, false), (up, down, true)] {
+                    assert!(tracker.update(&mut panel, Contact::Pressed(point), before).is_none());
+                    assert!(tracker.update(&mut panel, Contact::Single(end), before).is_none());
+                    let after = tracker.update(&mut panel, Contact::Lifted(end), before).unwrap();
+                    assert_eq!(after, Settings { volume: volume_step(50, increase), ..before });
+                    assert!(!requires_rf_restart(before, after, true));
+                    assert_eq!(panel.screen, screen);
+                }
+                tracker.update(&mut panel, Contact::Pressed(back), before);
+                tracker.update(&mut panel, Contact::Single(up), before);
+                assert!(tracker.update(&mut panel, Contact::Released, before).is_none());
+                assert_eq!(panel.screen, parent);
+            }
+        }
     }
 
     #[test]
@@ -2220,7 +2507,7 @@ mod tests {
 
     #[test]
     fn main_step_cycles_in_place_and_ssb_shares_its_group() {
-        for (mode,expected) in [(Mode::Wfm,&[50_000,100_000][..]),(Mode::Usb,&[1_000,10,100][..]),(Mode::Lsb,&[1_000,10,100][..]),(Mode::Am,&[100,1_000][..]),(Mode::Nfm,&[100,1_000][..])] {
+        for (mode,expected) in [(Mode::Wfm,&[50_000,100_000][..]),(Mode::Usb,&[1_000,10,100][..]),(Mode::Lsb,&[1_000,10,100][..]),(Mode::Am,&[10_000,1_000][..]),(Mode::Nfm,&[10_000,1_000][..])] {
             let mut settings=Settings {mode,..Settings::default()};
             let mut panel=Panel::default();
             for step in expected {panel.down(180,140);settings=panel.up(180,140,settings).unwrap(); assert_eq!(settings.tuning_step(),*step);assert_eq!(panel.screen,Screen::Home);}

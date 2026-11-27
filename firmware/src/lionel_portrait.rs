@@ -16,6 +16,7 @@ const AUDIO_TRACK_BOTTOM: u16 = 525;
 const AUDIO_VOLUME_X: i32 = 34;
 const AUDIO_SQL_X: i32 = 96;
 const AUDIO_METER_X: i32 = 145;
+const AUDIO_AGC_TOGGLE: Rectangle = Rectangle::new(Point::new(6, 555), Size::new(56, 58));
 const AUDIO_SQL_TOGGLE: Rectangle = Rectangle::new(Point::new(66, 555), Size::new(98, 58));
 const BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 48));
 
@@ -40,6 +41,15 @@ pub(crate) fn audio_gesture(x: u16, y: u16, key: u8) -> Option<(u16, u16)> {
 }
 
 /// Map portrait controls onto the existing shared landscape state machine.
+pub fn logical_in_mode(screen: Screen, x: u16, y: u16, mode: Mode) -> Option<(u16, u16)> {
+    if mode.supports_audio_agc() && matches!(screen, Screen::Audio | Screen::Squelch)
+        && AUDIO_AGC_TOGGLE.contains(Point::new(i32::from(x), i32::from(y)))
+    {
+        return Some((178, 120));
+    }
+    logical(screen, x, y)
+}
+
 pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if x >= 172 || y >= 640 {
         return None;
@@ -56,8 +66,23 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
             _ => None,
         };
     }
+    if screen.has_playback_controls()
+        && let Some(key) = crate::lionel_drm::playback_control(true, x, y)
+    {
+        let point = crate::lionel_drm::playback_control_bounds(false, key)?.center();
+        return Some((point.x as u16, point.y as u16));
+    }
+    if screen == Screen::StationDecoder {
+        let point = Point::new(i32::from(x), i32::from(y));
+        let logical = crate::lionel_ui::station_selector_bounds(false).center();
+        return crate::lionel_ui::station_selector_bounds(true)
+            .contains(point).then_some((logical.x as u16, logical.y as u16));
+    }
+    if screen.is_drm_playback() && y >= 522 {
+        return None;
+    }
     if y < 54 {
-        return BACK.contains(Point::new(i32::from(x), i32::from(y)))
+        return (!screen.is_drm_playback() && BACK.contains(Point::new(i32::from(x), i32::from(y))))
             .then_some((50, if screen == Screen::Frequency { 20 } else { 140 }));
     }
     if screen == Screen::DeviceInfo {
@@ -82,15 +107,15 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
         return match y {
             316..=371 => Some((160, 130)),
             380..=451 => Some((330, 130)),
-            460..=531 => Some((550, 130)),
+            460..=517 => Some((550, 130)),
             _ => None,
         };
     }
     if matches!(screen, Screen::DrmServices | Screen::DrmJournaline) {
-        let local = y.checked_sub(105)?;
-        let index = local / 80;
-        return (index < 6 && local % 80 < 70)
-            .then_some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40));
+        use crate::lionel_drm::portrait_option_bounds;
+        let point = Point::new(i32::from(x), i32::from(y));
+        let index = (0..6).find(|&index| portrait_option_bounds(index).contains(point))? as u16;
+        return Some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40));
     }
     if matches!(screen,Screen::Gain|Screen::LfAntenna) {
         if screen==Screen::Gain && (5..=75).contains(&x) {
@@ -107,7 +132,7 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     }
     if matches!(screen, Screen::Audio | Screen::Squelch) {
         if AUDIO_SQL_TOGGLE.contains(Point::new(i32::from(x), i32::from(y))) {
-            return Some((210, 120));
+            return Some((250, 120));
         }
         if !(AUDIO_TRACK_TOP - 12..=AUDIO_TRACK_BOTTOM + 12).contains(&y) {
             return None;
@@ -158,7 +183,10 @@ fn draw_audio<D: DrawTarget<Color = Rgb565>>(
     panel: &Panel,
     settings: &Settings,
 ) -> Result<(), D::Error> {
-    use crate::lionel_ui::{ACCENT, DIM, draw_medium_text, volume_position};
+    use crate::lionel_ui::{
+        ACCENT, AUDIO_AGC, AUDIO_COMPACT_SQUELCH, AUDIO_SQUELCH, DIM,
+        draw_audio_toggle, draw_medium_text, volume_position,
+    };
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let (volume, volume_fill) = volume_position(settings);
     let enabled = settings.squelch_is_enabled();
@@ -200,12 +228,19 @@ fn draw_audio<D: DrawTarget<Color = Rgb565>>(
             }
         }
     }
+    let squelch_key = if settings.mode.supports_audio_agc() {
+        draw_audio_toggle(target, "AGC", settings.audio_agc_mode().label(), AUDIO_AGC_TOGGLE)?;
+        press_outline(target, panel, AUDIO_AGC, AUDIO_AGC_TOGGLE)?;
+        AUDIO_COMPACT_SQUELCH
+    } else {
+        AUDIO_SQUELCH
+    };
     AUDIO_SQL_TOGGLE.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10))).draw(target)?;
     let label = if enabled { "SQL ON" } else { "SQL OFF" };
     let center = AUDIO_SQL_TOGGLE.center();
     Text::new(label, Point::new(center.x - label.len() as i32 * 5, center.y + 5), text)
         .draw(target)?;
-    press_outline(target, panel, 15, AUDIO_SQL_TOGGLE)
+    press_outline(target, panel, squelch_key, AUDIO_SQL_TOGGLE)
 }
 
 pub fn draw_receive_status<D: DrawTarget<Color = Rgb565>>(
@@ -333,6 +368,12 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
+    if panel.screen.is_drm_playback() {
+        return crate::lionel_drm::draw(target, panel, s, true);
+    }
+    if panel.screen == Screen::StationDecoder {
+        return crate::lionel_ui::draw_station_decoder(target, panel, s, true);
+    }
     BACK.into_styled(btn).draw(target)?;
     let back_label = if panel.screen == Screen::Frequency { "CANCEL" } else { "BACK" };
     crate::lionel_ui::draw_menu_label(target, back_label, BACK, Rgb565::WHITE)?;
@@ -343,11 +384,8 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::DecoderPresets {
         return crate::lionel_ui::draw_decoder_presets(target, panel, s, true);
     }
-    if matches!(
-        panel.screen,
-        Screen::Drm | Screen::DrmServices | Screen::DrmJournaline
-    ) {
-        return crate::lionel_drm::draw(target, panel, s.frequency, true);
+    if panel.screen == Screen::DecoderStations {
+        return crate::lionel_ui::draw_station_options(target, panel, true);
     }
     if matches!(panel.screen,Screen::Gain|Screen::LfAntenna) {return crate::lionel_ui::draw_gain_screen(target,panel,s,true,panel.screen==Screen::LfAntenna);}
     if matches!(panel.screen, Screen::Audio | Screen::Squelch) {
@@ -408,7 +446,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
             if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF-77", "DCF-138", "RDS", "", "MORE"],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
@@ -517,7 +555,7 @@ mod tests {
         assert_eq!(logical(Screen::Drm, 80, 345), Some((160, 130)));
         assert_eq!(logical(Screen::Drm, 80, 416), Some((330, 130)));
         assert_eq!(logical(Screen::Drm, 80, 494), Some((550, 130)));
-        assert_eq!(logical(Screen::Drm, 80, 554), None);
+        assert_eq!(logical(Screen::Drm, 80, 578), None);
         assert_eq!(logical(Screen::Drm, 2, 416), None);
     }
     #[test]

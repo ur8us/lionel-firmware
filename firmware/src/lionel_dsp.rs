@@ -76,6 +76,33 @@ pub struct BlockAudio {
     pub usb_full_scale: u32,
 }
 
+/// Peak-tracking gain for the 12 ksps speaker path.
+#[derive(Default)]
+pub struct NarrowSpeakerGain {
+    peak: f32,
+}
+
+impl NarrowSpeakerGain {
+    pub fn apply(&mut self, samples: &mut [i16], max_gain: f32, profile: crate::lionel::AudioAgc) {
+        use crate::lionel::AudioAgc;
+        const CEILING: f32 = 16_000.0;
+        // All profiles catch peaks immediately. The release time sets how
+        // quickly gain returns in a keying gap or between syllables.
+        let release = match profile {
+            AudioAgc::Fast => 1.0 - 1.0 / (12_000.0 * 0.080),
+            AudioAgc::Slow => 1.0 - 1.0 / (12_000.0 * 0.500),
+            AudioAgc::Off => 1.0 - 1.0 / (12_000.0 * 0.250),
+        };
+        let floor = CEILING / max_gain;
+        for sample in samples {
+            let level = f32::from(*sample);
+            self.peak = (self.peak * release).max(level.abs()).max(floor);
+            let gain = CEILING / self.peak;
+            *sample = (level * gain).clamp(-CEILING, CEILING) as i16;
+        }
+    }
+}
+
 pub struct ReceiveDsp {
     active: ActiveDsp,
     sideband: crate::dsp::Sideband,
@@ -273,6 +300,14 @@ impl ReceiveDsp {
     #[inline]
     pub fn process_for_decoder(&mut self, i: i16, q: i16, enabled: bool) -> AudioFrame {
         self.process_for_decoder_scaled(i, q, enabled, 1.0)
+    }
+
+    /// ALS162 needs the sub-audible phase modulation before the NFM voice
+    /// path removes discriminator DC.
+    pub fn process_nfm_discriminator(&mut self, i: i16, q: i16) -> AudioFrame {
+        let ActiveDsp::Nfm(nfm) = &mut self.active else { return AudioFrame::default() };
+        let (audio, discriminator) = nfm.process_with_discriminator(i, q, true);
+        AudioFrame { speaker: audio.map(pcm), usb: audio.map(pcm), decoder: discriminator.map(pcm) }
     }
 
     // Keep the high-rate discriminator/filter loop in internal SRAM. Its
@@ -881,6 +916,16 @@ impl Nfm {
     }
 
     pub fn process(&mut self, i: i16, q: i16) -> Option<f32> {
+        self.process_with_discriminator(i, q, false).0
+    }
+
+    #[inline]
+    fn process_with_discriminator(
+        &mut self,
+        i: i16,
+        q: i16,
+        monitor: bool,
+    ) -> (Option<f32>, Option<f32>) {
         self.i.push(f32::from(i) / 32768.0);
         self.q.push(f32::from(q) / 32768.0);
         let current = (self.i.output(), self.q.output());
@@ -898,17 +943,18 @@ impl Nfm {
             }
             _ => 0.0,
         };
-        self.audio.push(if self.open { phase } else { 0.0 });
+        self.audio.push(if self.open || monitor { phase } else { 0.0 });
         self.phase += 1;
         if self.phase != 4 {
-            return None;
+            return (None, None);
         }
         self.phase = 0;
-        let sample = self.audio.output();
+        let raw = self.audio.output();
+        let sample = if monitor && !self.open { 0.0 } else { raw };
         // Remove discriminator DC and apply 750 us voice de-emphasis.
         self.audio_dc += 0.01 * (sample - self.audio_dc);
         self.deemphasis += self.deemphasis_alpha * (sample - self.audio_dc - self.deemphasis);
-        Some(self.deemphasis)
+        (Some(self.deemphasis), monitor.then_some(raw))
     }
 }
 
@@ -947,6 +993,47 @@ impl Cw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_speaker_boosts_weak_audio_and_releases_after_strong_peaks() {
+        use crate::lionel::AudioAgc::{Fast, Off};
+        let mut gain = NarrowSpeakerGain::default();
+        let mut soft = [0, 30, -100, 1500];
+        gain.apply(&mut soft, 10.0, Off);
+        assert_eq!(soft, [0, 300, -1000, 15_000]);
+
+        let mut transient = [i16::MIN, i16::MAX, 100];
+        gain.apply(&mut transient, 100.0, Fast);
+        assert_eq!(&transient[..2], &[-16_000, 16_000]);
+        assert!((40..60).contains(&transient[2]));
+        let mut silence = [0; 24_000];
+        gain.apply(&mut silence, 100.0, Fast);
+        assert!(silence.iter().all(|&sample| sample == 0));
+        let mut recovered = [100];
+        gain.apply(&mut recovered, 100.0, Fast);
+        assert_eq!(recovered, [10_000]);
+        let mut weak = [100, -100];
+        NarrowSpeakerGain::default().apply(&mut weak, 100.0, Fast);
+        assert_eq!(weak, [10_000, -10_000]);
+    }
+
+    #[test]
+    fn fast_agc_recovers_more_gain_in_a_keying_gap() {
+        use crate::lionel::AudioAgc;
+
+        let measure = |profile| {
+            let mut gain = NarrowSpeakerGain::default();
+            let mut loud = [12_000];
+            gain.apply(&mut loud, 100.0, profile);
+            assert_eq!(loud, [16_000]);
+            gain.apply(&mut [0; 2_400], 100.0, profile);
+            let mut weak = [100];
+            gain.apply(&mut weak, 100.0, profile);
+            weak[0]
+        };
+        assert!(measure(AudioAgc::Fast) > 1_500);
+        assert!(measure(AudioAgc::Slow) < 250);
+    }
 
     #[test]
     fn wfm_search_distinguishes_centered_fm_offset_and_noise() {
