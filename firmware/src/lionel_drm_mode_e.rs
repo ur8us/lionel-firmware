@@ -16,6 +16,8 @@ const SYMBOL: usize = N + GUARD;
 const INPUT_RATE: u32 = 240_000;
 const OUTPUT_RATE: f32 = INPUT_RATE as f32 / 2.0;
 const FILTER_TAPS: usize = 35;
+const TRACK_PERIOD: u32 = 16;
+const TRACK_OBSERVED: u32 = 4;
 const ZERO: Cplx = Cplx::new(0.0, 0.0);
 
 // Symmetric Kaiser-windowed half-band FIR (35 taps, beta 5), following the
@@ -46,6 +48,7 @@ pub struct Frontend {
     energy: [f32; SYMBOL],
     phase: usize,
     symbols: u32,
+    measure_prefix: bool,
     rolling_corr: Cplx,
     rolling_energy: f32,
     timing: Option<Timing>,
@@ -67,6 +70,7 @@ impl Default for Frontend {
             energy: [0.0; SYMBOL],
             phase: 0,
             symbols: 0,
+            measure_prefix: true,
             rolling_corr: ZERO,
             rolling_energy: 0.0,
             timing: None,
@@ -89,6 +93,7 @@ impl Frontend {
         self.energy.fill(0.0);
         self.phase = 0;
         self.symbols = 0;
+        self.measure_prefix = true;
         self.rolling_corr = ZERO;
         self.rolling_energy = 0.0;
         self.timing = None;
@@ -129,28 +134,39 @@ impl Frontend {
     #[inline(always)]
     fn push_decimated(&mut self, sample: Cplx) -> bool {
         let phase = self.phase;
-        let delayed_index = if phase < N { phase + GUARD } else { phase - N };
-        let delayed = self.ring[delayed_index];
-        let slot = phase % GUARD;
-        // The pair leaving the prefix window is the one added GUARD samples ago.
-        let product = sample * delayed.conj();
-        let power = sample.norm_sqr() + delayed.norm_sqr();
-        self.rolling_corr += product - self.prefix_products[slot];
-        self.rolling_energy += power - self.prefix_powers[slot];
-        self.prefix_products[slot] = product;
-        self.prefix_powers[slot] = power;
-        self.ring[phase] = sample;
+        if self.measure_prefix {
+            let delayed_index = if phase < N { phase + GUARD } else { phase - N };
+            let delayed = self.ring[delayed_index];
+            let slot = phase % GUARD;
+            // The pair leaving the prefix window was added GUARD samples ago.
+            let product = sample * delayed.conj();
+            let power = sample.norm_sqr() + delayed.norm_sqr();
+            self.rolling_corr += product - self.prefix_products[slot];
+            self.rolling_energy += power - self.prefix_powers[slot];
+            self.prefix_products[slot] = product;
+            self.prefix_powers[slot] = power;
 
-        if self.symbols > 0 {
-            self.corr[phase] += (self.rolling_corr - self.corr[phase]) * 0.0625;
-            self.energy[phase] += (self.rolling_energy - self.energy[phase]) * 0.0625;
+            if self.symbols > 0 {
+                let alpha = if self.timing.is_some() { 0.25 } else { 0.0625 };
+                self.corr[phase] += (self.rolling_corr - self.corr[phase]) * alpha;
+                self.energy[phase] += (self.rolling_energy - self.energy[phase]) * alpha;
+            }
         }
+        self.ring[phase] = sample;
         self.phase = if phase + 1 == SYMBOL { 0 } else { phase + 1 };
         if self.phase == 0 {
             self.symbols = self.symbols.saturating_add(1);
-            if self.symbols >= 32 && self.symbols % 16 == 0 {
+            let cycle = self.symbols % TRACK_PERIOD;
+            if self.symbols >= 32 && cycle == 0 {
                 self.update_timing();
             }
+            // Acquisition observes every symbol. Once locked, refresh the
+            // full phase search on four adjacent symbols out of sixteen.
+            let measure = self.timing.is_none() || cycle >= TRACK_PERIOD - TRACK_OBSERVED;
+            if measure && !self.measure_prefix {
+                self.restart_prefix();
+            }
+            self.measure_prefix = measure;
         }
 
         if self.timing.is_some_and(|timing| phase == timing.phase) {
@@ -158,6 +174,23 @@ impl Frontend {
             return true;
         }
         false
+    }
+
+    #[inline(never)]
+    fn restart_prefix(&mut self) {
+        // At a ring wrap, the guard pairs are still in the symbol history.
+        self.rolling_corr = ZERO;
+        self.rolling_energy = 0.0;
+        for i in 0..GUARD {
+            let first = self.ring[i];
+            let last = self.ring[N + i];
+            let product = last * first.conj();
+            let power = last.norm_sqr() + first.norm_sqr();
+            self.prefix_products[i] = product;
+            self.prefix_powers[i] = power;
+            self.rolling_corr += product;
+            self.rolling_energy += power;
+        }
     }
 
     // Keep the symbol-rate work out of the per-sample register save/restore.
@@ -355,6 +388,11 @@ mod tests {
         assert!((timing.offset_hz - offset).abs() < 0.1);
         assert!(timing.confidence > 0.98);
         assert!(frontend.carriers().iter().any(|v| v.norm_sqr() > 1.0));
+        // Sparse tracking must lose lock when timing disappears.
+        for _ in 0..64 * SYMBOL {
+            frontend.push_decimated(Cplx::new(0.3, 0.0));
+        }
+        assert!(frontend.timing().is_none());
         frontend.reset();
         assert!(frontend.timing().is_none());
         // A CW tone generates high prefix correlation at every phase.
