@@ -135,7 +135,10 @@ impl Speaker {
         let mut clock_config = pio::Config::default();
         clock_config.use_program(&clock_program, &[]);
         clock_config.set_set_pins(&[&clock_pin]);
-        clock_config.clock_divider = FixedU32::<U8>::from_bits(3125);
+        let system_hz = embassy_rp::clocks::clk_sys_freq();
+        clock_config.clock_divider = FixedU32::<U8>::from_bits(
+            astra918_firmware::lionel_clock::initial_divider(system_hz),
+        );
         sm0.set_config(&clock_config);
         sm0.set_pin_dirs(Direction::Out, &[&clock_pin]);
         sm0.set_enable(true);

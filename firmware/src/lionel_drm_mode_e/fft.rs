@@ -29,7 +29,8 @@ fn twiddle(k: usize, size: usize) -> Cplx {
     Cplx::new(libm::cosf(angle), libm::sinf(angle))
 }
 
-const SAMPLE_ORDER: [u16; N] = {
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_e_fft_table"))]
+static SAMPLE_ORDER: [u16; N] = {
     let mut order = [0; N];
     let mut k = 0;
     while k < N {

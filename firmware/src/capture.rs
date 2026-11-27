@@ -51,39 +51,47 @@ impl Capture {
     /// Read a bounded block of consecutive I/Q frames without USB framing.
     #[inline(always)]
     pub fn read_samples(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
-        self.read_stride::<1>(data)
+        self.read_stride::<1>(data.len(), |index, sample| data[index] = sample)
     }
 
     /// Return alternate samples after the CMX918 antialias filter.
     #[cfg(feature = "drm-hf")]
     #[inline(always)]
-    pub fn read_filtered_pairs(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
-        self.read_stride::<2>(data)
+    pub fn read_filtered_pairs(
+        &mut self,
+        len: usize,
+        sink: impl FnMut(usize, (i16, i16)),
+    ) -> Result<Option<u64>, Error> {
+        self.read_stride::<2>(len, sink)
     }
 
     #[inline(never)]
     #[unsafe(link_section = ".data.ram_func")]
-    fn read_stride<const STRIDE: usize>(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {
-        if data.is_empty() || data.len() > SAMPLES {
+    fn read_stride<const STRIDE: usize>(
+        &mut self,
+        len: usize,
+        mut sink: impl FnMut(usize, (i16, i16)),
+    ) -> Result<Option<u64>, Error> {
+        if len == 0 || len > SAMPLES {
             return Err(Error::Profile);
         }
         self.poll()?;
-        let consumed = data.len() * STRIDE;
+        let consumed = len * STRIDE;
         if self.cursor.available() < consumed + 8 {
             return Ok(None);
         }
         let first = self.cursor.consumed;
         cortex_m::asm::dmb();
-        for (index, sample) in data.iter_mut().enumerate() {
+        for index in 0..len {
             let position = (first as usize + STRIDE * index) & (WORDS - 1);
             // DMA owns the ring and only completed words before its write
             // pointer are read. The second poll detects possible overwrite.
             let word = unsafe { ptr::read_volatile(Self::base().add(position)) };
             let bytes = astra918_firmware::spi_word_to_iq(word);
-            *sample = (
+            sink(index, (
                 i16::from_le_bytes([bytes[0], bytes[1]]),
                 i16::from_le_bytes([bytes[2], bytes[3]]),
-            );
+            ));
         }
         compiler_fence(Ordering::SeqCst);
         self.poll()?;

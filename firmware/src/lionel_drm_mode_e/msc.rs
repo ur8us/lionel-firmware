@@ -28,6 +28,7 @@ pub struct MscMetrics {
 pub(super) struct CellBanks {
     order: Vec<u16>,
     banks: [Vec<PackedEqCell>; DEPTH],
+    peaks: [f32; DEPTH],
     base: usize,
 }
 
@@ -40,6 +41,7 @@ impl CellBanks {
                 .map(|(index, permuted)| ((index % DEPTH) << CELL_INDEX_BITS | permuted) as u16)
                 .collect(),
             banks: core::array::from_fn(|_| alloc::vec![PackedEqCell::default(); CELLS]),
+            peaks: [0.0; DEPTH],
             base: 0,
         }
     }
@@ -49,16 +51,22 @@ impl CellBanks {
         let address = usize::from(self.order[index]);
         let bank = self.base + (address >> CELL_INDEX_BITS);
         let bank = if bank >= DEPTH { bank - DEPTH } else { bank };
-        self.banks[bank][address & CELL_INDEX_MASK] = PackedEqCell::pack(cell);
+        let packed = PackedEqCell::pack(cell);
+        self.peaks[bank] = self.peaks[bank].max(packed.gain);
+        self.banks[bank][address & CELL_INDEX_MASK] = packed;
     }
 
-    fn finish(&mut self) -> &[PackedEqCell] {
+    pub(super) fn clear_peaks(&mut self) {
+        self.peaks.fill(0.0);
+    }
+
+    fn finish(&mut self) -> (&[PackedEqCell], f32) {
         self.base = if self.base == 0 {
             DEPTH - 1
         } else {
             self.base - 1
         };
-        &self.banks[self.base]
+        (&self.banks[self.base], core::mem::take(&mut self.peaks[self.base]))
     }
 }
 
@@ -125,7 +133,7 @@ impl Decoder {
         interleaver: &mut CellBanks,
         metrics: Option<&mut MscMetrics>,
     ) -> Option<ModeEMsc> {
-        let cells = interleaver.finish();
+        let (cells, peak) = interleaver.finish();
         self.blocks += 1;
         // After a reset, wait until every cell in the completed bank has
         // been overwritten before making its data visible to the service.
@@ -135,8 +143,9 @@ impl Decoder {
         let mut bits = Vec::new();
         let decoded = metrics.is_some_and(|metrics| {
             metrics.cells.copy_from_slice(cells);
-            self.decoder.decode_mode_e_compact(
+            self.decoder.decode_mode_e_compact_with_peak(
                 &metrics.cells,
+                peak,
                 &mut bits,
                 &mut metrics.weights,
                 &mut metrics.order,
@@ -188,6 +197,7 @@ mod tests {
         for index in 0..CELLS / 3 {
             reused.store(index, stale);
         }
+        reused.clear_peaks();
 
         for frame in 0..2 * DEPTH {
             for index in 0..CELLS {
@@ -199,8 +209,9 @@ mod tests {
                 reused.store(index, cell);
             }
             let expected = reference.finish_frame();
-            let actual = reused.finish();
+            let (actual, peak) = reused.finish();
             if frame + 1 >= DEPTH {
+                assert_eq!(peak, actual.iter().fold(0.0f32, |max, cell| max.max(cell.gain)));
                 assert!(
                     actual
                         .iter()

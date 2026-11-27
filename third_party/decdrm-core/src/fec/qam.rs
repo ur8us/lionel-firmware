@@ -46,12 +46,12 @@ pub struct EqCell {
     pub chan: f32,
 }
 /// Mode E bank cells. Two bfloat16 components share one 32-bit word,
-/// while the channel weight keeps its full precision and dynamic range.
+/// while the channel magnitude keeps its full precision and dynamic range.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackedEqCell {
     signal: u32,
-    pub chan: f32,
+    pub gain: f32,
 }
 
 impl PackedEqCell {
@@ -63,7 +63,7 @@ impl PackedEqCell {
         };
         Self {
             signal: narrow(input.sig.re) | narrow(input.sig.im) << 16,
-            chan: input.chan,
+            gain: crate::dsp::sqrt(input.chan),
         }
     }
 
@@ -71,7 +71,7 @@ impl PackedEqCell {
     pub fn unpack(self) -> EqCell {
         EqCell {
             sig: crate::Cplx::new(f32::from_bits(self.signal << 16), f32::from_bits(self.signal & 0xffff_0000)),
-            chan: self.chan,
+            chan: self.gain * self.gain,
         }
     }
 }

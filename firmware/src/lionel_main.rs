@@ -203,6 +203,9 @@ static SPEAKER_PIO_STALLS: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_CORRECTION_PPM: AtomicI32 = AtomicI32::new(0);
 
 static USB_EPOCH: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "drm-hf-audio")]
+static USB_OFFLINE: embassy_sync::watch::Watch<CriticalSectionRawMutex, bool, 3> =
+    embassy_sync::watch::Watch::new_with(false);
 static CAT_EPOCH: AtomicU32 = AtomicU32::new(0);
 static CAT_LINE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static SPEAKER_RATE: AtomicU32 = AtomicU32::new(0);
@@ -1100,7 +1103,32 @@ async fn usb_task(peripheral: embassy_rp::Peri<'static, USB>, serial: Option<&'s
     spawner.spawn(audio_task(audio).unwrap());
     spawner.spawn(cat_task(cdc).unwrap());
     let mut device = builder.build();
+    #[cfg(not(feature = "drm-hf-audio"))]
     device.run().await;
+    #[cfg(feature = "drm-hf-audio")]
+    {
+        use embassy_rp::{interrupt::InterruptExt, pac};
+        let mut offline = USB_OFFLINE.receiver().unwrap();
+        let irq = embassy_rp::interrupt::USBCTRL_IRQ;
+        loop {
+            select(offline.get_and(|paused| *paused), device.run()).await;
+            irq.disable();
+            // RP USB's driver-level disable is a no-op. Drop the physical
+            // pull-up so that the host sees a disconnect and does a fresh
+            // bus reset when the receiver restores USB.
+            pac::USB.sie_ctrl().modify(|w| w.set_pullup_en(false));
+            device.disable().await;
+            USB_EPOCH.fetch_add(1, Ordering::AcqRel);
+            defmt::info!("USB disconnected for DRM playback");
+            offline.get_and(|paused| !*paused).await;
+            pac::USB.sie_ctrl().modify(|w| w.set_pullup_en(true));
+            irq.unpend();
+            // SAFETY: The USB task owns the driver, whose handler was
+            // installed by Driver::new before the initial connection.
+            unsafe { irq.enable() };
+            defmt::info!("USB reconnected after DRM playback");
+        }
+    }
 }
 
 /// Cumulative, nonblocking RTT diagnostics for board qualification.
@@ -1234,7 +1262,11 @@ async fn battery_task(
 #[embassy_executor::task]
 async fn audio_task(mut output: AudioIn) {
     let mut queued = false;
+    #[cfg(feature = "drm-hf-audio")]
+    let mut offline = USB_OFFLINE.receiver().unwrap();
     loop {
+        #[cfg(feature = "drm-hf-audio")]
+        offline.get_and(|paused| !*paused).await;
         output.wait_enabled().await;
         if !ACTIVE.load(Ordering::Acquire) {
             queued = false;
@@ -1269,12 +1301,19 @@ async fn audio_task(mut output: AudioIn) {
 
 #[embassy_executor::task]
 async fn cat_task(mut cdc: CdcAcmClass<'static, UsbDriver>) {
+    #[cfg(feature = "drm-hf-audio")]
+    let mut offline = USB_OFFLINE.receiver().unwrap();
     loop {
+        #[cfg(feature = "drm-hf-audio")]
+        offline.get_and(|paused| !*paused).await;
         cdc.wait_connection().await;
         let mut parser = Parser::default();
         let epoch = USB_EPOCH.load(Ordering::Acquire);
         let mut cat_epoch = CAT_EPOCH.load(Ordering::Acquire);
         loop {
+            if epoch != USB_EPOCH.load(Ordering::Acquire) {
+                break;
+            }
             let mut packet = [0; 64];
             let count =
                 match with_timeout(Duration::from_secs(1), cdc.read_packet(&mut packet)).await {
@@ -1509,6 +1548,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut fm_refresh_at = Instant::now();
     #[cfg(feature = "drm-hf")]
     let mut station_rescan = None;
+    #[cfg(feature = "drm-hf")]
+    let mut drm_status_at = Instant::now();
     'panel: loop {
         if !display_ready && Instant::now() >= display_retry_at {
             presented.clear();
@@ -1605,14 +1646,26 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 u32::from(panel.drm_page) | (u32::from(panel.drm_offset) << 16),
                 Ordering::Relaxed,
             );
-            if let Some((generation, status)) = lionel_drm_runtime::REPORT.try_take()
+            // Coalesce progress reports. Reacquisition can report several
+            // milestones in quick succession, competing with audio and I/Q
+            // on the PSRAM bus. Touch navigation still paints immediately.
+            if Instant::now() >= drm_status_at
+                && let Some((generation, status)) = lionel_drm_runtime::REPORT.try_take()
                 && generation == DECODER_COMMAND.load(Ordering::Acquire)
             {
                 panel.drm = status;
                 dirty = true;
+                let interval = if cfg!(feature = "drm-hf-audio") && !panel.drm.services.is_empty() {
+                    Duration::from_secs(8)
+                } else {
+                    Duration::from_secs(1)
+                };
+                drm_status_at = Instant::now() + interval;
             }
         }
         if desired_decoder != selected_decoder {
+            #[cfg(feature = "drm-hf")]
+            { drm_status_at = Instant::now(); }
             // Stop immediately before retuning, so stale data cannot reach a new decoder.
             decoder_command(None);
             UI_REQUESTS.send(UiRequest::Decoder(desired_decoder)).await;
@@ -2050,6 +2103,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 // A button can change visible data outside its outline (for
                 // example the frequency entry). Motion or a cancelled gesture
                 // changes only its outline.
+                #[cfg(feature = "drm-hf")]
+                if released && old_press.is_some() {
+                    drm_status_at = Instant::now();
+                }
                 dirty |= released && old_press.is_some() && !tuning_outline_changed
                     && matches!(panel.screen, Screen::Frequency | Screen::DrmTestInfo);
                 if screen_changed || (started && new_press.is_some() && display_ready
@@ -2293,16 +2350,39 @@ async fn engine_task(mut capture: capture::Capture) {
                     break;
                 }
                 #[cfg(feature = "drm-hf")]
-                let read = if stream_drm == Some(DecoderKind::DrmVhf) {
-                    capture.read_filtered_pairs(&mut block)
-                } else {
-                    capture.read_samples(&mut block)
+                let mut delivered_mode_e = None;
+                #[cfg(feature = "drm-hf")]
+                let read = match stream_drm {
+                    Some(DecoderKind::DrmVhf) => {
+                        let generation = DECODER_COMMAND.load(Ordering::Acquire);
+                        if generation & DECODER_MASK != DecoderKind::DrmVhf as u32
+                            || !lionel_drm_runtime::accepting_iq(generation)
+                        {
+                            parked_scan = true;
+                            input_pending = false;
+                            break;
+                        }
+                        lionel_drm_runtime::capture_mode_e(&mut capture, generation).map(|accepted| {
+                            delivered_mode_e = accepted;
+                            accepted.map(|_| 0)
+                        })
+                    }
+                    _ => capture.read_samples(&mut block),
                 };
                 #[cfg(not(feature = "drm-hf"))]
                 let read = capture.read_samples(&mut block);
                 match read {
                     Ok(Some(_index)) => {
                         IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "drm-hf")]
+                        if let Some(accepted) = delivered_mode_e {
+                            if !accepted {
+                                DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            cortex_m::asm::sev();
+                            embassy_futures::yield_now().await;
+                            continue;
+                        }
                         #[cfg(feature = "drm-hf")]
                         if let Some(capture_mode) = stream_drm {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
@@ -2513,6 +2593,7 @@ async fn engine_task(mut capture: capture::Capture) {
 
 #[embassy_executor::task]
 async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Option<Output<'static>>) {
+    let system_hz = embassy_rp::clocks::clk_sys_freq();
     let mut clock: Option<ClockSteering> = None;
     let mut current_rate = 0;
     let mut running = false;
@@ -2546,7 +2627,11 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Option<Outpu
         if current_rate != rate {
             SPEAKER_PRIMED.store(false, Ordering::Release);
             current_rate = rate;
-            clock = ClockSteering::new(rate, (rate * astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS / 1000) as usize);
+            clock = ClockSteering::with_system_clock(
+                rate,
+                (rate * astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS / 1000) as usize,
+                system_hz,
+            );
             running = false;
         }
         let count = (rate * speaker::BANK_MS / 1000) as usize;
@@ -2909,6 +2994,8 @@ async fn main(spawner: Spawner) {
     let clock_hz = match option_env!("LIONEL_CLOCK_MHZ") {
         Some("180") => 180_000_000,
         Some("240") => 240_000_000,
+        Some("252") => 252_000_000,
+        Some("288") => 288_000_000,
         _ => 150_000_000,
     };
     if clock_hz != 150_000_000 {
@@ -3001,6 +3088,8 @@ async fn main(spawner: Spawner) {
         p.PIN_24,
         p.PIN_25,
         p.PIN_34,
+        #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+        p.PIN_35,
         p.PIN_36,
         backlight_enable,
         p.PWM_SLICE10,
@@ -3103,6 +3192,9 @@ async fn control_task(
                 seek = None; SEEK_ACTIVE.store(false, Ordering::Release);
                 decoder_command(None);
                 let _ = engine(Engine::Stop).await;
+                DRM_CAPTURE.store(0, Ordering::Release);
+                #[cfg(feature = "drm-hf-audio")]
+                USB_OFFLINE.sender().send(false);
                 SPEAKER_RATE.store(0, Ordering::Release);
                 let _ = with_timeout(Duration::from_millis(150), async {
                     while !SPEAKER_IDLE.load(Ordering::Acquire) { Timer::after_millis(1).await; }
@@ -3429,6 +3521,10 @@ async fn control_task(
                         && activate_stream(current);
                 } else {
                     initialized = true;
+                    #[cfg(feature = "drm-hf-audio")]
+                    USB_OFFLINE.sender().send(requested.is_some_and(|kind| {
+                        matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf)
+                    }));
                 }
                 RX_FAULT.store(!initialized, Ordering::Release);
                 UI_REPLY.signal(applied);

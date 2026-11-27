@@ -1,30 +1,40 @@
 //! Mode E Viterbi search with two successor costs computed in parallel.
-//! Bounded penalties permit wraparound arithmetic in the 16-bit lanes.
+//! Periodic normalization keeps all accumulated costs within the 16-bit lanes.
 use super::viterbi::{ViterbiDecoder, output_table};
 use crate::tables::{CONSTRAINT_LENGTH, NUM_STATES, PunctureMask};
 use alloc::vec::Vec;
 
 const PAIRS: usize = NUM_STATES / 2;
+const LABELS: [u8; PAIRS] = output_table();
+const COST_START: u16 = 0x4000;
+const NORMALIZE_EVERY: usize = 32;
+// At most six signed weights of magnitude 255 contribute per step. Any
+// state can reach any other in six steps, so the spread after those steps
+// is at most 6 * 6 * 255. Even the larger initial spread has 32 steps of
+// headroom before the next normalization.
+const _: () = {
+    assert!((CONSTRAINT_LENGTH - 1) * 6 * 255 < COST_START as usize);
+    assert!(COST_START as usize + NORMALIZE_EVERY * 6 * 255 <= u16::MAX as usize);
+};
 
 #[cfg(all(target_arch = "arm", target_abi = "eabihf", target_os = "none"))]
 #[inline(always)]
-fn survivors(
+fn survivors<const BASE: usize>(
     lower: &[u16; 16],
     upper: &[u16; 16],
     next: &mut [u32; 16],
     words: &[u32; 8],
-    labels: &[u8; 16],
 ) -> u32 {
     let decisions: u32;
-    // SAFETY: All five pointer arguments address fixed-size arrays. Each
-    // iteration consumes one label, two predecessor costs, and one output pair.
+    // SAFETY: All pointers address the fixed-size arrays above. Each
+    // iteration reads a branch cost at a compile-time label, reads two
+    // predecessors, and writes the two next-state costs.
     unsafe {
         core::arch::asm!(
             ".cpu cortex-m33",
             "movs {decisions}, #0",
-            "2:",
-            "ldrb {scratch}, [{labels}], #1",
-            "ldr {word}, [{words}, {scratch}, lsl #2]",
+            ".irp label,{l0},{l1},{l2},{l3},{l4},{l5},{l6},{l7},{l8},{l9},{l10},{l11},{l12},{l13},{l14},{l15}",
+            "ldr {word}, [{words}, #\\label]",
             "ldrh {lo}, [{lower}], #2",
             "ldrh {hi}, [{upper}], #2",
             "pkhbt {lo}, {lo}, {lo}, lsl #16",
@@ -32,24 +42,36 @@ fn survivors(
             "uadd16 {lo}, {lo}, {word}",
             "ror {word}, {word}, #16",
             "uadd16 {hi}, {hi}, {word}",
-            "movs {word}, #0",
             "usub16 {scratch}, {hi}, {lo}",
-            "ssub16 {scratch}, {scratch}, {word}",
             "sel {lo}, {lo}, {hi}",
-            "sel {scratch}, {word}, {flags}",
-            "usad8 {scratch}, {scratch}, {word}",
+            "sel {scratch}, {zero}, {flags}",
+            "usad8 {scratch}, {scratch}, {zero}",
             "lsrs {decisions}, {decisions}, #2",
             "orr {decisions}, {decisions}, {scratch}, lsl #30",
             "str {lo}, [{next}], #4",
-            "subs {remaining}, {remaining}, #1",
-            "bne 2b",
+            ".endr",
             lower=inout(reg) lower.as_ptr()=>_,
             upper=inout(reg) upper.as_ptr()=>_,
             next=inout(reg) next.as_mut_ptr()=>_,
             words=in(reg) words.as_ptr(),
-            labels=inout(reg) labels.as_ptr()=>_,
             flags=in(reg) 0x0002_0001u32,
-            remaining=inout(reg) 16u32=>_,
+            zero=in(reg) 0u32,
+            l0=const (LABELS[BASE + 0] as usize * 4),
+            l1=const (LABELS[BASE + 1] as usize * 4),
+            l2=const (LABELS[BASE + 2] as usize * 4),
+            l3=const (LABELS[BASE + 3] as usize * 4),
+            l4=const (LABELS[BASE + 4] as usize * 4),
+            l5=const (LABELS[BASE + 5] as usize * 4),
+            l6=const (LABELS[BASE + 6] as usize * 4),
+            l7=const (LABELS[BASE + 7] as usize * 4),
+            l8=const (LABELS[BASE + 8] as usize * 4),
+            l9=const (LABELS[BASE + 9] as usize * 4),
+            l10=const (LABELS[BASE + 10] as usize * 4),
+            l11=const (LABELS[BASE + 11] as usize * 4),
+            l12=const (LABELS[BASE + 12] as usize * 4),
+            l13=const (LABELS[BASE + 13] as usize * 4),
+            l14=const (LABELS[BASE + 14] as usize * 4),
+            l15=const (LABELS[BASE + 15] as usize * 4),
             decisions=out(reg) decisions,
             lo=out(reg) _,
             hi=out(reg) _,
@@ -62,24 +84,23 @@ fn survivors(
 }
 
 #[cfg(not(all(target_arch = "arm", target_abi = "eabihf", target_os = "none")))]
-fn survivors(
+fn survivors<const BASE: usize>(
     lower: &[u16; 16],
     upper: &[u16; 16],
     next: &mut [u32; 16],
     words: &[u32; 8],
-    labels: &[u8; 16],
 ) -> u32 {
     let mut decisions = 0;
-    for (((&lo, &hi), target), &label) in lower.iter().zip(upper).zip(next).zip(labels) {
+    for (((&lo, &hi), target), &label) in lower.iter().zip(upper).zip(next).zip(&LABELS[BASE..BASE + 16]) {
         let word = words[usize::from(label)];
         let w0 = word as u16;
         let w1 = (word >> 16) as u16;
-        let lo0 = lo.wrapping_add(w0);
-        let lo1 = lo.wrapping_add(w1);
-        let hi0 = hi.wrapping_add(w1);
-        let hi1 = hi.wrapping_add(w0);
-        let upper0 = (hi0.wrapping_sub(lo0) as i16) < 0;
-        let upper1 = (hi1.wrapping_sub(lo1) as i16) < 0;
+        let lo0 = lo + w0;
+        let lo1 = lo + w1;
+        let hi0 = hi + w1;
+        let hi1 = hi + w0;
+        let upper0 = hi0 < lo0;
+        let upper1 = hi1 < lo1;
         let a = if upper0 { hi0 } else { lo0 };
         let b = if upper1 { hi1 } else { lo1 };
         *target = if cfg!(target_endian = "little") {
@@ -156,8 +177,8 @@ fn stable_prefix(
 }
 
 impl ViterbiDecoder {
-    /// Decode bounded signed cost differences. Start with a short history
-    /// and retry with a full history if the surviving paths fail to merge.
+    /// Decode bounded signed cost differences. Keep a short history until
+    /// surviving paths fail to merge, then retain the undecided suffix.
     pub(crate) fn decode_packed_costs(
         &mut self,
         costs: &[i16],
@@ -165,7 +186,6 @@ impl ViterbiDecoder {
         out: &mut Vec<u8>,
     ) -> Option<()> {
         self.decode_packed_inner::<true>(costs.iter().copied(), masks, out)
-            .or_else(|| self.decode_packed_inner::<false>(costs.iter().copied(), masks, out))
     }
 
     #[cfg_attr(
@@ -179,10 +199,7 @@ impl ViterbiDecoder {
         masks: &[PunctureMask],
         out: &mut Vec<u8>,
     ) -> Option<()> {
-        const LABELS: [u8; PAIRS] = output_table();
-        // With 6 taps and weights bounded by 255, competing survivors
-        // can merge in 6 inputs before their signed cost difference wraps.
-        let mut initial = [0x4000u16; NUM_STATES];
+        let mut initial = [COST_START; NUM_STATES];
         initial[0] = 0;
         let mut a = States { scalar: initial };
         let mut b = States { packed: [0; PAIRS] };
@@ -192,11 +209,11 @@ impl ViterbiDecoder {
         let mut emitted = 0;
         let mut processed = 0;
         let mut next_prefix = HISTORY;
-        if WINDOW {
-            out.clear();
-            out.resize(size, 0);
-        } else {
-            self.decisions.clear();
+        let mut long_history = !WINDOW;
+        out.clear();
+        out.resize(size, 0);
+        self.decisions.clear();
+        if long_history {
             self.decisions.reserve(masks.len());
         }
 
@@ -222,30 +239,46 @@ impl ViterbiDecoder {
             let previous = unsafe { &old.scalar };
             let target = unsafe { &mut next.packed };
             let (lo, hi) = target.split_at_mut(16);
-            let decide_lo = survivors(
+            let decide_lo = survivors::<0>(
                 previous[..16].try_into().unwrap(),
                 previous[32..48].try_into().unwrap(),
                 lo.try_into().unwrap(),
                 &words,
-                LABELS[..16].try_into().unwrap(),
             );
-            let decide_hi = survivors(
+            let decide_hi = survivors::<16>(
                 previous[16..32].try_into().unwrap(),
                 previous[48..].try_into().unwrap(),
                 hi.try_into().unwrap(),
                 &words,
-                LABELS[16..].try_into().unwrap(),
             );
             let choices = u64::from(decide_lo) | u64::from(decide_hi) << 32;
-            if WINDOW {
+            if long_history {
+                self.decisions.push(choices);
+                processed += 1;
+            } else {
                 history[processed % HISTORY] = choices;
                 processed += 1;
                 if processed == next_prefix {
-                    emitted = stable_prefix(&history, processed, emitted, out)?;
-                    next_prefix += CHUNK;
+                    if let Some(prefix) = stable_prefix(&history, processed, emitted, out) {
+                        emitted = prefix;
+                        next_prefix += CHUNK;
+                    } else {
+                        // Every earlier emitted bit belongs to all surviving
+                        // paths. Preserve costs and copy only the suffix that
+                        // still needs traceback, without restarting search.
+                        self.decisions.reserve(masks.len() - emitted);
+                        self.decisions.extend((emitted..processed).map(|step| history[step % HISTORY]));
+                        long_history = true;
+                    }
                 }
-            } else {
-                self.decisions.push(choices);
+            }
+            if processed % NORMALIZE_EVERY == 0 {
+                // SAFETY: The next-state cost array is fully initialized.
+                let next_costs = unsafe { &mut next.scalar };
+                let minimum = *next_costs.iter().min().unwrap();
+                for cost in next_costs {
+                    *cost -= minimum;
+                }
             }
             core::mem::swap(&mut old, &mut next);
         }
@@ -254,21 +287,22 @@ impl ViterbiDecoder {
         }
 
         let mut state = 0usize;
-        if WINDOW {
+        if long_history {
+            for (offset, &decision) in self.decisions.iter().enumerate().rev() {
+                let step = emitted + offset;
+                if step < size {
+                    out[step] = (state & 1) as u8;
+                }
+                let predecessor = ((decision >> state) & 1) as usize;
+                state = (state >> 1) | (predecessor << (CONSTRAINT_LENGTH - 2));
+            }
+        } else {
             for step in (emitted..processed).rev() {
                 if step < size {
                     out[step] = (state & 1) as u8;
                 }
                 state = parent(&history, step, state);
             }
-            return Some(());
-        }
-        out.clear();
-        out.resize(size, 0);
-        for (result, &decision) in out.iter_mut().rev().zip(self.decisions.iter().rev()) {
-            let predecessor = ((decision >> state) & 1) as usize;
-            state = (state >> 1) | (predecessor << (CONSTRAINT_LENGTH - 2));
-            *result = predecessor as u8;
         }
         Some(())
     }
@@ -308,8 +342,8 @@ mod tests {
     }
 
     #[test]
-    fn bounded_history_matches_full_history_for_accepted_paths() {
-        let mut completed = 0;
+    fn short_history_and_weak_signal_fallback_match_full_traceback() {
+        let mut switched_after_prefix = false;
         for rate in 0..13 {
             let source: Vec<_> = (0..735u32)
                 .map(|i| (i.wrapping_mul(2654435761) >> 23) as u8 & 1)
@@ -328,8 +362,7 @@ mod tests {
             let masks = mask_table(&specification);
             let mut coded = Vec::new();
             conv::encode(&source, &masks, &mut coded);
-            let costs: Vec<_> = coded
-                .into_iter()
+            let clean: Vec<_> = coded.iter().copied()
                 .enumerate()
                 .map(|(i, bit)| {
                     let weight = if [1, 17, 24, 300, 747].contains(&i) {
@@ -340,25 +373,22 @@ mod tests {
                     if bit == 0 { weight } else { -weight }
                 })
                 .collect();
-            let mut exact = Vec::new();
-            let mut window = Vec::new();
-            let mut decoder = ViterbiDecoder::new();
-            assert!(
-                decoder
-                    .decode_packed_inner::<false>(costs.iter().copied(), &masks, &mut exact)
-                    .is_some()
-            );
-            if decoder
-                .decode_packed_inner::<true>(costs.iter().copied(), &masks, &mut window)
-                .is_some()
-            {
+            let mut weak = clean.clone();
+            let mut rng = 17u32;
+            for weight in &mut weak[clean.len() / 2..] {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *weight = (rng >> 24) as i16 - 127;
+            }
+            for costs in [clean, weak] {
+                let mut exact = Vec::new();
+                let mut window = Vec::new();
+                let mut decoder = ViterbiDecoder::new();
+                decoder.decode_packed_inner::<false>(costs.iter().copied(), &masks, &mut exact).unwrap();
+                decoder.decode_packed_costs(&costs, &masks, &mut window).unwrap();
                 assert_eq!(window, exact, "code rate {rate}");
-                completed += 1;
+                switched_after_prefix |= (1..masks.len()).contains(&decoder.decisions.len());
             }
         }
-        assert!(
-            completed >= 10,
-            "window produced {completed} of 13 near-lock paths"
-        );
+        assert!(switched_after_prefix);
     }
 }

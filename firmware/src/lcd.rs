@@ -3,6 +3,8 @@
 use astra918_firmware::lionel_display::{NATIVE_WIDTH, Strip};
 #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
 use astra918_firmware::lionel_display::Frame;
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+use embassy_rp::{gpio::{Input, Pull}, peripherals::PIN_35};
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_rp::{
     Peri, dma,
@@ -18,6 +20,8 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 
 static DMA_ERROR: AtomicBool = AtomicBool::new(false);
 const LCD_DMA_IRQ_MASK: u32 = 1 << 1;
+// Match the Waveshare demo bus rate at its 150 MHz system clock.
+const LCD_QSPI_HZ: u32 = 37_500_000;
 #[cfg(not(feature = "basic-receiver"))]
 const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 32 } else { 40 };
 #[cfg(not(feature = "basic-receiver"))]
@@ -73,6 +77,10 @@ pub struct Display {
     external_frame: Option<&'static mut Frame>,
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     external_frame_valid: bool,
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    te: Input<'static>,
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    te_active: bool,
     #[cfg(not(feature = "basic-receiver"))]
     tile: Option<&'static mut [u8; LCD_TILE_BYTES]>,
     _common: pio::Common<'static, PIO1>,
@@ -99,6 +107,8 @@ impl Display {
         d3: Peri<'static, PIN_24>,
         cs: Peri<'static, PIN_25>,
         reset: Peri<'static, PIN_34>,
+        #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+        te: Peri<'static, PIN_35>,
         backlight: Peri<'static, PIN_36>,
         power: Output<'static>,
         pwm: Peri<'static, PWM_SLICE10>,
@@ -125,7 +135,11 @@ impl Display {
         let mut config = pio::Config::default();
         config.use_program(&program, &[&clk]);
         config.set_out_pins(&[&d0, &d1, &d2, &d3]);
-        config.clock_divider = fixed::FixedU32::from_num(2);
+        let system_hz = u64::from(embassy_rp::clocks::clk_sys_freq());
+        // Each QSPI clock takes two PIO instructions. Round the fixed-point
+        // divider up so that overclocking the MCU cannot overclock the panel.
+        let divider = (system_hz * 128).div_ceil(u64::from(LCD_QSPI_HZ));
+        config.clock_divider = fixed::FixedU32::from_bits(divider.max(512) as u32);
         config.shift_out = ShiftConfig {
             auto_fill: true,
             threshold: 8,
@@ -142,6 +156,10 @@ impl Display {
             external_frame: None,
             #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
             external_frame_valid: false,
+            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            te: Input::new(te, Pull::Down),
+            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            te_active: true,
             #[cfg(not(feature = "basic-receiver"))]
             tile: Some(LCD_TILE.take()),
             _common: common,
@@ -199,6 +217,8 @@ impl Display {
             self.register(command, data).await;
         }
         self.register(0x3a, &[0x55]).await; // RGB565
+        #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+        self.register(0x35, &[0x00]).await; // TE pulses at vertical blanking.
         // Keep the backlight off until valid pixel data has been transferred.
     }
 
@@ -358,11 +378,11 @@ impl Display {
             }
         }
         crate::LCD_DRAW_US_MAX.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
-        self.send_sram_pixels(frame.pixels(), end, started).await
+        self.send_frame_pixels(frame.pixels(), end, started).await
     }
 
     #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
-    async fn send_sram_pixels(&mut self, pixels: &[u8], end: usize, started: Instant) -> bool {
+    async fn send_frame_pixels(&mut self, pixels: &[u8], end: usize, started: Instant) -> bool {
         if end == 0 {
             return true;
         }
@@ -381,6 +401,54 @@ impl Display {
         }
         crate::LCD_FRAME_US_MAX.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
         true
+    }
+
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    async fn send_drm_pixels(&mut self, pixels: &[u8], end: usize, tile: &mut [u8]) -> bool {
+        let half = tile.len() / 2;
+        let (mut sending, mut next) = tile.split_at_mut(half);
+        let mut strips = pixels[..end * NATIVE_WIDTH * 2].chunks(half);
+        let first = strips.next().unwrap();
+        sending[..first.len()].copy_from_slice(first);
+        let mut length = first.len();
+
+        if self.te_active
+            && with_timeout(Duration::from_millis(25), self.te.wait_for_rising_edge()).await.is_err()
+        {
+            self.te_active = false;
+            defmt::warn!("LCD vertical sync unavailable");
+        }
+        let started = Instant::now();
+        let result = with_timeout(Duration::from_millis(80), async {
+            self.begin_pixels(end).await;
+            // Overlap the PSRAM copy with the previous strip's transfer.
+            // The DMA reads internal SRAM exclusively, with CS held low.
+            for source in strips {
+                DMA_ERROR.store(false, Ordering::Release);
+                let dma = self.sm.tx().dma_push(&mut self.dma, &sending[..length], false);
+                next[..source.len()].copy_from_slice(source);
+                dma.await;
+                if DMA_ERROR.swap(false, Ordering::AcqRel) || pac::DMA.ch(1).ctrl_trig().read().ahb_error() {
+                    return Err(());
+                }
+                length = source.len();
+                core::mem::swap(&mut sending, &mut next);
+            }
+            self.send_strip(&sending[..length]).await?;
+            self.drain().await;
+            self.cs.set_high();
+            Ok(())
+        }).await;
+        if matches!(result, Ok(Ok(()))) {
+            defmt::trace!("LCD DRM frame rows={} synchronized={} transfer_us={=u64}",
+                end, self.te_active, started.elapsed().as_micros());
+            true
+        } else {
+            defmt::warn!("LCD DRM frame transfer failed timeout={}", result.is_err());
+            crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.recover();
+            false
+        }
     }
 
     #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
@@ -414,7 +482,7 @@ impl Display {
                 1 => 245,
                 _ => 640,
             };
-            return self.send_sram_pixels(frame.pixels(), end, started).await;
+            return self.send_frame_pixels(frame.pixels(), end, started).await;
         }
         let (level, recording, state) = status.unwrap_or((
             u32::from(panel.meter), panel.recording,
@@ -489,6 +557,21 @@ impl Display {
                     panel, settings, level, recording, status,
                 );
             }
+        }
+        #[cfg(feature = "drm-hf")]
+        if EXTERNAL
+            && matches!(panel.screen, astra918_firmware::lionel_ui::Screen::Drm
+                | astra918_firmware::lionel_ui::Screen::DrmServices
+                | astra918_firmware::lionel_ui::Screen::DrmJournaline)
+            && let Some(frame) = self.external_frame.take()
+        {
+            let ok = self.send_drm_pixels(frame.pixels(), rows.end, pixels).await;
+            self.external_frame = Some(frame);
+            self.external_frame_valid = ok;
+            if ok {
+                crate::LCD_FRAME_US_MAX.fetch_max(redraw_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+            }
+            return ok;
         }
         if with_timeout(Duration::from_millis(50), self.begin_pixels(rows.end))
             .await

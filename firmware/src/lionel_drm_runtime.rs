@@ -54,10 +54,19 @@ unsafe impl GlobalAlloc for PsramHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         critical_section::with(|cs| {
             let mut heap = self.0.borrow_ref_mut(cs);
+            let mode = crate::drm_capture();
+            let has_receive_heap = !heap.receive_range.is_empty()
+                && embassy_rp::pac::SIO.cpuid().read() == 1;
+            // Mode B has spare decoder workspace. Use it before the
+            // shared SRAM heap so AAC state can stay closer to core 0.
+            let prefer_receive = has_receive_heap && mode == Some(crate::DecoderKind::DrmHf);
+            if prefer_receive && let Ok(ptr) = heap.receive.allocate_first_fit(layout) {
+                return ptr.as_ptr();
+            }
             // Keep HF acquisition arrays and the Mode E bit order and
             // decoder working buffers in SRAM when space is available.
             let fast_limit = if matches!(
-                crate::drm_capture(),
+                mode,
                 Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmVhf)
             ) {
                 3072 * size_of::<(f32, f32)>() + 16
@@ -69,8 +78,7 @@ unsafe impl GlobalAlloc for PsramHeap {
             {
                 return ptr.as_ptr();
             }
-            if !heap.receive_range.is_empty()
-                && embassy_rp::pac::SIO.cpuid().read() == 1
+            if has_receive_heap && !prefer_receive
                 && let Ok(ptr) = heap.receive.allocate_first_fit(layout)
             {
                 return ptr.as_ptr();
@@ -227,7 +235,6 @@ static IQ: IqRing<IQ_BLOCKS> = IqRing::new();
 static IQ_SPILL: IqRing<SPILL_BLOCKS> = IqRing::new();
 static SCAN_CAPTURED: AtomicU32 = AtomicU32::new(0);
 static MODE_E_READY: AtomicU32 = AtomicU32::new(0);
-
 pub fn accepting_iq(generation: u32) -> bool {
     SCAN_CAPTURED.load(Ordering::Acquire) != generation
         && (generation & crate::DECODER_MASK != crate::DecoderKind::DrmVhf as u32
@@ -250,15 +257,24 @@ impl<const N: usize> IqRing<N> {
         self.write.load(Ordering::Acquire).wrapping_sub(read).min(N as u32)
     }
 
-    fn push(&self, base: *mut Iq, block: &Iq) -> bool {
+    fn writable(&self, base: *mut Iq) -> Option<(u32, *mut Iq)> {
         let write = self.write.load(Ordering::Relaxed);
-        if write.wrapping_sub(self.read.load(Ordering::Acquire)) == N as u32 {
-            return false;
+        if base.is_null() || write.wrapping_sub(self.read.load(Ordering::Acquire)) == N as u32 {
+            return None;
         }
         // SAFETY: Startup reserved this ring. Only the capture task writes
         // and the consumer previously released this slot.
-        unsafe { base.add(write as usize & (N - 1)).write(*block) };
+        Some((write, unsafe { base.add(write as usize & (N - 1)) }))
+    }
+
+    fn publish(&self, write: u32) {
         self.write.store(write.wrapping_add(1), Ordering::Release);
+    }
+
+    fn push(&self, base: *mut Iq, block: &Iq) -> bool {
+        let Some((write, slot)) = self.writable(base) else { return false };
+        unsafe { slot.write(*block) };
+        self.publish(write);
         true
     }
 
@@ -272,16 +288,20 @@ impl<const N: usize> IqRing<N> {
         Some(unsafe { (&raw const (*base.add(read as usize & (N - 1))).order).read() })
     }
 
-    fn pop(&self, base: *mut Iq) -> Option<Iq> {
+    fn consume<T>(&self, base: *mut Iq, process: impl FnOnce(&Iq) -> T) -> Option<T> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
             return None;
         }
         // SAFETY: Only the decoder core reads. The producer published a
         // complete block and cannot overwrite it until the release below.
-        let block = unsafe { base.add(read as usize & (N - 1)).read() };
+        let result = process(unsafe { &*base.add(read as usize & (N - 1)) });
         self.read.store(read.wrapping_add(1), Ordering::Release);
-        Some(block)
+        Some(result)
+    }
+
+    fn take(&self, base: *mut Iq) -> Option<Iq> {
+        self.consume(base, |block| *block)
     }
 }
 
@@ -299,7 +319,39 @@ pub fn enqueue_iq(generation: u32, index: u64, samples: [(i16, i16); IQ_SAMPLES]
     accepted
 }
 
-fn dequeue_iq() -> Option<Iq> {
+/// Decode DMA words straight into an unpublished slot. If both queues are
+/// full, still advance the DMA cursor so a single loss does not stall it.
+pub fn capture_mode_e(
+    capture: &mut crate::capture::Capture,
+    generation: u32,
+) -> Result<Option<bool>, astra918_firmware::Error> {
+    let fast = IQ.writable((&raw mut FAST_HEAP).cast());
+    let slot = fast.or_else(|| IQ_SPILL.writable(SPILL_BASE.load(Ordering::Acquire) as *mut Iq));
+    let Some((write, block)) = slot else {
+        return capture.read_filtered_pairs(IQ_SAMPLES, |_, _| {}).map(|index| index.map(|_| false));
+    };
+    let index = capture.read_filtered_pairs(IQ_SAMPLES, |offset, sample| {
+        // The capture task exclusively owns the unpublished slot. Write raw
+        // samples without borrowing the record before it is initialized.
+        unsafe { (&raw mut (*block).samples).cast::<(i16, i16)>().add(offset).write(sample) };
+    })?;
+    let Some(index) = index else { return Ok(None) };
+    let order = IQ_ORDER.load(Ordering::Relaxed);
+    unsafe {
+        (&raw mut (*block).generation).write(generation);
+        (&raw mut (*block).index).write(index);
+        (&raw mut (*block).order).write(order);
+    }
+    if fast.is_some() {
+        IQ.publish(write);
+    } else {
+        IQ_SPILL.publish(write);
+    }
+    IQ_ORDER.store(order.wrapping_add(1), Ordering::Relaxed);
+    Ok(Some(true))
+}
+
+fn read_iq<T>(process: impl FnOnce(&Iq) -> T) -> Option<T> {
     let fast = (&raw mut FAST_HEAP).cast();
     let spill = SPILL_BASE.load(Ordering::Acquire) as *mut Iq;
     let mut first = IQ.front_order(fast);
@@ -313,11 +365,19 @@ fn dequeue_iq() -> Option<Iq> {
     }
     match (first, second) {
         (None, None) => None,
-        (None, Some(_)) => IQ_SPILL.pop(spill),
+        (None, Some(_)) => IQ_SPILL.take(spill).as_ref().map(process),
         // At most the capacity of the two rings can separate the heads.
-        (Some(a), Some(b)) if (a.wrapping_sub(b) as i32) > 0 => IQ_SPILL.pop(spill),
-        (Some(_), _) => IQ.pop(fast),
+        (Some(a), Some(b)) if (a.wrapping_sub(b) as i32) > 0 => {
+            // Stage only the 256-byte payload of a spill slot before DSP
+            // to avoid holding it or repeatedly fetching it across QSPI.
+            IQ_SPILL.take(spill).as_ref().map(process)
+        }
+        (Some(_), _) => IQ.consume(fast, process),
     }
+}
+
+fn dequeue_iq() -> Option<Iq> {
+    read_iq(|block| *block)
 }
 pub static SELECT: AtomicU32 = AtomicU32::new(u32::MAX);
 pub static CHANNEL: AtomicU32 = AtomicU32::new(0);
@@ -764,8 +824,11 @@ mod playback {
     use embassy_sync::blocking_mutex::Mutex;
     use embassy_time::{Duration, Instant, Ticker, Timer};
 
-    const PREBUFFER: usize = 4800; // 400 ms. DRM audio arrives in superframe bursts.
-    const TARGET: usize = 8400;
+    // DRM audio arrives in superframe bursts. Reserve room for the next
+    // decoded frame as well so the realtime task never waits for a resize.
+    const PREBUFFER: usize = 9600;
+    const TARGET: usize = 13_200;
+    const CAPACITY: usize = 16_384;
     const SAMPLES_PER_MS: usize = 12;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -808,8 +871,8 @@ mod playback {
     static PCM_SENT: AtomicU32 = AtomicU32::new(0);
     static PCM_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
 
-    /// Feed the existing speaker and USB queues on core 0's realtime
-    /// executor. A slow codec call must never block a USB audio packet.
+    /// Keep speaker delivery on core 0's realtime executor during long
+    /// codec calls. USB is disconnected while this path is active.
     #[embassy_executor::task]
     pub async fn pcm_task() {
         let mut primed_for = None;
@@ -839,9 +902,6 @@ mod playback {
                 });
                 if available {
                     crate::SPEAKER.lock(|q| q.borrow_mut().push(&samples));
-                    if crate::ACTIVE.load(Ordering::Acquire) {
-                        crate::AUDIO.lock(|q| q.borrow_mut().push(&samples));
-                    }
                     PCM_SENT.fetch_add(samples.len() as u32, Ordering::Relaxed);
                     AUDIO_GENERATION.store(selected.generation, Ordering::Release);
                     primed_for = Some(selected);
@@ -877,21 +937,30 @@ mod playback {
                     codec = None;
                     config_key = None;
                 }
+                let replacement = match (active, selected) {
+                    (None, Some(_)) => Some(VecDeque::with_capacity(CAPACITY)),
+                    (Some(_), None) => Some(VecDeque::new()),
+                    _ => None,
+                };
                 active = selected;
-                PCM.lock(|pcm| {
+                let old = PCM.lock(|pcm| {
                     let mut pcm = pcm.borrow_mut();
                     pcm.selection = active;
-                    if active.is_none() {
-                        pcm.samples = VecDeque::new();
-                        frame = Vec::new();
-                    } else {
-                        pcm.samples.clear();
+                    match replacement {
+                        Some(samples) => Some(core::mem::replace(&mut pcm.samples, samples)),
+                        None => {
+                            pcm.samples.clear();
+                            None
+                        }
                     }
                 });
+                drop(old);
+                if active.is_none() {
+                    frame = Vec::new();
+                }
                 AUDIO_GENERATION.store(0, Ordering::Release);
                 if active.is_some() {
                     crate::SPEAKER.lock(|q| q.borrow_mut().clear());
-                    crate::AUDIO.lock(|q| q.borrow_mut().clear());
                 }
                 report_at = Instant::now() + Duration::from_secs(1);
                 (decoded, errors, decode_us, peak_us) = (0, 0, 0, 0);
@@ -1005,107 +1074,107 @@ pub fn receive_mode_e(
     MODE_E_READY.store(command, Ordering::Release);
     cortex_m::asm::sev();
     while command == current.load(Ordering::Acquire) {
-        let Some(iq) = dequeue_iq() else {
-            cortex_m::asm::wfe();
-            continue;
-        };
-        if iq.generation != command {
-            continue;
-        }
-        if next.is_some_and(|n| n != iq.index) {
-            frontend.reset();
-            decoder.reset();
-            services.reset();
-            last_fac = None;
-            AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-            AUDIO_GENERATION.store(0, Ordering::Release);
-            previous = Status::default();
-            REPORT.signal((command, Status::default()));
-        }
-        next = Some(iq.index + iq.samples.len() as u64);
-        let started = Instant::now();
-        let (i, q) = iq.samples[0];
-        power_sum += u64::from(i32::from(i).unsigned_abs().pow(2))
-            + u64::from(i32::from(q).unsigned_abs().pow(2));
-        let stage = services.stage();
-        for (i, q) in iq.samples {
-            if frontend.push_filtered(i, q) {
-                if let Some(frame) =
-                    decoder.push_symbol_with_metrics(frontend.carriers(), metrics.as_deref_mut())
-                {
-                    fac = fac.saturating_add(1);
-                    services.update_mode_e_fac(frame);
-                    last_fac = Some(iq.index);
-                }
-                if let Some(block) = decoder.take_sdc() {
-                    sdc = sdc.saturating_add(1);
-                    services.update_sdc(&block.data);
-                }
-                if let Some(block) = decoder.take_msc() {
-                    msc = msc.saturating_add(1);
-                    let request = SELECT.load(Ordering::Relaxed);
-                    if request != selected {
-                        selected = request;
-                        services.select(u8::try_from(selected).ok());
-                        AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                        AUDIO_GENERATION.store(0, Ordering::Release);
+        if read_iq(|iq| {
+            if iq.generation != command {
+                return;
+            }
+            if next.is_some_and(|n| n != iq.index) {
+                frontend.reset();
+                decoder.reset();
+                services.reset();
+                last_fac = None;
+                AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+                AUDIO_GENERATION.store(0, Ordering::Release);
+                previous = Status::default();
+                REPORT.signal((command, Status::default()));
+            }
+            next = Some(iq.index + iq.samples.len() as u64);
+            let started = Instant::now();
+            let (i, q) = iq.samples[0];
+            power_sum += u64::from(i32::from(i).unsigned_abs().pow(2))
+                + u64::from(i32::from(q).unsigned_abs().pow(2));
+            let stage = services.stage();
+            for &(i, q) in &iq.samples {
+                if frontend.push_filtered(i, q) {
+                    if let Some(frame) =
+                        decoder.push_symbol_with_metrics(frontend.carriers(), metrics.as_deref_mut())
+                    {
+                        fac = fac.saturating_add(1);
+                        services.update_mode_e_fac(frame);
+                        last_fac = Some(iq.index);
                     }
-                    services.push_mode_e(&block, |id, params, data, crc| {
-                        queue_audio(command, current, id, &params.type9_bytes, data, crc);
-                    });
+                    if let Some(block) = decoder.take_sdc() {
+                        sdc = sdc.saturating_add(1);
+                        services.update_sdc(&block.data);
+                    }
+                    if let Some(block) = decoder.take_msc() {
+                        msc = msc.saturating_add(1);
+                        let request = SELECT.load(Ordering::Relaxed);
+                        if request != selected {
+                            selected = request;
+                            services.select(u8::try_from(selected).ok());
+                            AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+                            AUDIO_GENERATION.store(0, Ordering::Release);
+                        }
+                        services.push_mode_e(&block, |id, params, data, crc| {
+                            queue_audio(command, current, id, &params.type9_bytes, data, crc);
+                        });
+                    }
                 }
             }
-        }
-        let current_bucket = iq.index / SYMBOL_SAMPLES;
-        if current_bucket != bucket {
-            peak_us = peak_us.max(bucket_us);
-            bucket = current_bucket;
-            bucket_us = 0;
-        }
-        bucket_us += started.elapsed().as_micros();
-        report_blocks += 1;
-        if stage != services.stage() || report_blocks == REPORT_BLOCKS {
-            let page = PAGE.load(Ordering::Relaxed);
-            services.page = page as u16;
-            services.offset = (page >> 16) as u16;
-            services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
-            let timing = frontend.timing();
-            let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < u64::from(RATE / 4)) {
-                Lock::Locked
-            } else if timing.is_some() {
-                Lock::Tracking
-            } else {
-                Lock::Searching
-            };
-            let mut status = Status {
-                lock,
-                mode: 'E',
-                bandwidth_hz: 100_000,
-                carriers: (lock == Lock::Locked).then_some(CARRIER_COUNT),
-                audio: lock == Lock::Locked && AUDIO_GENERATION.load(Ordering::Acquire) == command,
-                audio_backend: cfg!(feature = "drm-hf-audio"),
-                ..Status::default()
-            };
-            if lock == Lock::Locked {
-                status = services.status(status);
+            let current_bucket = iq.index / SYMBOL_SAMPLES;
+            if current_bucket != bucket {
+                peak_us = peak_us.max(bucket_us);
+                bucket = current_bucket;
+                bucket_us = 0;
             }
-            if status != previous {
-                previous = status.clone();
-                REPORT.signal((command, status));
+            bucket_us += started.elapsed().as_micros();
+            report_blocks += 1;
+            if stage != services.stage() || report_blocks == REPORT_BLOCKS {
+                let page = PAGE.load(Ordering::Relaxed);
+                services.page = page as u16;
+                services.offset = (page >> 16) as u16;
+                services.select(u8::try_from(SELECT.load(Ordering::Relaxed)).ok());
+                let timing = frontend.timing();
+                let lock = if last_fac.is_some_and(|last| iq.index.saturating_sub(last) < u64::from(RATE / 4)) {
+                    Lock::Locked
+                } else if timing.is_some() {
+                    Lock::Tracking
+                } else {
+                    Lock::Searching
+                };
+                let mut status = Status {
+                    lock,
+                    mode: 'E',
+                    bandwidth_hz: 100_000,
+                    carriers: (lock == Lock::Locked).then_some(CARRIER_COUNT),
+                    audio: lock == Lock::Locked && AUDIO_GENERATION.load(Ordering::Acquire) == command,
+                    audio_backend: cfg!(feature = "drm-hf-audio"),
+                    ..Status::default()
+                };
+                if lock == Lock::Locked {
+                    status = services.status(status);
+                }
+                if status != previous {
+                    previous = status.clone();
+                    REPORT.signal((command, status));
+                }
             }
-        }
-        if report_blocks == REPORT_BLOCKS {
-            let timing = frontend.timing();
-            let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
-            let power = (power_sum / REPORT_BLOCKS as u64) as u32;
-            let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);
-            defmt::info!(
-                "DRM Mode E: fac={} sdc={} msc={} aac={} peak_us={} iq_lost={} power={} cp={} queued={}",
-                fac, sdc, msc, services.access_units, peak_us, drops, power, cp, IQ.pending() + IQ_SPILL.pending()
-            );
-            report_blocks = 0;
-            power_sum = 0;
-            peak_us = 0;
+            if report_blocks == REPORT_BLOCKS {
+                let timing = frontend.timing();
+                let drops = dropped.load(Ordering::Relaxed).wrapping_sub(initial_drops);
+                let power = (power_sum / REPORT_BLOCKS as u64) as u32;
+                let cp = timing.map_or(0, |timing| (timing.confidence * 100.0) as u32);
+                defmt::info!(
+                    "DRM Mode E: fac={} sdc={} msc={} aac={} peak_us={} iq_lost={} power={} cp={} queued={}",
+                    fac, sdc, msc, services.access_units, peak_us, drops, power, cp, IQ.pending() + IQ_SPILL.pending()
+                );
+                report_blocks = 0;
+                power_sum = 0;
+                peak_us = 0;
+            }
+        }).is_none() {
+            cortex_m::asm::wfe();
         }
     }
 }

@@ -558,6 +558,15 @@ impl MlcDecoder {
         &mut self, cells: &[super::qam::PackedEqCell], out: &mut Vec<u8>, metrics: &mut [i16],
         orders: &mut ModeEOrders,
     ) -> bool {
+        let peak = cells.iter().fold(0.0f32, |max, cell| max.max(cell.gain));
+        self.decode_mode_e_compact_with_peak(cells, peak, out, metrics, orders)
+    }
+
+    /// Use the peak recorded while filling this bank to skip a pass over it.
+    pub fn decode_mode_e_compact_with_peak(
+        &mut self, cells: &[super::qam::PackedEqCell], peak: f32, out: &mut Vec<u8>,
+        metrics: &mut [i16], orders: &mut ModeEOrders,
+    ) -> bool {
         let p = &self.params;
         if !matches!(p.mapping, Mapping::Qam4 | Mapping::Qam16)
             || self.metric != MetricKind::DreamLinear
@@ -566,11 +575,10 @@ impl MlcDecoder {
         {
             return false;
         }
-        let peak = cells.iter().fold(0.0f32, |max, cell| max.max(cell.chan));
         if !peak.is_finite() || peak <= 0.0 {
             return false;
         }
-        let scale = 127.5 / crate::dsp::sqrt(peak);
+        let scale = 127.5 / peak;
         if !scale.is_finite() {
             return false;
         }
@@ -733,36 +741,51 @@ fn compact_mode_e_metrics(
     scale: f32, metrics: &mut [i16],
 ) {
     use crate::tables::{QAM4, QAM16};
-    let branch = |value: f32, sign: Option<u8>| {
-        const INNER: f32 = QAM16[2];
-        const OUTER: f32 = QAM16[0];
-        if let Some(bit) = sign {
+    const INNER: f32 = QAM16[2];
+    const OUTER: f32 = QAM16[0];
+
+    if let Some(signs) = signs {
+        let constellation = |value: f32, bit: u8| {
             let mid = if bit == 0 { INNER } else { -INNER };
             2.0 * (value - mid).clamp(-2.0 * INNER, 2.0 * INNER)
-        } else if mapping == Mapping::Qam4 {
-            2.0 * value.clamp(-QAM4[0], QAM4[0])
-        } else {
+        };
+        write_mode_e_weights(
+            cells, order, scale, metrics, signs.chunks_exact(2),
+            |sig, signs| (constellation(sig.re, signs[0]), constellation(sig.im, signs[1])),
+        );
+    } else if mapping == Mapping::Qam4 {
+        let constellation = |value: f32| 2.0 * value.clamp(-QAM4[0], QAM4[0]);
+        write_mode_e_weights(cells, order, scale, metrics, core::iter::repeat(()),
+            |sig, ()| (constellation(sig.re), constellation(sig.im)));
+    } else {
+        let constellation = |value: f32| {
             let cost = 2.0 * ((value.abs().min(OUTER) - INNER).abs() - INNER);
             if value < 0.0 { -cost } else { cost }
-        }
+        };
+        write_mode_e_weights(cells, order, scale, metrics, core::iter::repeat(()),
+            |sig, ()| (constellation(sig.re), constellation(sig.im)));
+    }
+}
+
+#[inline(always)]
+fn write_mode_e_weights<T>(
+    cells: &[super::qam::PackedEqCell], order: &[u16], scale: f32, metrics: &mut [i16],
+    constraints: impl Iterator<Item = T>, distances: impl Fn(Cplx, T) -> (f32, f32),
+) {
+    let quantize = |weight: f32| {
+        // Retain the sign of a sub-LSB distance for the hard codeword check.
+        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
+        if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 }
     };
-    let weights = cells.iter().enumerate().flat_map(|(i, packed)| {
-        let cell = packed.unpack();
-        let w = if cell.chan.is_finite() && cell.chan > 0.0 {
-            crate::dsp::sqrt(cell.chan) * scale
+    for ((packed, target), constraint) in cells.iter().zip(order.chunks_exact(2)).zip(constraints) {
+        let reliability = if packed.gain.is_finite() && packed.gain > 0.0 {
+            packed.gain * scale
         } else {
             0.0
         };
-        let (re, im) = signs.map_or((None, None), |bits| {
-            (Some(bits[2 * i]), Some(bits[2 * i + 1]))
-        });
-        [w * branch(cell.sig.re, re), w * branch(cell.sig.im, im)]
-    });
-    for (&target, weight) in order.iter().zip(weights) {
-        // Preserve the direction of sub-LSB costs so a genuine codeword is
-        // still recognizable. The trellis accepts bounded ±255 branch weights.
-        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
-        metrics[usize::from(target)] = if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 };
+        let (i, q) = distances(packed.unpack().sig, constraint);
+        metrics[usize::from(target[0])] = quantize(reliability * i);
+        metrics[usize::from(target[1])] = quantize(reliability * q);
     }
 }
 

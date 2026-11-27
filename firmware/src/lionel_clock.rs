@@ -3,8 +3,17 @@
 //! At a 150 MHz system clock, a two-instruction PIO clock generator uses
 //! divider 3125/256 for a nominal 6.144 MHz MCLK.
 
-pub const NOMINAL_DIVIDER: f64 = 3125.0;
+const MASTER_CLOCK_HZ: u32 = 6_144_000;
+pub const NOMINAL_DIVIDER: f64 = nominal_divider(150_000_000);
 const LIMIT_PPM: f64 = 275.0;
+
+const fn nominal_divider(system_hz: u32) -> f64 {
+    system_hz as f64 * 128.0 / MASTER_CLOCK_HZ as f64
+}
+
+pub fn initial_divider(system_hz: u32) -> u32 {
+    (nominal_divider(system_hz) + 0.5) as u32
+}
 
 pub const SPEAKER_CAPACITY: usize = 4096;
 /// Extra PCM reserve absorbs UI/control jitter without resetting the DAC.
@@ -161,6 +170,7 @@ impl TxStallMonitor {
 pub struct ClockSteering {
     sample_rate: u32,
     target: usize,
+    nominal_divider: f64,
     filtered_error: f64,
     integral: f64,
     dither: f64,
@@ -168,12 +178,17 @@ pub struct ClockSteering {
 
 impl ClockSteering {
     pub fn new(sample_rate: u32, target: usize) -> Option<Self> {
+        Self::with_system_clock(sample_rate, target, 150_000_000)
+    }
+
+    pub fn with_system_clock(sample_rate: u32, target: usize, system_hz: u32) -> Option<Self> {
         if ![12_000, 48_000].contains(&sample_rate) || target == 0 {
             return None;
         }
         Some(Self {
             sample_rate,
             target,
+            nominal_divider: nominal_divider(system_hz),
             filtered_error: 0.0,
             integral: 0.0,
             dither: 0.0,
@@ -187,7 +202,7 @@ impl ClockSteering {
         self.filtered_error += 0.004 * (error - self.filtered_error);
         self.integral = (self.integral + 0.00032 * self.filtered_error).clamp(-250.0, 250.0);
         let ppm = (self.integral + 4.0 * self.filtered_error).clamp(-LIMIT_PPM, LIMIT_PPM);
-        let requested = NOMINAL_DIVIDER / (1.0 + ppm * 1e-6);
+        let requested = self.nominal_divider / (1.0 + ppm * 1e-6);
         let base = requested as u32;
         self.dither += requested - f64::from(base);
         let code = if self.dither >= 1.0 {
@@ -210,6 +225,22 @@ impl ClockSteering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_clock_matches_the_dac_at_every_system_speed() {
+        for (system_hz, expected) in [
+            (150_000_000, 3125), (180_000_000, 3750),
+            (240_000_000, 5000), (252_000_000, 5250),
+            (288_000_000, 6000),
+        ] {
+            assert_eq!(initial_divider(system_hz), expected);
+            for rate in [12_000, 48_000] {
+                let mut controller = ClockSteering::with_system_clock(rate, 240, system_hz).unwrap();
+                assert_eq!(controller.update(240), (expected, 0.0));
+                assert_eq!(u64::from(system_hz) * 128 / u64::from(expected), 6_144_000);
+            }
+        }
+    }
 
     #[test]
     fn speaker_fade_preserves_slots_and_runs_once_across_bank_boundaries() {

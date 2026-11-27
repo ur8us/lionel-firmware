@@ -369,6 +369,9 @@ impl FrameDecoder {
                             })
                         {
                             drop(self.multiplex.take());
+                            if let Some(cells) = self.msc_cells.as_mut() {
+                                cells.clear_peaks();
+                            }
                             self.multiplex = msc::Decoder::new(fac.msc_bits_per_cell, mux);
                         }
                     }

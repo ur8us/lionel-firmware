@@ -236,6 +236,7 @@ impl Frontend {
     }
 
     #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_e_fft"))]
     fn transform(&mut self) {
         self.fft.forward(&self.ring, self.phase, &self.correction, &mut self.carriers);
     }

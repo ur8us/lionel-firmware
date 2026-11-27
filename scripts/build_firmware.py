@@ -118,8 +118,8 @@ def main():
     if drm not in drm_features:
         raise ValueError("LIONEL_DRM must be off, receive or audio")
     clock_mhz = os.environ.get("LIONEL_CLOCK_MHZ", "150")
-    if clock_mhz not in ("150", "180", "240"):
-        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180 or 240")
+    if clock_mhz not in ("150", "180", "240", "252", "288"):
+        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
     artifacts = root / "artifacts"
     if drm != "off":
         artifacts /= "drm-" + drm
