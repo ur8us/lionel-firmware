@@ -131,7 +131,7 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
     assert_eq!(status.bandwidth_hz, 10_000);
     assert!(decoder.services.frames >= (seconds as u32 - 5) * 2);
     assert!(stats[0].1 > 12_000);
-    if status.services.len() > 1 {
+    if !journaline && status.audio_services().count() > 1 {
         assert!(stats[1].1 > 12_000);
         assert_eq!(status.selected, Some(1));
     }

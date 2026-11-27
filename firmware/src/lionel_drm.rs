@@ -117,6 +117,10 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn audio_services(&self) -> impl Iterator<Item = &Service> {
+        self.services.iter().filter(|service| service.channels > 0)
+    }
+
     pub fn stereo(&self) -> bool {
         self.audio_backend && self.services
             .iter()
@@ -942,7 +946,7 @@ pub fn draw<
 
     match panel.screen {
         Screen::Drm => {
-            let title = panel.active_decoder().map_or("HF DRM", |kind| kind.name());
+            let title = panel.active_decoder().map_or("DRM B", |kind| kind.name());
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
             let lock = match status.lock {
                 Lock::Searching => "Searching",
@@ -971,9 +975,9 @@ pub fn draw<
                 );
             }
             Text::new(&line, Point::new(x, heading_y + 50), accent).draw(target)?;
-            if let Some(mer) = status.mer_db {
+            if let Some(carriers) = status.carriers {
                 line.clear();
-                let _ = write!(line, "MER {mer} dB");
+                let _ = write!(line, "{carriers} carriers");
                 Text::new(&line, Point::new(x, heading_y + 75), text).draw(target)?;
             }
             let stream = status.digital;
@@ -996,6 +1000,11 @@ pub fn draw<
                         stream.bitrate % 1000 / 10);
                     Text::new(&line, Point::new(dx, dy + 46), text).draw(target)?;
                 }
+                if let Some(mer) = status.mer_db {
+                    line.clear();
+                    let _ = write!(line, "MER {mer} dB");
+                    Text::new(&line, Point::new(dx, dy + 69), text).draw(target)?;
+                }
             }
             if let Some(service) = status
                 .services
@@ -1017,7 +1026,11 @@ pub fn draw<
                     let channels = if service.channels == 1 { "Mono" } else { "Stereo" };
                     let _ = write!(line, "\n{} Hz {}", service.rate_hz, channels);
                     if status.audio_backend {
-                        let _ = line.push_str(if status.audio { "\nAudio playing" } else { "\nAudio waiting" });
+                        let _ = line.push_str(match (service.codec, status.audio) {
+                            ("AAC" | "HE-AAC" | "HE-AAC v2" | "xHE-AAC", true) => "\nAudio playing",
+                            ("AAC" | "HE-AAC" | "HE-AAC v2" | "xHE-AAC", false) => "\nAudio waiting",
+                            _ => "\nCodec unsupported",
+                        });
                     }
                 }
                 draw_decoder_text(
@@ -1031,7 +1044,7 @@ pub fn draw<
             }
             for (index, label, visible) in [
                 (3, panel.drm_channel.label(), status.stereo()),
-                (4, "Services", status.services.len() > 1),
+                (4, "Audio service", status.audio_services().count() > 1),
                 (5, "Journaline", status.journaline),
             ] {
                 if visible {
@@ -1053,8 +1066,8 @@ pub fn draw<
             }
         }
         Screen::DrmServices => {
-            Text::new("Services", Point::new(x, heading_y), accent).draw(target)?;
-            for (i, service) in status.services.iter().enumerate() {
+            Text::new("Audio services", Point::new(x, heading_y), accent).draw(target)?;
+            for (i, service) in status.audio_services().enumerate() {
                 let mut description = String::<24>::new();
                 let _ = description.push_str(service.codec);
                 if service.rate_hz != 0 {

@@ -2981,6 +2981,7 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "drm-hf-audio")]
     if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
         spawner.spawn(lionel_drm_runtime::audio_task().unwrap());
+        realtime.spawn(lionel_drm_runtime::pcm_task().unwrap());
     }
     let capture = capture::Capture::new(p.PIO0, p.DMA_CH0, p.PIN_44, p.PIN_45, p.PIN_46, Irqs);
     realtime.spawn(engine_task(capture).unwrap());

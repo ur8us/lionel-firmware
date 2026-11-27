@@ -291,6 +291,8 @@ impl Display {
         status: astra918_firmware::lionel_ui::ReceiverStatus,
         rows: Option<core::ops::Range<usize>>,
     ) -> bool {
+        #[cfg(feature = "drm-hf-audio")]
+        let _transfer = crate::lionel_drm_runtime::LCD_TRANSFER.lock().await;
         #[cfg(not(feature = "drm-hf"))]
         if let Some(mut workspace) = crate::Workspace::try_acquire()
             && let Some((frame, valid)) = workspace.lcd_frame()

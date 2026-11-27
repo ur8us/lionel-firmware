@@ -396,6 +396,25 @@ impl Panel {
         if self.screen == Screen::DrmTestInfo {
             return (y >= 133 && x >= 486 && self.drm.services.len() > 1).then_some(3);
         }
+        if matches!(self.screen, Screen::Drm | Screen::DrmServices) {
+            let col = x.checked_sub(129)?;
+            if col % 171 >= 169 {
+                return None;
+            }
+            if self.screen == Screen::Drm {
+                let key = 4 + (col / 171) as u8;
+                return ((123..170).contains(&y) && match key {
+                    4 => self.drm.stereo(),
+                    5 => self.drm.audio_services().count() > 1,
+                    6 => self.drm.journaline,
+                    _ => false,
+                }).then_some(key);
+            }
+            let row = y.checked_sub(29)?;
+            let index = usize::from(col / 171 + 3 * (row / 72));
+            return (row % 72 < 56 && self.drm.audio_services().nth(index).is_some())
+                .then_some(index as u8 + 1);
+        }
         if matches!(self.screen, Screen::Audio | Screen::Squelch) {
             return if (144..=624).contains(&x) && (25..=78).contains(&y) { Some(14) }
                 else if (144..=284).contains(&x) && (88..=160).contains(&y) { Some(15) }
@@ -743,7 +762,7 @@ impl Panel {
                         _ => {}
                     }
                 }
-                Screen::Drm if index == 4 && self.drm.services.len() > 1 => {
+                Screen::Drm if index == 4 && self.drm.audio_services().count() > 1 => {
                     self.screen = Screen::DrmServices;
                 }
                 Screen::Drm if index == 3 && self.drm.stereo() => {
@@ -753,8 +772,8 @@ impl Panel {
                     self.screen = Screen::DrmJournaline;
                 }
                 Screen::DrmServices => {
-                    if let Some(service) = self.drm.services.get(index) {
-                        self.drm_service = Some(service.id);
+                    if let Some(id) = self.drm.audio_services().nth(index).map(|service| service.id) {
+                        self.drm_service = Some(id);
                         self.drm_channel = crate::lionel_drm::Channel::Mix;
                         self.screen = Screen::Drm;
                     }
@@ -1754,9 +1773,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
-            if panel.drm_available { "HF DRM" } else { "" },
+            if panel.drm_available { "DRM B" } else { "" },
             "FST4W-120",
-            if panel.drm_available { "VHF DRM" } else { "" },
+            if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
         Screen::DecodersExtra => [
@@ -1953,6 +1972,11 @@ impl Panel {
             }
         } else if screen == Screen::DrmTestInfo && key == 3 {
             (486, 133, 154, 39)
+        } else if screen == Screen::Drm && (4..=6).contains(&key) {
+            (129 + i32::from(key - 4) * 171, 123, 169, 47)
+        } else if screen == Screen::DrmServices && key != 0 {
+            let index = i32::from(key - 1);
+            (129 + index % 3 * 171, 29 + index / 3 * 72, 169, 56)
         } else if matches!(screen,Screen::Gain|Screen::LfAntenna) && matches!(key,14|16) {
             (304,if key==14 {40} else {126},320,34)
         } else if screen==Screen::Gain && matches!(key,1|2) {

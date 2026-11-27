@@ -242,6 +242,10 @@ fn main() {
             } else if env::var_os("CARGO_FEATURE_DRM_HF").is_none() {
                 // Leave room for high-rate capture interrupts during RF recovery.
                 64
+            } else if env::var_os("CARGO_FEATURE_DRM_HF_AUDIO").is_some() {
+                // FDK AAC runs on core 0 alongside the capture and USB
+                // interrupt handlers. A 48 KiB stack overflowed during AAC.
+                64
             } else {
                 48
             };

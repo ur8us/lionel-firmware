@@ -235,9 +235,16 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
     tap(&mut panel, &mut receiver, 210, 140);
     assert_eq!(panel.drm_channel, Channel::Left);
     tap(&mut panel, &mut receiver, 360, 140);
+    assert_eq!(panel.screen, Screen::Drm);
+    panel.drm.services.push(Service {
+        id: 2,
+        channels: 1,
+        ..Service::default()
+    }).unwrap();
+    tap(&mut panel, &mut receiver, 360, 140);
     assert_eq!(panel.screen, Screen::DrmServices);
     tap(&mut panel, &mut receiver, 360, 65);
-    assert_eq!(panel.drm_service, Some(1));
+    assert_eq!(panel.drm_service, Some(2));
     assert_eq!(panel.drm_channel, Channel::Mix);
     tap(&mut panel, &mut receiver, 550, 140);
     assert_eq!(panel.screen, Screen::DrmJournaline);

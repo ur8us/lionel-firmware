@@ -412,9 +412,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
-            if panel.drm_available { "HF DRM" } else { "" },
+            if panel.drm_available { "DRM B" } else { "" },
             "FST4W-120",
-            if panel.drm_available { "VHF DRM" } else { "" },
+            if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
         Screen::DecodersExtra => [
