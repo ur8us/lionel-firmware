@@ -271,13 +271,6 @@ impl<const N: usize> IqRing<N> {
         self.write.store(write.wrapping_add(1), Ordering::Release);
     }
 
-    fn push(&self, base: *mut Iq, block: &Iq) -> bool {
-        let Some((write, slot)) = self.writable(base) else { return false };
-        unsafe { slot.write(*block) };
-        self.publish(write);
-        true
-    }
-
     fn front_order(&self, base: *mut Iq) -> Option<u32> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
@@ -305,32 +298,25 @@ impl<const N: usize> IqRing<N> {
     }
 }
 
-pub fn enqueue_iq(generation: u32, index: u64, samples: [(i16, i16); IQ_SAMPLES]) -> bool {
-    let block = Iq { generation, index, samples, order: IQ_ORDER.load(Ordering::Relaxed) };
-    // Prefer the internal buffer as soon as a slot opens, even if
-    // some older blocks are still waiting in external memory.
-    let accepted = IQ.push((&raw mut FAST_HEAP).cast(), &block) || matches!(
-        crate::DecoderKind::from_code(block.generation & crate::DECODER_MASK),
-        Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmInfoB | crate::DecoderKind::DrmInfoE | crate::DecoderKind::DrmVhf),
-    ) && IQ_SPILL.push(SPILL_BASE.load(Ordering::Acquire) as *mut Iq, &block);
-    if accepted {
-        IQ_ORDER.store(block.order.wrapping_add(1), Ordering::Relaxed);
-    }
-    accepted
-}
-
 /// Decode DMA words straight into an unpublished slot. If both queues are
 /// full, still advance the DMA cursor so a single loss does not stall it.
-pub fn capture_mode_e(
+pub fn capture_iq<const STRIDE: usize>(
     capture: &mut crate::capture::Capture,
     generation: u32,
+    allow_spill: bool,
 ) -> Result<Option<bool>, astra918_firmware::Error> {
     let fast = IQ.writable((&raw mut FAST_HEAP).cast());
-    let slot = fast.or_else(|| IQ_SPILL.writable(SPILL_BASE.load(Ordering::Acquire) as *mut Iq));
+    let slot = fast.or_else(|| {
+        if allow_spill {
+            IQ_SPILL.writable(SPILL_BASE.load(Ordering::Acquire) as *mut Iq)
+        } else {
+            None
+        }
+    });
     let Some((write, block)) = slot else {
-        return capture.read_filtered_pairs(IQ_SAMPLES, |_, _| {}).map(|index| index.map(|_| false));
+        return capture.read_stride::<STRIDE>(IQ_SAMPLES, |_, _| {}).map(|index| index.map(|_| false));
     };
-    let index = capture.read_filtered_pairs(IQ_SAMPLES, |offset, sample| {
+    let index = capture.read_stride::<STRIDE>(IQ_SAMPLES, |offset, sample| {
         // The capture task exclusively owns the unpublished slot. Write raw
         // samples without borrowing the record before it is initialized.
         unsafe { (&raw mut (*block).samples).cast::<(i16, i16)>().add(offset).write(sample) };
@@ -675,65 +661,74 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
     let mut gaps = 0u32;
     let mut peak_decode_us = 0u64;
     while command == current.load(Ordering::Acquire) {
-        if let Some(iq) = dequeue_iq() {
+        let block = read_iq(|iq| {
             if iq.generation != command {
-                continue;
+                return None;
             }
-            if next.is_some_and(|n| n != iq.index) {
-                gaps += 1;
-                defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", next.unwrap(), iq.index, gaps);
-                drop(decoder);
-                decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+            let gap = next.filter(|&expected| expected != iq.index);
+            if gap.is_some() {
                 frontend = HfInput::new();
                 filled = 0;
-                service = u32::MAX;
-                previous = Status::default();
-                AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                AUDIO_GENERATION.store(0, Ordering::Release);
-                last_report = iq.index;
-                REPORT.signal((command, Status::default()));
             }
             next = Some(iq.index + IQ_SAMPLES as u64);
             frontend.decimate(&iq.samples, &mut input[filled..filled + IQ_SAMPLES]);
             filled += IQ_SAMPLES;
-            if filled != input.len() {
+            Some((iq.index, gap))
+        });
+        let (index, gap) = match block {
+            Some(Some(block)) => block,
+            Some(None) => continue,
+            None => {
+                cortex_m::asm::wfe();
                 continue;
             }
-            filled = 0;
-            let request = SELECT.load(Ordering::Relaxed);
-            if request != service {
-                service = request;
-                decoder.services.select(u8::try_from(request).ok());
-                AUDIO_GENERATION.store(0, Ordering::Release);
+        };
+        if let Some(expected) = gap {
+            gaps += 1;
+            defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", expected, index, gaps);
+            drop(decoder);
+            decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+            service = u32::MAX;
+            previous = Status::default();
+            AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+            last_report = index;
+            REPORT.signal((command, Status::default()));
+        }
+        if filled != input.len() {
+            continue;
+        }
+        filled = 0;
+        let request = SELECT.load(Ordering::Relaxed);
+        if request != service {
+            service = request;
+            decoder.services.select(u8::try_from(request).ok());
+            AUDIO_GENERATION.store(0, Ordering::Release);
+        }
+        let page = PAGE.load(Ordering::Relaxed);
+        decoder.services.page = page as u16;
+        decoder.services.offset = (page >> 16) as u16;
+        let stage = decoder.services.stage();
+        let started = Instant::now();
+        decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
+            queue_audio(command, current, id, &params.type9_bytes, data, crc);
+        });
+        peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
+        if stage != decoder.services.stage()
+            || index.saturating_sub(last_report) >= u64::from(HF_CAPTURE_RATE)
+        {
+            last_report = index;
+            let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
+            let queued = IQ.pending() + IQ_SPILL.pending();
+            defmt::info!(
+                "DRM HF capture_rate={} decode_rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={} audio_services={}",
+                HF_CAPTURE_RATE, HF_DECODE_RATE.hz(), index, status.digital.fac, status.digital.sdc, status.digital.msc,
+                peak_decode_us, queued, gaps, status.audio_services().count(),
+            );
+            peak_decode_us = 0;
+            if status != previous {
+                previous = status.clone();
+                REPORT.signal((command, status));
             }
-            let page = PAGE.load(Ordering::Relaxed);
-            decoder.services.page = page as u16;
-            decoder.services.offset = (page >> 16) as u16;
-            let stage = decoder.services.stage();
-            let started = Instant::now();
-            decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
-                queue_audio(command, current, id, &params.type9_bytes, data, crc);
-            });
-            peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
-            if stage != decoder.services.stage()
-                || iq.index.saturating_sub(last_report) >= u64::from(HF_CAPTURE_RATE)
-            {
-                last_report = iq.index;
-                let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
-                let queued = IQ.pending() + IQ_SPILL.pending();
-                defmt::info!(
-                    "DRM HF capture_rate={} decode_rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={} audio_services={}",
-                    HF_CAPTURE_RATE, HF_DECODE_RATE.hz(), iq.index, status.digital.fac, status.digital.sdc, status.digital.msc,
-                    peak_decode_us, queued, gaps, status.audio_services().count(),
-                );
-                peak_decode_us = 0;
-                if status != previous {
-                    previous = status.clone();
-                    REPORT.signal((command, status));
-                }
-            }
-        } else {
-            cortex_m::asm::wfe();
         }
     }
 }
@@ -822,14 +817,14 @@ mod playback {
     use astra918_firmware::lionel_drm::Channel as AudioChannel;
     use astra918_firmware::lionel_drm_audio::Audio;
     use embassy_sync::blocking_mutex::Mutex;
-    use embassy_time::{Duration, Instant, Ticker, Timer};
+    use embassy_time::{Duration, Instant, Timer};
 
     // DRM audio arrives in superframe bursts. Reserve room for the next
     // decoded frame as well so the realtime task never waits for a resize.
-    const PREBUFFER: usize = 9600;
-    const TARGET: usize = 13_200;
-    const CAPACITY: usize = 16_384;
-    const SAMPLES_PER_MS: usize = 12;
+    const PREBUFFER: usize = 14_400;
+    const TARGET: usize = 18_000;
+    const MAX_MONO_FRAME: usize = 8192;
+    const CAPACITY: usize = TARGET + MAX_MONO_FRAME;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Selection {
@@ -859,62 +854,71 @@ mod playback {
         })
     }
 
+    impl Selection {
+        fn same_program(self, other: Self) -> bool {
+            self.generation == other.generation && self.service == other.service
+                && self.channel == other.channel
+        }
+    }
+
+    pub fn playback_active() -> bool {
+        matches!(crate::drm_capture(), Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf))
+    }
+
     struct Pcm {
         selection: Option<Selection>,
         samples: VecDeque<i16>,
+        playing: bool,
     }
 
     static PCM: Mutex<CriticalSectionRawMutex, RefCell<Pcm>> = Mutex::new(RefCell::new(Pcm {
         selection: None,
         samples: VecDeque::new(),
+        playing: false,
     }));
     static PCM_SENT: AtomicU32 = AtomicU32::new(0);
     static PCM_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
 
-    /// Keep speaker delivery on core 0's realtime executor during long
-    /// codec calls. USB is disconnected while this path is active.
-    #[embassy_executor::task]
-    pub async fn pcm_task() {
-        let mut primed_for = None;
-        loop {
-            if selection().is_none() {
-                primed_for = None;
-                Timer::after_millis(2).await;
-                continue;
-            }
-            let mut ticker = Ticker::every(Duration::from_millis(1));
-            while let Some(selected) = selection() {
-                let mut samples = [0; SAMPLES_PER_MS];
-                let available = PCM.lock(|pcm| {
-                    let mut pcm = pcm.borrow_mut();
-                    let minimum = if primed_for == Some(selected) {
-                        samples.len()
-                    } else {
-                        PREBUFFER
-                    };
-                    if pcm.selection != Some(selected) || pcm.samples.len() < minimum {
-                        return false;
-                    }
-                    for sample in &mut samples {
-                        *sample = pcm.samples.pop_front().unwrap();
-                    }
-                    true
-                });
-                if available {
-                    crate::SPEAKER.lock(|q| q.borrow_mut().push(&samples));
-                    PCM_SENT.fetch_add(samples.len() as u32, Ordering::Relaxed);
-                    AUDIO_GENERATION.store(selected.generation, Ordering::Release);
-                    primed_for = Some(selected);
-                } else {
-                    if primed_for == Some(selected) {
-                        PCM_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    AUDIO_GENERATION.store(0, Ordering::Release);
-                    primed_for = None;
+    pub fn background_redraw_ready() -> bool {
+        // Keep refilling a low PCM queue whenever there are units ready.
+        UNITS.is_empty() || PCM.lock(|pcm| pcm.borrow().samples.len() >= 4_800)
+    }
+
+    pub fn speaker_ready() -> bool {
+        PCM.lock(|pcm| {
+            let pcm = pcm.borrow();
+            pcm.samples.len() >= PREBUFFER
+                && pcm.selection.zip(selection()).is_some_and(|(old, selected)| old.same_program(selected))
+        })
+    }
+
+    /// The speaker's DMA bank clock is the only consumer of the PCM FIFO.
+    /// A short RF gap can drain it, but the DAC continues clocking silence
+    /// until a new prebuffer is ready.
+    pub fn fill_speaker(output: &mut [u32]) -> bool {
+        let want = selection();
+        PCM.lock(|pcm| {
+            let mut pcm = pcm.borrow_mut();
+            let minimum = if pcm.playing { output.len() } else { PREBUFFER };
+            if !pcm.selection.zip(want).is_some_and(|(old, selected)| old.same_program(selected))
+                || pcm.samples.len() < minimum
+            {
+                if pcm.playing {
+                    PCM_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
                 }
-                ticker.next().await;
+                pcm.playing = false;
+                AUDIO_GENERATION.store(0, Ordering::Release);
+                return false;
             }
-        }
+            for word in output.iter_mut() {
+                let sample = u32::from(pcm.samples.pop_front().unwrap() as u16);
+                *word = sample | sample << 16;
+            }
+            pcm.playing = true;
+            PCM_SENT.fetch_add(output.len() as u32, Ordering::Relaxed);
+            AUDIO_GENERATION.store(want.unwrap().generation, Ordering::Release);
+            true
+        })
     }
 
     #[embassy_executor::task]
@@ -922,7 +926,6 @@ mod playback {
         let mut codec = None;
         let mut config_key: Option<(u8, Vec<u8>)> = None;
         let mut active = None;
-        let mut frame = Vec::new();
         let mut report_at = Instant::now() + Duration::from_secs(1);
         let mut decoded = 0u32;
         let mut errors = 0u32;
@@ -937,6 +940,7 @@ mod playback {
                     codec = None;
                     config_key = None;
                 }
+                let same_program = active.zip(selected).is_some_and(|(old, new)| old.same_program(new));
                 let replacement = match (active, selected) {
                     (None, Some(_)) => Some(VecDeque::with_capacity(CAPACITY)),
                     (Some(_), None) => Some(VecDeque::new()),
@@ -946,22 +950,21 @@ mod playback {
                 let old = PCM.lock(|pcm| {
                     let mut pcm = pcm.borrow_mut();
                     pcm.selection = active;
-                    match replacement {
-                        Some(samples) => Some(core::mem::replace(&mut pcm.samples, samples)),
-                        None => {
-                            pcm.samples.clear();
-                            None
-                        }
+                    if same_program {
+                        // Already decoded samples are safe to play during RF
+                        // reacquisition. Reset only the codec and its framing.
+                        return None;
+                    }
+                    pcm.playing = false;
+                    AUDIO_GENERATION.store(0, Ordering::Release);
+                    if let Some(samples) = replacement {
+                        Some(core::mem::replace(&mut pcm.samples, samples))
+                    } else {
+                        pcm.samples.clear();
+                        None
                     }
                 });
                 drop(old);
-                if active.is_none() {
-                    frame = Vec::new();
-                }
-                AUDIO_GENERATION.store(0, Ordering::Release);
-                if active.is_some() {
-                    crate::SPEAKER.lock(|q| q.borrow_mut().clear());
-                }
                 report_at = Instant::now() + Duration::from_secs(1);
                 (decoded, errors, decode_us, peak_us) = (0, 0, 0, 0);
                 PCM_SENT.store(0, Ordering::Relaxed);
@@ -999,16 +1002,18 @@ mod playback {
                         defmt::info!("DRM audio service={} codec_ready={}", unit.service, codec.is_some());
                     }
                     if let Some(codec) = codec.as_mut() {
-                        frame.clear();
                         let started = Instant::now();
-                        let ok = codec.decode(bytes, selected.channel, |pcm| frame.push(pcm));
+                        let mono = codec.decode_mono(bytes, selected.channel);
                         let spent = started.elapsed().as_micros();
                         decode_us += spent;
                         peak_us = peak_us.max(spent);
-                        decoded += u32::from(ok);
-                        errors += u32::from(!ok);
-                        if ok && selection() == Some(selected) {
-                            PCM.lock(|pcm| pcm.borrow_mut().samples.extend(frame.iter().copied()));
+                        if let Some(samples) = mono {
+                            decoded += 1;
+                            if selection().is_some_and(|current| current.same_program(selected)) {
+                                PCM.lock(|pcm| pcm.borrow_mut().samples.extend(samples.iter().copied()));
+                            }
+                        } else {
+                            errors += 1;
                         }
                     } else {
                         errors += 1;
@@ -1023,7 +1028,7 @@ mod playback {
 }
 
 #[cfg(feature = "drm-hf-audio")]
-pub use playback::{audio_task, pcm_task};
+pub use playback::{audio_task, background_redraw_ready, fill_speaker, playback_active, speaker_ready};
 
 /// Recover DRM+ control and multiplex blocks on core 1.
 #[inline(never)]
@@ -1084,7 +1089,6 @@ pub fn receive_mode_e(
                 services.reset();
                 last_fac = None;
                 AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                AUDIO_GENERATION.store(0, Ordering::Release);
                 previous = Status::default();
                 REPORT.signal((command, Status::default()));
             }

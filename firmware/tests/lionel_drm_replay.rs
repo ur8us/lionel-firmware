@@ -149,6 +149,8 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
     let mut normalized = [0.0; 128];
     let mut key = None;
     let mut codec = None;
+    let mut reference = None;
+    let mut expected = Vec::new();
     let mut stats = [(0u32, 0u32, 0u32); 4];
     let mut initial_journaline = None;
     for block in 0..(seconds * 750) {
@@ -168,20 +170,22 @@ fn replay(file: &Path, seconds: usize, journaline: bool) -> Status {
         decoder.push(&normalized, |id, params, bytes, crc| {
             if key != Some(id) {
                 codec = Audio::new(&params.type9_bytes);
+                reference = Audio::new(&params.type9_bytes);
                 key = Some(id);
             }
             let mut frame = Vec::with_capacity(bytes.len() + 1);
             frame.extend(crc);
             frame.extend_from_slice(bytes);
-            let counter = &mut stats[usize::from(id)];
-            if codec
-                .as_mut()
-                .unwrap()
-                .decode(&mut frame, Channel::Mix, |pcm| {
-                    counter.0 += 1;
-                    counter.1 += u32::from(pcm != 0);
-                })
-            {
+            expected.clear();
+            let reference_ok = reference.as_mut().unwrap().decode(&mut frame, Channel::Mix, |sample| {
+                expected.push(sample);
+            });
+            let actual = codec.as_mut().unwrap().decode_mono(&mut frame, Channel::Mix);
+            assert_eq!(actual, reference_ok.then_some(expected.as_slice()));
+            if let Some(samples) = actual {
+                let counter = &mut stats[usize::from(id)];
+                counter.0 += samples.len() as u32;
+                counter.1 += samples.iter().filter(|&&sample| sample != 0).count() as u32;
                 counter.2 += 1;
             }
         });

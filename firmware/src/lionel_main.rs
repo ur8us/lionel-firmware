@@ -1649,14 +1649,19 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             // Coalesce progress reports. Reacquisition can report several
             // milestones in quick succession, competing with audio and I/Q
             // on the PSRAM bus. Touch navigation still paints immediately.
-            if Instant::now() >= drm_status_at
+            #[cfg(feature = "drm-hf-audio")]
+            let redraw_ready = !lionel_drm_runtime::playback_active()
+                || lionel_drm_runtime::background_redraw_ready();
+            #[cfg(not(feature = "drm-hf-audio"))]
+            let redraw_ready = true;
+            if redraw_ready && Instant::now() >= drm_status_at
                 && let Some((generation, status)) = lionel_drm_runtime::REPORT.try_take()
                 && generation == DECODER_COMMAND.load(Ordering::Acquire)
             {
                 panel.drm = status;
                 dirty = true;
                 let interval = if cfg!(feature = "drm-hf-audio") && !panel.drm.services.is_empty() {
-                    Duration::from_secs(8)
+                    Duration::from_secs(15)
                 } else {
                     Duration::from_secs(1)
                 };
@@ -2242,7 +2247,17 @@ async fn engine_task(mut capture: capture::Capture) {
                 Err(_) => Either::Second(()),
             }
         } else {
-            select(ENGINE.receive(), Timer::after_micros(100)).await
+            // Poll DRM at a fraction of a block period. The capture DMA
+            // continues independently, so polling every 100 µs wastes IRQs.
+            #[cfg(feature = "drm-hf")]
+            let poll_us = match stream_drm {
+                Some(DecoderKind::DrmVhf) => 250,
+                Some(DecoderKind::DrmHf | DecoderKind::DrmInfoB | DecoderKind::DrmSpectrumB) => 1_000,
+                _ => 100,
+            };
+            #[cfg(not(feature = "drm-hf"))]
+            let poll_us = 100;
+            select(ENGINE.receive(), Timer::after_micros(poll_us)).await
         };
         match request {
             Either::First((ticket, command)) => {
@@ -2350,56 +2365,46 @@ async fn engine_task(mut capture: capture::Capture) {
                     break;
                 }
                 #[cfg(feature = "drm-hf")]
-                let mut delivered_mode_e = None;
-                #[cfg(feature = "drm-hf")]
-                let read = match stream_drm {
-                    Some(DecoderKind::DrmVhf) => {
-                        let generation = DECODER_COMMAND.load(Ordering::Acquire);
-                        if generation & DECODER_MASK != DecoderKind::DrmVhf as u32
-                            || !lionel_drm_runtime::accepting_iq(generation)
-                        {
-                            parked_scan = true;
-                            input_pending = false;
-                            break;
-                        }
-                        lionel_drm_runtime::capture_mode_e(&mut capture, generation).map(|accepted| {
-                            delivered_mode_e = accepted;
-                            accepted.map(|_| 0)
-                        })
+                if let Some(capture_mode) = stream_drm {
+                    let generation = DECODER_COMMAND.load(Ordering::Acquire);
+                    if DecoderKind::from_code(generation & DECODER_MASK) != Some(capture_mode)
+                        || !lionel_drm_runtime::accepting_iq(generation)
+                    {
+                        parked_scan = true;
+                        input_pending = false;
+                        break;
                     }
-                    _ => capture.read_samples(&mut block),
-                };
-                #[cfg(not(feature = "drm-hf"))]
-                let read = capture.read_samples(&mut block);
-                match read {
-                    Ok(Some(_index)) => {
-                        IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                        #[cfg(feature = "drm-hf")]
-                        if let Some(accepted) = delivered_mode_e {
-                            if !accepted {
+                    let read = if capture_mode == DecoderKind::DrmVhf {
+                        lionel_drm_runtime::capture_iq::<2>(&mut capture, generation, true)
+                    } else {
+                        let spill = capture_mode.drm_spectrum_profile().is_none();
+                        lionel_drm_runtime::capture_iq::<1>(&mut capture, generation, spill)
+                    };
+                    match read {
+                        Ok(Some(accepted)) => {
+                            IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                            if accepted {
+                                cortex_m::asm::sev();
+                            } else {
                                 DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
                             }
-                            cortex_m::asm::sev();
-                            embassy_futures::yield_now().await;
                             continue;
                         }
-                        #[cfg(feature = "drm-hf")]
-                        if let Some(capture_mode) = stream_drm {
-                            let generation = DECODER_COMMAND.load(Ordering::Acquire);
-                            if !lionel_drm_runtime::accepting_iq(generation) {
+                        Ok(None) => input_pending = false,
+                        Err(_) => {
+                            input_pending = false;
+                            if lionel_drm_runtime::accepting_iq(DECODER_COMMAND.load(Ordering::Acquire)) {
+                                capture_failed = true;
+                            } else {
                                 parked_scan = true;
-                                input_pending = false;
-                                break;
                             }
-                            if DecoderKind::from_code(generation & DECODER_MASK) == Some(capture_mode) {
-                                if !lionel_drm_runtime::enqueue_iq(generation, _index, block) {
-                                    DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
-                                }
-                                cortex_m::asm::sev();
-                            }
-                            embassy_futures::yield_now().await;
-                            continue;
                         }
+                    }
+                    break;
+                }
+                match capture.read_samples(&mut block) {
+                    Ok(Some(_index)) => {
+                        IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
                         let started = Instant::now();
                         let mut speaker = [0i16; BATCH];
                         let mut usb = [0i16; BATCH];
@@ -2599,6 +2604,10 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Option<Outpu
     let mut running = false;
     let mut banks = DmaBankCycle::default();
     let mut output_stall = TxStallMonitor::default();
+    #[cfg(feature = "drm-hf-audio")]
+    let mut drm_fade = SpeakerFadeIn::new(12_000);
+    #[cfg(feature = "drm-hf-audio")]
+    let mut drm_last = None;
     loop {
         let rate = SPEAKER_RATE.load(Ordering::Acquire);
         if rate == 0 {
@@ -2636,20 +2645,49 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Option<Outpu
         }
         let count = (rate * speaker::BANK_MS / 1000) as usize;
         let target = (rate * astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS / 1000) as usize;
+        #[cfg(feature = "drm-hf-audio")]
+        let drm = lionel_drm_runtime::playback_active();
         if !running {
-            // Prime both DMA banks and keep twenty milliseconds in the queue.
-            if SPEAKER.lock(|q| q.borrow().len()) < target + 2 * count {
+            // Prime both DMA banks and keep a reserve in the source queue.
+            #[cfg(feature = "drm-hf-audio")]
+            let ready = if drm {
+                lionel_drm_runtime::speaker_ready()
+            } else {
+                SPEAKER.lock(|q| q.borrow().len()) >= target + 2 * count
+            };
+            #[cfg(not(feature = "drm-hf-audio"))]
+            let ready = SPEAKER.lock(|q| q.borrow().len()) >= target + 2 * count;
+            if !ready {
                 Timer::after_millis(1).await;
                 continue;
             }
             if let Some(pin) = amplifier.as_mut() {
                 pin.set_low();
             }
+            #[cfg(feature = "drm-hf-audio")]
+            if drm {
+                drm_fade = SpeakerFadeIn::new(rate);
+                drm_last = None;
+                speaker.set_clock_divider(astra918_firmware::lionel_clock::initial_divider(system_hz));
+                SPEAKER_CORRECTION_PPM.store(0, Ordering::Relaxed);
+            }
             SPEAKER_IDLE.store(false, Ordering::Release);
             let mut prepared = speaker.stop_dma().is_ok();
             let mut fade = SpeakerFadeIn::new(rate);
             for index in 0..2 {
                 let filled = speaker.bank(index, count).is_some_and(|bank| {
+                    #[cfg(feature = "drm-hf-audio")]
+                    if drm {
+                        if lionel_drm_runtime::fill_speaker(bank) {
+                            drm_fade.apply(bank);
+                            drm_last = bank.last().map(|&word| word as i16);
+                        } else {
+                            bank.fill(0);
+                            drm_fade = SpeakerFadeIn::new(rate);
+                            drm_last = None;
+                        }
+                        return true;
+                    }
                     let filled = SPEAKER.lock(|q| q.borrow_mut().take(bank));
                     if filled {
                         fade.apply(bank);
@@ -2706,15 +2744,42 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Option<Outpu
             embassy_futures::yield_now().await;
         }
         let fill = speaker.bank(completed, count).and_then(|bank| {
+            #[cfg(feature = "drm-hf-audio")]
+            if drm {
+                if lionel_drm_runtime::fill_speaker(bank) {
+                    drm_fade.apply(bank);
+                    drm_last = bank.last().map(|&word| word as i16);
+                } else {
+                    bank.fill(0);
+                    if let Some(last) = drm_last.take() {
+                        // Ramp out the last sample while the I²S clock
+                        // continues. Fade in when the source has refilled.
+                        let steps = (rate / 200).min(bank.len() as u32) as i32;
+                        for (i, word) in bank.iter_mut().take(steps as usize).enumerate() {
+                            let sample = (i32::from(last) * (steps - i as i32) / steps) as i16;
+                            let bits = u32::from(sample as u16);
+                            *word = bits | bits << 16;
+                        }
+                        drm_fade = SpeakerFadeIn::new(rate);
+                    }
+                }
+                return Some(0);
+            }
             SPEAKER.lock(|q| {
                 let mut queue = q.borrow_mut();
                 queue.take(bank).then_some(queue.len())
             })
         });
         if let Some(fill) = fill {
-            let (divider, ppm) = clock.as_mut().unwrap().update(fill);
-            SPEAKER_CORRECTION_PPM.store(ppm as i32, Ordering::Relaxed);
-            speaker.set_clock_divider(divider);
+            #[cfg(feature = "drm-hf-audio")]
+            let steer_clock = !drm;
+            #[cfg(not(feature = "drm-hf-audio"))]
+            let steer_clock = true;
+            if steer_clock {
+                let (divider, ppm) = clock.as_mut().unwrap().update(fill);
+                SPEAKER_CORRECTION_PPM.store(ppm as i32, Ordering::Relaxed);
+                speaker.set_clock_divider(divider);
+            }
             if speaker.rearm(completed, count).is_ok() {
                 let advanced = banks.rearmed(completed);
                 debug_assert!(advanced);
@@ -3068,7 +3133,6 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "drm-hf-audio")]
     if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
         spawner.spawn(lionel_drm_runtime::audio_task().unwrap());
-        realtime.spawn(lionel_drm_runtime::pcm_task().unwrap());
     }
     let capture = capture::Capture::new(p.PIO0, p.DMA_CH0, p.PIN_44, p.PIN_45, p.PIN_46, Irqs);
     realtime.spawn(engine_task(capture).unwrap());

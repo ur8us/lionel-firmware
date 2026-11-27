@@ -54,20 +54,9 @@ impl Capture {
         self.read_stride::<1>(data.len(), |index, sample| data[index] = sample)
     }
 
-    /// Return alternate samples after the CMX918 antialias filter.
-    #[cfg(feature = "drm-hf")]
-    #[inline(always)]
-    pub fn read_filtered_pairs(
-        &mut self,
-        len: usize,
-        sink: impl FnMut(usize, (i16, i16)),
-    ) -> Result<Option<u64>, Error> {
-        self.read_stride::<2>(len, sink)
-    }
-
     #[inline(never)]
     #[unsafe(link_section = ".data.ram_func")]
-    fn read_stride<const STRIDE: usize>(
+    pub(crate) fn read_stride<const STRIDE: usize>(
         &mut self,
         len: usize,
         mut sink: impl FnMut(usize, (i16, i16)),

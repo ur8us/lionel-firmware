@@ -50,6 +50,38 @@ impl Audio {
         selection: Channel,
         mut pcm: impl FnMut(i16),
     ) -> bool {
+        let Some((count, channels)) = self.decode_frame(unit) else {
+            return false;
+        };
+        self.resample_frame_at(0, count, channels, selection, |_, sample| pcm(sample));
+        true
+    }
+
+    /// Decode to 12 ksps mono in the codec's reusable scratch buffer.
+    pub fn decode_mono(&mut self, unit: &mut [u8], selection: Channel) -> Option<&[i16]> {
+        let (count, channels) = self.decode_frame(unit)?;
+        let input_len = count * channels;
+        let start = if channels == 1 && self.rate < 12_000 {
+            let expanded = (count * 12_000 + self.phase as usize) / self.rate as usize;
+            if expanded > self.output.len() {
+                return None;
+            }
+            // Expansion consumes input more slowly than output is written.
+            let start = self.output.len() - input_len;
+            self.output.copy_within(..input_len, start);
+            start
+        } else {
+            0
+        };
+        let mut written = 0;
+        self.resample_frame_at(start, count, channels, selection, |audio, sample| {
+            audio.output[written] = sample;
+            written += 1;
+        });
+        Some(&self.output[..written])
+    }
+
+    fn decode_frame(&mut self, unit: &mut [u8]) -> Option<(usize, usize)> {
         let mut channels = 0;
         let mut rate = 0;
         // SAFETY: The instance is live and the supplied PCM/access-unit slices
@@ -66,7 +98,7 @@ impl Audio {
             )
         };
         if count == 0 || !(8000..=96000).contains(&rate) {
-            return false;
+            return None;
         }
         if self.rate != rate as u32 {
             self.rate = rate as u32;
@@ -74,29 +106,43 @@ impl Audio {
             self.accum = 0;
             self.count = 0;
         }
-        for frame in
-            self.output[..count as usize * channels as usize].chunks_exact(channels as usize)
-        {
-            self.accum += match (frame, selection) {
-                ([left, _], Channel::Left) => i32::from(*left),
-                ([_, right], Channel::Right) => i32::from(*right),
-                ([left, right], _) => (i32::from(*left) + i32::from(*right)) / 2,
-                ([mono], _) => i32::from(*mono),
-                _ => unreachable!(),
+        Some((count as usize, channels as usize))
+    }
+
+    fn resample_frame_at(
+        &mut self,
+        start: usize,
+        count: usize,
+        channels: usize,
+        selection: Channel,
+        mut pcm: impl FnMut(&mut Self, i16),
+    ) {
+        for index in (start..start + count * channels).step_by(channels) {
+            let left = i32::from(self.output[index]);
+            let sample = if channels == 1 || selection == Channel::Left {
+                left
+            } else {
+                let right = i32::from(self.output[index + 1]);
+                if selection == Channel::Right { right } else { (left + right) / 2 }
             };
-            self.count += 1;
-            self.phase += 12_000;
-            if self.phase >= self.rate {
-                let out = (self.accum / self.count) as i16;
-                while self.phase >= self.rate {
-                    self.phase -= self.rate;
-                    pcm(out);
-                }
-                self.accum = 0;
-                self.count = 0;
-            }
+            self.resample(sample, &mut pcm);
         }
-        true
+    }
+
+    #[inline]
+    fn resample(&mut self, sample: i32, pcm: &mut impl FnMut(&mut Self, i16)) {
+        self.accum += sample;
+        self.count += 1;
+        self.phase += 12_000;
+        if self.phase >= self.rate {
+            let out = (self.accum / self.count) as i16;
+            while self.phase >= self.rate {
+                self.phase -= self.rate;
+                pcm(self, out);
+            }
+            self.accum = 0;
+            self.count = 0;
+        }
     }
 }
 
