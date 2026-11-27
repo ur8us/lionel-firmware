@@ -185,7 +185,6 @@ pub struct Panel {
     pub spectrum: Option<crate::lionel_analyzer::Spectrum>,
     pub(crate) spectrum_e: bool,
     pub scan_stage: crate::lionel_drm::ScanStage,
-    pub scan_restart: bool,
     pub(crate) scan_service: usize,
     pub drm_service: Option<u8>,
     pub drm_channel: crate::lionel_drm::Channel,
@@ -214,6 +213,38 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn update_station_scan(
+        &mut self,
+        stage: crate::lionel_drm::ScanStage,
+        status: crate::lionel_drm::Status,
+    ) -> bool {
+        use crate::lionel_drm::ScanStage;
+        let selection = self.drm.services.get(self.scan_service)
+            .and_then(|selected| status.services.iter().position(|service| {
+                match (selected.service_id, service.service_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => selected.id == service.id,
+                }
+            }));
+        let keep_previous = !self.drm.services.is_empty()
+            && (stage == ScanStage::Decoding || status.services.is_empty()
+                || stage == ScanStage::Partial
+                    && (status.services.len() < self.drm.services.len() || selection.is_none()));
+        let stage = if keep_previous && status.services.is_empty() && stage != ScanStage::Decoding {
+            ScanStage::NoNewInfo
+        } else {
+            stage
+        };
+        let changed = self.scan_stage != stage;
+        self.scan_stage = stage;
+        if keep_previous || self.drm == status {
+            return changed;
+        }
+        self.scan_service = selection.unwrap_or(0);
+        self.drm = status;
+        true
+    }
+
     pub fn active_decoder(&self) -> Option<crate::lionel_decoder::DecoderKind> {
         use crate::lionel_decoder::DecoderKind;
         match self.screen {
@@ -363,7 +394,7 @@ impl Panel {
             });
         }
         if self.screen == Screen::DrmTestInfo {
-            return (y >= 133 && x >= 350).then_some(if x < 486 { 2 } else { 3 });
+            return (y >= 133 && x >= 486 && self.drm.services.len() > 1).then_some(3);
         }
         if matches!(self.screen, Screen::Audio | Screen::Squelch) {
             return if (144..=624).contains(&x) && (25..=78).contains(&y) { Some(14) }
@@ -636,12 +667,6 @@ impl Panel {
                     self.scan_service = 0;
                     self.drm = Default::default();
                     self.screen = Screen::DrmTestInfo;
-                }
-                Screen::DrmTestInfo if index == 1 => {
-                    self.scan_stage = Default::default();
-                    self.scan_service = 0;
-                    self.drm = Default::default();
-                    self.scan_restart = true;
                 }
                 Screen::DrmTestInfo if index == 2 && self.drm.services.len() > 1 => {
                     self.scan_service = (self.scan_service + 1) % self.drm.services.len();
@@ -1926,8 +1951,8 @@ impl Panel {
                 3 => (378, 0, 106, 35),
                 _ => (484, 0, 156, 35),
             }
-        } else if screen == Screen::DrmTestInfo && matches!(key, 2 | 3) {
-            if key == 2 { (350, 133, 136, 39) } else { (486, 133, 154, 39) }
+        } else if screen == Screen::DrmTestInfo && key == 3 {
+            (486, 133, 154, 39)
         } else if matches!(screen,Screen::Gain|Screen::LfAntenna) && matches!(key,14|16) {
             (304,if key==14 {40} else {126},320,34)
         } else if screen==Screen::Gain && matches!(key,1|2) {
@@ -1953,8 +1978,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn station_info_keeps_selected_drm_profile_and_rescans_on_request() {
+    fn station_info_keeps_profile_and_paging_across_automatic_scans() {
         use crate::lionel_decoder::DecoderKind;
+        use crate::lionel_drm::{ScanStage, Service, Status};
         let mut panel = Panel::default();
         panel.screen = Screen::More;
         panel.orientation = 1;
@@ -1970,14 +1996,38 @@ mod tests {
         tap(&mut panel, 550, 17);
         assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoE));
         assert_eq!(panel.display_orientation(), 0);
-        tap(&mut panel, 414, 151);
-        assert!(panel.scan_restart);
+        assert_eq!(panel.key(414, 151), None);
+        assert_eq!(panel.key(550, 151), None);
+        let mut status = Status { carriers: Some(213), ..Status::default() };
+        for id in [1, 2] {
+            status.services.push(Service {
+                id, service_id: Some(u32::from(id)), ..Service::default()
+            }).unwrap();
+        }
+        panel.update_station_scan(ScanStage::Complete, status.clone());
+        tap(&mut panel, 550, 151);
+        assert_eq!(panel.scan_service, 1);
+        panel.update_station_scan(ScanStage::Decoding, Status::default());
+        assert_eq!(panel.drm.carriers, Some(213));
+        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
+        let mut partial = status.clone();
+        partial.services.pop();
+        panel.update_station_scan(ScanStage::Partial, partial);
+        assert_eq!(panel.drm.services.len(), 2);
+        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
+        panel.update_station_scan(ScanStage::Complete, Status::default());
+        assert_eq!(panel.scan_stage, ScanStage::NoNewInfo);
+        status.services.swap(0, 1);
+        panel.update_station_scan(ScanStage::Complete, status);
+        assert_eq!(panel.scan_service, 0);
+        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
         tap(&mut panel, 60, 100);
         assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
         tap(&mut panel, 320, 17);
         assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumB));
         tap(&mut panel, 550, 17);
         assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoB));
+        assert!(panel.drm.services.is_empty());
     }
 
     fn key_character(panel:&mut Panel, settings:Settings, ch:u8)->Option<Settings> {

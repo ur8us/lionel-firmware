@@ -11,6 +11,8 @@ pub use fac::{FrameDecoder, ModeEFac, ModeESdc};
 pub use msc::{ModeEMsc, MscMetrics};
 
 const N: usize = 270;
+/// Every bin from -106 through 106 carries a Mode E cell, including DC.
+pub(crate) const CARRIER_COUNT: u16 = 213;
 const GUARD: usize = 30;
 const SYMBOL: usize = N + GUARD;
 const INPUT_RATE: u32 = 240_000;

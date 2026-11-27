@@ -207,7 +207,7 @@ impl CellMap {
                 }
 
                 // Unused carriers (overrides pilots, e.g. mode D gain refs at k = 0).
-                if k == 0 || (mode == RobustnessMode::A && (k == -1 || k == 1)) {
+                if crate::params::unused_carrier(mode, k) {
                     ty = CellType::DC;
                     pilots[idx] = Cplx::new(0.0, 0.0);
                 }

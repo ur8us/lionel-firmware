@@ -426,16 +426,20 @@ pub fn scan_hf_live(command: u32, current: &AtomicU32) {
     if first_info.is_none() {
         status = decoder.status(false);
     }
-    drop(decoder);
-    let outcome = if first_info.is_some() || received >= MAX_SAMPLES {
+    let outcome = if decoder.metadata_complete(&status) {
+        ScanStage::Complete
+    } else if first_info.is_some() {
+        ScanStage::Partial
+    } else if received >= MAX_SAMPLES {
         ScanStage::Complete
     } else {
         ScanStage::CaptureInterrupted
     };
+    drop(decoder);
     defmt::info!(
-        "DRM HF Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={}",
+        "DRM HF Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={} carriers={}",
         received, started.elapsed().as_micros(), first_info.unwrap_or(0), gaps,
-        status.digital.fac, status.digital.sdc, status.services.len(),
+        status.digital.fac, status.digital.sdc, status.services.len(), status.carriers.unwrap_or(0),
     );
     for service in &status.services {
         defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));
@@ -447,7 +451,6 @@ pub fn scan_hf_live(command: u32, current: &AtomicU32) {
 }
 
 /// Process the VHF scan as I/Q arrives and show the first valid description.
-/// A completed scan stays on screen until the next user action.
 #[inline(never)]
 pub fn scan_mode_e_live(command: u32, current: &AtomicU32) {
     use embassy_time::{Duration, Instant};
@@ -486,7 +489,7 @@ pub fn scan_mode_e_live(command: u32, current: &AtomicU32) {
                 status = scanner.status();
                 if first_info.is_none() && !status.services.is_empty() {
                     first_info = Some(started.elapsed().as_micros());
-                    SCAN.signal((command, ScanStage::Complete, status.clone()));
+                    SCAN.signal((command, ScanStage::Decoding, status.clone()));
                 }
                 if scanner.complete(&status) {
                     break 'scan;
@@ -502,15 +505,19 @@ pub fn scan_mode_e_live(command: u32, current: &AtomicU32) {
     if latest.digital.sdc != 0 || status.digital.sdc == 0 {
         status = latest;
     }
-    let outcome = if first_info.is_some() || received >= SNAPSHOT {
+    let outcome = if scanner.complete(&status) {
+        ScanStage::Complete
+    } else if first_info.is_some() {
+        ScanStage::Partial
+    } else if received >= SNAPSHOT {
         ScanStage::Complete
     } else {
         ScanStage::CaptureInterrupted
     };
     defmt::info!(
-        "DRM Mode E Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={}",
+        "DRM Mode E Info samples={=u64} wall_us={=u64} first_info_us={=u64} gaps={} FAC={} SDC={} services={} carriers={}",
         received, started.elapsed().as_micros(), first_info.unwrap_or(0), gaps,
-        status.digital.fac, status.digital.sdc, status.services.len(),
+        status.digital.fac, status.digital.sdc, status.services.len(), status.carriers.unwrap_or(0),
     );
     for service in &status.services {
         defmt::info!("DRM scan service: {}", defmt::Debug2Format(service));

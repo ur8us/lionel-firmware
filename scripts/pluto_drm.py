@@ -22,6 +22,8 @@ def arguments():
             options.add_argument("--start", type=float, default=0, help="start in the WAV in seconds")
             options.add_argument("--segment", type=float, default=None,
                                  help="length to upload in seconds, before cycling")
+            options.add_argument("--loop", action="store_true",
+                                 help="repeat until Ctrl-C unless --seconds is set")
             options.add_argument("--conjugate", action="store_true", help="invert the I/Q spectrum")
         elif command == "fm":
             options.add_argument("--channel", choices=("left", "right", "mono"), default="left",
@@ -275,11 +277,14 @@ def main():
                 check=True,
             )
             print(f"Prepared {frames / args.rate:.3f} s of I/Q for {args.rf_hz:,} Hz RF", flush=True)
+            repeat = args.command == "replay" and args.loop and args.seconds is None
+            seconds = 0 if repeat else args.seconds or 10
             command = [str(sender), args.uri, str(args.lo_hz), str(args.rate), str(iq),
-                       str(args.gain), str(args.seconds or 10), str(args.bandwidth)]
+                       str(args.gain), str(seconds), str(args.bandwidth)]
             if stream:
                 command.append("--stream")
-            with subprocess.Popen(command) as tx:
+            # Let the sender finish restoring Pluto after the parent handles Ctrl-C.
+            with subprocess.Popen(command, start_new_session=True) as tx:
                 try:
                     return tx.wait()
                 except KeyboardInterrupt:

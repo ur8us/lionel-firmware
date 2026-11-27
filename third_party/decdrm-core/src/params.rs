@@ -215,6 +215,11 @@ pub const fn carrier_range(mode: RobustnessMode, so: SpectrumOccupancy) -> Optio
     }
 }
 
+/// Null carriers in robustness modes A through D (ETSI ES 201 980, table 50).
+pub(crate) fn unused_carrier(mode: RobustnessMode, carrier: i32) -> bool {
+    carrier == 0 || (mode == RobustnessMode::A && (carrier == -1 || carrier == 1))
+}
+
 /// A valid (mode, occupancy) combination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChannelLayout {
@@ -236,6 +241,14 @@ impl ChannelLayout {
     pub fn num_carriers(self) -> usize {
         let (kmin, kmax) = self.carrier_range();
         (kmax - kmin + 1) as usize
+    }
+
+    pub fn active_carriers(self) -> u16 {
+        let (first, last) = self.carrier_range();
+        let unused = (-1..=1)
+            .filter(|&k| (first..=last).contains(&k) && unused_carrier(self.mode, k))
+            .count();
+        (self.num_carriers() - unused) as u16
     }
 }
 

@@ -192,14 +192,14 @@ The default ELF matches `artifacts/lionel-full`. Pass `--elf path/to/lionel.elf`
 
 Use [scripts/pluto_drm.py](scripts/pluto_drm.py) with Pluto's TX output cabled to Lionel. The default TX gain is −60 dB for a direct connection. Use `--gain` to set a different transmitter level. The script uses a C compiler, libiio 0.x development headers, NumPy and SciPy. The default URI is `ip:192.168.2.1`. Put `--uri` before the command to use another URI. Tune Lionel separately and select the antenna input where the cable is connected.
 
-The executable DRM launchers all use **99.100 MHz** on Lionel's VHF input and transmit the complete recording once. Open **More… → DRM Test** and choose the profile printed by the launcher.
+The executable DRM launchers all use **99.100 MHz** on Lionel's VHF input. Each launcher prepares the complete waveform once and repeats it until you press **Ctrl+C**. Open **More… → DRM Test** and choose the profile printed by the launcher.
 
 - [Mode B Magnifico](scripts/play-drm-b-magnifico.sh)
 - [Mode B xHE-AAC and slides](scripts/play-drm-b-xhe-aac.sh)
 - [Mode B Journaline bench fixture](scripts/play-drm-b-journaline.sh)
 - [Mode E Magnifico](scripts/play-drm-e-magnifico.sh)
 
-The Magnifico and xHE-AAC launchers read recordings from `/media/dn/HDD500/Music` by default. Set `DRM_IQ_DIR` to use another folder. The Journaline launcher reads the generated fixture under `artifacts/drm-bench/`. Use `--seconds 60` to limit playback to the first minute, or `--output-iq PATH` to save the prepared samples. Full replay stages about 12.3 MB per second of RF on the computer at the launchers’ 3.072 Msps. Set `PLUTO_URI` for another Pluto address. To change frequency, set `DRM_RF_HZ` and `DRM_LO_HZ` together.
+The Magnifico and xHE-AAC launchers read recordings from `/media/dn/HDD500/Music` by default. Set `DRM_IQ_DIR` to use another folder. The Journaline launcher reads the generated fixture under `artifacts/drm-bench/`. Use `--seconds 60` for a single pass over the first minute, or `--output-iq PATH` to save the prepared samples. Full replay stages about 12.3 MB per second of RF on the computer at the launchers’ 3.072 Msps. Set `PLUTO_URI` for another Pluto address. To change frequency, set `DRM_RF_HZ` and `DRM_LO_HZ` together.
 
 ```sh
 # Check a carrier on the VHF input with a Pluto configured for extended tuning.
@@ -229,7 +229,7 @@ Use `--output-iq` with the FM generator to save fixtures without transmitting. G
 
 ### DRM diagnostic screens
 
-With the DRM receive build and 8 MiB of detected PSRAM, **More… → DRM Test** opens a landscape spectrum. Choose **DRM B** or **DRM E** for the narrow or VHF channel profile. **Info** reads the FAC and SDC control channels as samples arrive. It reports the station's advertised service names, codec, sample rate, channel count, service ID, programme type, and announced data applications. **Next** advances through the services and **Rescan** starts a new scan. This scan only decodes the control channels.
+With the DRM receive build and 8 MiB of detected PSRAM, **More… → DRM Test** opens a landscape spectrum. Choose **DRM B** or **DRM E** for the narrow or VHF channel profile. **Info** reads the FAC and SDC control channels as samples arrive and starts another scan two seconds after each attempt. It reports the number of active OFDM carriers and the station's advertised services, codecs, sample rates, channel counts and data applications. **More** advances through multiple services. The selected service stays visible during a refresh. **Back** cancels the scan and returns to the spectrum.
 
 The screen displays names such as Journaline, SlideShow, SPI (Service and Programme Information), and TPEG when the multiplex announces one of their registered IDs. [DRM data applications directory](https://www.etsi.org/deliver/etsi_ts/101900_101999/101968/01.04.01_60/ts_101968v010401p.pdf) · [DAB registered tables](https://www.etsi.org/deliver/etsi_ts/101700_101799/101756/02.05.01_60/ts_101756v020501p.pdf)
 

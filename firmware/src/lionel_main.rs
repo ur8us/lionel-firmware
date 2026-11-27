@@ -1507,6 +1507,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut display_retry_at = Instant::now() + Duration::from_secs(2);
     #[cfg(not(feature = "basic-receiver"))]
     let mut fm_refresh_at = Instant::now();
+    #[cfg(feature = "drm-hf")]
+    let mut station_rescan = None;
     'panel: loop {
         if !display_ready && Instant::now() >= display_retry_at {
             presented.clear();
@@ -1566,19 +1568,30 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             dirty = true;
         }
         #[cfg(feature = "drm-hf")]
-        if panel.screen == Screen::DrmTestInfo {
-            if core::mem::take(&mut panel.scan_restart)
-                && selected_decoder == desired_decoder
-            {
-                decoder_stream_boundary();
-                dirty = true;
-            }
-            if let Some((generation, stage, status)) = lionel_drm_runtime::SCAN.try_take()
-                && generation == DECODER_COMMAND.load(Ordering::Acquire)
-            {
-                panel.scan_stage = stage;
-                panel.drm = status;
-                dirty = true;
+        {
+            use astra918_firmware::lionel_drm::ScanStage;
+            if panel.screen == Screen::DrmTestInfo {
+                let active_scan = DECODER_COMMAND.load(Ordering::Acquire);
+                if let Some((generation, stage, status)) = lionel_drm_runtime::SCAN.try_take()
+                    && generation == active_scan
+                {
+                    if matches!(stage, ScanStage::Complete | ScanStage::Partial | ScanStage::CaptureInterrupted) {
+                        station_rescan = Some((generation, Instant::now() + Duration::from_secs(2)));
+                    }
+                    dirty |= panel.update_station_scan(stage, status);
+                }
+                if let Some((generation, deadline)) = station_rescan
+                    && Instant::now() >= deadline
+                    && panel.pressed_bounds().is_none()
+                    && TOUCH_EVENTS.is_empty()
+                {
+                    station_rescan = None;
+                    if generation == active_scan && selected_decoder == desired_decoder {
+                        decoder_stream_boundary();
+                    }
+                }
+            } else {
+                station_rescan = None;
             }
         }
         #[cfg(feature = "drm-hf")]
@@ -2038,7 +2051,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 // example the frequency entry). Motion or a cancelled gesture
                 // changes only its outline.
                 dirty |= released && old_press.is_some() && !tuning_outline_changed
-                    && panel.screen == Screen::Frequency;
+                    && matches!(panel.screen, Screen::Frequency | Screen::DrmTestInfo);
                 if screen_changed || (started && new_press.is_some() && display_ready
                     && TOUCH_EVENTS.is_empty())
                 {

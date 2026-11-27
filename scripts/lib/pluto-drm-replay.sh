@@ -15,6 +15,6 @@ pluto_drm_replay() {
     lo_hz=${DRM_LO_HZ:-99000000}
     printf 'Lionel VHF input: tune to %s Hz and choose DRM %s.\n' "$rf_hz" "$profile"
     exec python3 "$script_dir/pluto_drm.py" --uri "${PLUTO_URI:-ip:192.168.2.1}" \
-        replay "$recording" "$rf_hz" --lo-hz "$lo_hz" --rate 3072000 \
+        replay "$recording" "$rf_hz" --lo-hz "$lo_hz" --rate 3072000 --loop \
         --gain -60 "$@"
 }

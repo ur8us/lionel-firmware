@@ -81,7 +81,9 @@ pub enum ScanStage {
     #[default]
     Decoding,
     Complete,
+    Partial,
     CaptureInterrupted,
+    NoNewInfo,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -99,6 +101,7 @@ pub struct Status {
     pub lock: Lock,
     pub mode: char,
     pub bandwidth_hz: u32,
+    pub carriers: Option<u16>,
     pub mer_db: Option<i16>,
     pub digital: DigitalStream,
     pub selected: Option<u8>,
@@ -591,6 +594,10 @@ pub mod receiver {
                 bandwidth_hz: status
                     .occupancy
                     .map_or(0, |v| (v.bandwidth_khz() * 1000.0) as u32),
+                carriers: status.mode.zip(status.occupancy)
+                    .filter(|_| status.fac_ok != 0)
+                    .and_then(|(mode, occupancy)| decdrm_embedded_core::params::ChannelLayout::new(mode, occupancy))
+                    .map(decdrm_embedded_core::params::ChannelLayout::active_carriers),
                 mer_db: status.mer_db.map(|v| v as i16),
                 audio,
                 audio_backend: cfg!(feature = "drm-hf-audio"),
@@ -686,6 +693,7 @@ pub mod receiver {
                 },
                 mode: 'E',
                 bandwidth_hz: 100_000,
+                carriers: self.services.stage().0.then_some(crate::lionel_drm_mode_e::CARRIER_COUNT),
                 ..Status::default()
             })
         }

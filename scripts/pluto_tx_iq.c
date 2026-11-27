@@ -32,10 +32,14 @@ static int tx_pll_locked(struct iio_device *phy) {
     return rc < 0 ? rc : (status & 0x02) != 0;
 }
 
-static bool load_block(struct iio_buffer *buffer, FILE *input, size_t samples) {
+static bool load_block(struct iio_buffer *buffer, FILE *input, size_t samples, size_t before_wrap) {
     size_t bytes = samples * 4;
-    if ((char *)iio_buffer_end(buffer) - (char *)iio_buffer_start(buffer) < (ptrdiff_t)bytes
-        || fread(iio_buffer_start(buffer), 4, samples, input) != samples) {
+    char *destination = iio_buffer_start(buffer);
+    size_t after_wrap = samples - before_wrap;
+    if ((char *)iio_buffer_end(buffer) - destination < (ptrdiff_t)bytes
+        || fread(destination, 4, before_wrap, input) != before_wrap
+        || (after_wrap && (fseeko(input, 0, SEEK_SET)
+            || fread(destination + before_wrap * 4, 4, after_wrap, input) != after_wrap))) {
         fprintf(stderr, "Could not read the I/Q block\n");
         return false;
     }
@@ -50,16 +54,19 @@ static double monotonic_seconds(void) {
 
 static bool stream_iq(FILE *input, struct iio_buffer *buffer, struct iio_device *tx,
                       struct iio_device *phy, bool monitor_lock, size_t samples,
-                      long long rate, size_t block) {
+                      long long rate, size_t block, bool repeat) {
     const uint32_t dac_status = 0x88, underflow = 1;
     bool monitor_dma = iio_device_reg_write(tx, dac_status, underflow) >= 0;
     if (!monitor_dma) fprintf(stderr, "Pluto TX underflow status unavailable\n");
-    size_t sent = 0;
+    uint64_t sent = 0;
+    size_t position = 0;
     unsigned blocks = 0;
     double start = 0;
-    while (!stop && sent < samples) {
-        size_t count = samples - sent < block ? samples - sent : block;
-        if (!load_block(buffer, input, count)) return false;
+    while (!stop && (repeat || position < samples)) {
+        size_t remaining = samples - position;
+        size_t before_wrap = remaining < block ? remaining : block;
+        size_t count = repeat ? block : before_wrap;
+        if (!load_block(buffer, input, count, before_wrap)) return false;
         ssize_t pushed = count == block ? iio_buffer_push(buffer) : iio_buffer_push_partial(buffer, count);
         if (pushed != (ssize_t)(count * 4)) {
             if (stop) return true;
@@ -67,11 +74,12 @@ static bool stream_iq(FILE *input, struct iio_buffer *buffer, struct iio_device 
             return false;
         }
         sent += count;
+        position = count > remaining ? count - remaining : position + count;
         if (++blocks == 1) start = monotonic_seconds();
         if (blocks == 3 && monitor_dma) {
             // Ignore the idle indication from starting the uncued DMA.
             monitor_dma = iio_device_reg_write(tx, dac_status, underflow) >= 0;
-        } else if (blocks > 3 && (blocks % 4 == 0 || samples - sent <= block)) {
+        } else if (blocks > 3 && (blocks % 4 == 0 || (!repeat && samples - position <= block))) {
             uint32_t status;
             if (monitor_dma && (iio_device_reg_read(tx, dac_status, &status) < 0 || (status & underflow))) {
                 fprintf(stderr, "Pluto TX underflow after %.3f s of I/Q\n", (double)sent / rate);
@@ -88,7 +96,11 @@ static bool stream_iq(FILE *input, struct iio_buffer *buffer, struct iio_device 
     const struct timespec tick = {.tv_nsec = 10000000};
     const double end = start + (double)sent / rate + 0.05;
     while (!stop && monotonic_seconds() < end) nanosleep(&tick, NULL);
-    printf("Sent %zu of %zu samples (%.3f s)\n", sent, samples, (double)sent / rate);
+    if (repeat) {
+        printf("Stopped after %.3f s of I/Q\n", (double)sent / rate);
+    } else {
+        printf("Sent %zu of %zu samples (%.3f s)\n", (size_t)sent, samples, (double)sent / rate);
+    }
     return true;
 }
 
@@ -107,7 +119,8 @@ int main(int argc, char **argv) {
     long seconds = strtol(argv[6], NULL, 10);
     long bw = strtol(argv[7], NULL, 10);
     if (bw < 200000 || bw > 40000000) { fclose(input); return 2; }
-    if (!(gain >= -89.75 && gain <= 0.0) || seconds < 1 || seconds > 3600) { fclose(input); return 2; }
+    if (!(gain >= -89.75 && gain <= 0.0) || seconds < 0 || seconds > 3600) { fclose(input); return 2; }
+    const bool repeat = seconds == 0;
     if (fseeko(input, 0, SEEK_END)) { fclose(input); return 2; }
     off_t length = ftello(input);
     if (length <= 0 || length % 4 || (uint64_t)(length / 4) > SIZE_MAX
@@ -167,7 +180,7 @@ int main(int argc, char **argv) {
     buffer = iio_device_create_buffer(tx, block, !stream);
     if (buffer == NULL) { perror("Pluto TX buffer"); goto restore; }
     if (!stream) {
-        if (!load_block(buffer, input, samples)) goto restore;
+        if (!load_block(buffer, input, samples, samples)) goto restore;
         ssize_t pushed = iio_buffer_push(buffer);
         if (pushed != length) { fprintf(stderr, "Pluto TX push: %zd\n", pushed); goto restore; }
     }
@@ -192,15 +205,17 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr, "Pluto TX PLL status unavailable: %s\n", strerror(-lock));
     }
-    printf("%s %zu samples at %lld Hz, LO %lld Hz, gain %.1f dB\n",
-           stream ? "Streaming" : "Repeating", samples, readback, frequency, gain);
+    printf("%s %zu samples at %lld Hz, LO %lld Hz, gain %.1f dB%s\n",
+           stream ? (repeat ? "Looping" : "Streaming") : "Repeating", samples, readback, frequency, gain,
+           repeat ? " until Ctrl-C" : "");
     fflush(stdout);
     if (stream) {
-        result = stream_iq(input, buffer, tx, phy, monitor_lock, samples, readback, block) ? 0 : 1;
+        result = stream_iq(input, buffer, tx, phy, monitor_lock, samples, readback, block, repeat) ? 0 : 1;
         goto restore;
     }
     const struct timespec interval = { .tv_nsec = 250000000 };
-    for (long period = 0; !stop && period < seconds * 4; ++period) {
+    const double end = monotonic_seconds() + seconds;
+    while (!stop && (repeat || monotonic_seconds() < end)) {
         nanosleep(&interval, NULL);
         if (monitor_lock && !stop && tx_pll_locked(phy) != 1) {
             fprintf(stderr, "Pluto TX PLL lock could not be confirmed during playback at %lld Hz\n", frequency);

@@ -229,15 +229,17 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
     Text::new(&line, Point::new(142, 21), title).draw(target)?;
 
     let message = match panel.scan_stage {
-        ScanStage::Decoding if !status.services.is_empty() => "Reading service descriptions",
+        ScanStage::Decoding if !status.services.is_empty() => "Refreshing station info",
         ScanStage::Decoding => "Searching live I/Q for FAC and SDC",
-        ScanStage::CaptureInterrupted => "Scan interrupted. Rescan to retry",
-        ScanStage::Complete if status.digital.fac == 0 => "No valid DRM FAC received",
-        ScanStage::Complete if status.digital.sdc == 0 => "FAC received. No valid SDC",
+        ScanStage::CaptureInterrupted => "Scan interrupted. Retrying",
+        ScanStage::Partial => "Partial scan. Retrying",
+        ScanStage::NoNewInfo => "No new station info. Retrying",
+        ScanStage::Complete if status.digital.fac == 0 => "No valid FAC. Retrying",
+        ScanStage::Complete if status.digital.sdc == 0 => "No valid SDC. Retrying",
         ScanStage::Complete if status.lock != Lock::Locked => "Partial station information",
         ScanStage::Complete => "Scan complete",
     };
-    if panel.scan_stage == ScanStage::Complete || status.digital.sdc != 0 {
+    if status.digital.fac != 0 {
         line.clear();
         let stream = status.digital;
         let _ = write!(line, "Mode {}  {} kHz  {}  {} streams  {:.1} kbps",
@@ -246,6 +248,9 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
         Text::new(&line, Point::new(142, 43), text).draw(target)?;
         line.clear();
         let _ = write!(line, "FAC {}  SDC {}", stream.fac, stream.sdc);
+        if let Some(carriers) = status.carriers {
+            let _ = write!(line, "  Carriers {carriers}");
+        }
         if let Some(mer) = status.mer_db {
             let _ = write!(line, "  MER {mer} dB");
         }
@@ -283,11 +288,9 @@ pub(crate) fn draw_drm_test_info<D: DrawTarget<Color = Rgb565>>(
         }
     }
     Text::new(message, Point::new(142, 155), text).draw(target)?;
-    button(target, Rectangle::new(Point::new(351, 134), Size::new(134, 36)),
-        "RESCAN", panel.pressed_key() == Some(2))?;
     if status.services.len() > 1 {
         button(target, Rectangle::new(Point::new(487, 134), Size::new(151, 36)),
-            "NEXT", panel.pressed_key() == Some(3))?;
+            "MORE", panel.pressed_key() == Some(3))?;
     }
     Ok(())
 }

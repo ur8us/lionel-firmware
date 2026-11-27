@@ -300,7 +300,7 @@ impl FrameDecoder {
             && (k - first_fac) / 16 < fac_count;
         if symbol < 5 || self.multiplex.is_some() {
             let first = (N as i32 - 106 + self.offset) as usize;
-            let last = 213 - (N - first);
+            let last = usize::from(super::CARRIER_COUNT) - (N - first);
             let samples = bins[first..].iter().chain(&bins[..last]);
             let store_msc = self.frame.is_some_and(|frame| frame != 0 || symbol >= 5);
             let trim_afs = self.frame == Some(3) && symbol == 39;

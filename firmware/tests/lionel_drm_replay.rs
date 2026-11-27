@@ -68,6 +68,8 @@ fn station_info_decodes_four_second_snapshots() {
         assert!(status.services.iter().any(|s| s.rate_hz > 0));
     }
     assert_eq!(status_b.services[0].label, "DecDRM Radio");
+    assert_eq!(status_b.carriers, Some(206));
+    assert_eq!(status_e.carriers, Some(213));
     assert!(status_b.services.iter().any(|s| s.applications.iter().any(|a| a.id == Some(0x44a))));
 }
 
