@@ -9,6 +9,7 @@ use astra918_firmware::{
 };
 use core::{
     cell::UnsafeCell,
+    mem::MaybeUninit,
     ptr,
     sync::atomic::{Ordering, compiler_fence},
 };
@@ -23,12 +24,15 @@ const WORDS: usize = 8192;
 // Conservative upper bound for unexpected chip frame rates, not advertised USB rate.
 const MAX_INPUT_RATE: u32 = 1_000_000;
 #[repr(C, align(32768))]
-struct Memory(UnsafeCell<[u32; WORDS]>);
+struct Memory(UnsafeCell<MaybeUninit<[u32; WORDS]>>);
 // SAFETY: no Rust references to the contents are exposed. DMA0 is the sole
 // writer, and Capture reads individual u32 values with volatile operations.
 // Capture is uniquely constructed from PIO0/DMA0 singleton tokens.
 unsafe impl Sync for Memory {}
-static MEMORY: Memory = Memory(UnsafeCell::new([0; WORDS]));
+// Read only words that the DMA write cursor has passed, so there is no
+// reason to initialize the ring on boot.
+#[cfg_attr(feature = "board-lionel", unsafe(link_section = ".capture_dma"))]
+static MEMORY: Memory = Memory(UnsafeCell::new(MaybeUninit::uninit()));
 
 pub struct Capture {
     sm: pio::StateMachine<'static, PIO0, 0>,

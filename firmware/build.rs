@@ -256,6 +256,10 @@ fn main() {
             };
             format!(
                 "{layout}\n\
+                 /* Reserve the DMA ring at the already aligned start of SRAM. */\n\
+                 SECTIONS {{\n\
+                     .capture_dma ORIGIN(RAM) (NOLOAD) : {{ KEEP(*(.capture_dma)); }} > RAM\n\
+                 }} INSERT BEFORE .data;\n\
                  _stack_end = _stack_start - {stack_kib}K;\n\
                  __decoder_workspace_start = ALIGN(__euninit, 8);\n\
                  __decoder_workspace_end = _stack_end;\n\
