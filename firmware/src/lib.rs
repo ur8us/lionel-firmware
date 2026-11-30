@@ -27,7 +27,15 @@ pub mod lionel_dcf77;
 pub mod lionel_decoder;
 pub mod lionel_diagnostics;
 pub mod lionel_display;
+pub mod lionel_dmr;
+#[cfg(feature = "drm-sd")]
+pub mod lionel_dmr_directory;
+#[cfg(not(feature = "basic-receiver"))]
+pub mod lionel_dmr_voice;
 pub mod lionel_drm;
+pub mod lionel_drm_schedule;
+#[cfg(feature = "drm-sd")]
+pub mod lionel_drm_archive;
 #[cfg(feature = "drm-hf-audio")]
 pub mod lionel_drm_audio;
 #[cfg(feature = "drm-hf")]
@@ -49,6 +57,7 @@ pub mod lionel_rds;
 pub mod lionel_rtc;
 pub mod lionel_rtty;
 pub mod lionel_sitor;
+pub mod lionel_spectrum;
 pub mod lionel_touch;
 pub mod lionel_tuning;
 pub mod lionel_ui;
@@ -87,6 +96,7 @@ pub const SYNTHETIC: u32 = 4;
 pub const XTAL_TRIM: u32 = 8;
 /// Experimental rate-specific wide FIR2; capability byte 31 bit2.
 pub const WIDE_FIR: u32 = 0x100;
+pub(crate) const LIONEL_EXTENDED_RF: u32 = 0x200;
 
 /// PIO shifts MSB-first wire data (I high16, Q low16) into a u32.
 /// USB stores each signed component little endian without changing any bits.
@@ -115,14 +125,19 @@ pub enum Error {
     NotConfigured = 8,
     Capture = 9,
     Usb = 10,
+    PllUnlocked = 11,
 }
 
 impl Config {
     pub fn validate(self) -> Result<Self, Error> {
-        if self.flags & !0x1ff != 0 || self.flags & 0xf0 != 0 && self.flags & XTAL_TRIM == 0 {
+        if self.flags & !(0x1ff | LIONEL_EXTENDED_RF) != 0
+            || self.flags & 0xf0 != 0 && self.flags & XTAL_TRIM == 0
+            || self.lionel_extended_rf() && self.flags & EXPERIMENTAL_RF == 0
+        {
             return Err(Error::Protocol);
         }
-        if !(EXPERIMENTAL_MIN_HZ..=EXPERIMENTAL_MAX_HZ).contains(&self.frequency) {
+        let max_hz = if self.lionel_extended_rf() { lionel::MAX_FREQUENCY } else { EXPERIMENTAL_MAX_HZ };
+        if !(EXPERIMENTAL_MIN_HZ..=max_hz).contains(&self.frequency) {
             return Err(Error::Frequency);
         }
         if !(150_000..=108_000_000).contains(&self.frequency) && self.flags & EXPERIMENTAL_RF == 0 {
@@ -140,6 +155,10 @@ impl Config {
             return Err(Error::Unqualified);
         }
         Ok(self)
+    }
+
+    pub(crate) const fn lionel_extended_rf(self) -> bool {
+        self.flags & LIONEL_EXTENDED_RF != 0
     }
 
     pub fn synthetic(self) -> bool {

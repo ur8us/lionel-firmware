@@ -26,9 +26,22 @@ def arguments():
                                  help="repeat until Ctrl-C unless --seconds is set")
             options.add_argument("--conjugate", action="store_true", help="invert the I/Q spectrum")
         elif command == "fm":
+            options.add_argument("--pilot-percent", type=float,
+                                 help="19 kHz pilot as a percentage of 75 kHz deviation")
+            options.add_argument("--audio-percent", type=float,
+                                 help="audio deviation in percent (MPX sum component)")
+            options.add_argument("--tone-hz", type=int, default=1000,
+                                 help="FM audio test tone in Hz")
+            options.add_argument("--rds-percent", type=float,
+                                 help="equivalent peak injection of the RDS data signal (default 5 percent)")
+            options.add_argument("--rds-text", help="include ASCII RadioText with --rds (up to 63 characters)")
             options.add_argument("--channel", choices=("left", "right", "mono"), default="left",
                                  help="1 kHz stereo isolation tone or a mono reference")
-            options.add_argument("--rds", action="store_true", help="send PI 1234 and PS LIONEL")
+            rds = options.add_mutually_exclusive_group()
+            rds.add_argument("--rds", action="store_true", help="send PI 1234 and PS LIONEL")
+            rds.add_argument("--rds-reference", type=float, metavar="PERCENT",
+                             help="send the IEC RDS two-sideband reference at this peak deviation, "
+                                  "as a percentage of 75 kHz")
         else:
             options.add_argument("--am-tone", type=float, default=0,
                                  help="optional audio modulation in Hz")
@@ -57,6 +70,21 @@ def arguments():
     if not (0 <= occupied_half_width and 2 * (abs(args.offset) + occupied_half_width)
             < min(args.rate, args.bandwidth)):
         parser.error("the waveform exceeds the chosen sample rate or transmit bandwidth")
+    if args.command == "fm":
+        if args.rds_reference is not None and not 0 < args.rds_reference <= 10:
+            parser.error("--rds-reference must be greater than 0 and at most 10 percent")
+        if args.rds_percent is not None and (not args.rds or not 0 < args.rds_percent <= 10):
+            parser.error("--rds-percent requires --rds and must be greater than 0 and at most 10 percent")
+        if args.rds_text is not None and (not args.rds or not args.rds_text.isascii()
+                or not args.rds_text.isprintable() or len(args.rds_text) > 63):
+            parser.error("--rds-text requires --rds and 1 to 63 printable ASCII characters")
+        if not 100 <= args.tone_hz <= 15_000:
+            parser.error("--tone-hz must be 100 to 15000 Hz")
+        if args.pilot_percent is not None and not 0 <= args.pilot_percent <= 15:
+            parser.error("--pilot-percent must be 0 to 15 percent")
+        limit = 100 if args.channel == "mono" else 45
+        if args.audio_percent is not None and not 0 <= args.audio_percent <= limit:
+            parser.error(f"--audio-percent must be 0 to {limit} percent")
     if args.command == "replay" and (
         not math.isfinite(args.start) or args.start < 0
         or args.segment is not None and (not math.isfinite(args.segment) or args.segment <= 0)
@@ -65,8 +93,8 @@ def arguments():
     return args
 
 
-def rds_symbols():
-    """Group 0B program service name, using the on-air block checkwords."""
+def rds_symbols(text=None):
+    """Encode PS group 0B and optional RadioText group 2A."""
     def word(data, offset):
         dividend = data << 10
         remainder = dividend
@@ -76,12 +104,23 @@ def rds_symbols():
         return dividend | (remainder ^ offset)
 
     name = b"LIONEL  "
+    groups = [
+        ((0x1234, 0x0800 | segment, 0x1234,
+          int.from_bytes(name[segment * 2:segment * 2 + 2], "big")), 0x350)
+        for segment in range(4)
+    ]
+    if text:
+        encoded = text.encode("ascii") + b"\r"
+        for segment in range((len(encoded) + 3) // 4):
+            chunk = encoded[segment * 4:segment * 4 + 4].ljust(4, b" ")
+            groups.append(((0x1234, 0x2000 | segment,
+                            int.from_bytes(chunk[:2], "big"),
+                            int.from_bytes(chunk[2:], "big")), 0x168))
+
     differential = 0
     symbols = []
-    for segment in range(4):
-        data = (0x1234, 0x0800 | segment, 0x1234,
-                int.from_bytes(name[segment * 2:segment * 2 + 2], "big"))
-        for value, offset in zip(data, (0x0FC, 0x198, 0x350, 0x1B4)):
+    for data, offset_c in groups:
+        for value, offset in zip(data, (0x0FC, 0x198, offset_c, 0x1B4)):
             block = word(value, offset)
             for bit in range(25, -1, -1):
                 differential ^= (block >> bit) & 1
@@ -96,24 +135,53 @@ def rds_symbols():
 def fm_waveform(args):
     import numpy as np
 
-    frames = args.rate if args.rds else args.rate // 100
+    # Two seconds close an even number of 1187.5 Hz reference cycles.
+    symbols = np.asarray(rds_symbols(args.rds_text)) if args.rds else None
+    if symbols is not None:
+        frames = max(1, math.ceil(len(symbols) / 2375)) * args.rate
+    elif args.rds_reference is not None:
+        frames = 2 * args.rate
+    else:
+        frames = args.rate // math.gcd(100, args.tone_hz)
     if frames * 4 > MAX_IQ_BYTES:
         raise ValueError("RDS cyclic buffer exceeds 64 MiB, use a lower --rate")
     if args.offset * frames % args.rate:
         raise ValueError("FM RF offset must close at the cyclic buffer boundary")
     time = np.arange(frames) / args.rate
     tau = 2 * np.pi
-    audio = np.sin(tau * 1000 * time)
-    if args.channel == "mono":
-        multiplex = 0.65 * audio
-    else:
+    level = args.audio_percent if args.audio_percent is not None else (
+        65 if args.channel == "mono" else 40)
+    pilot = args.pilot_percent if args.pilot_percent is not None else (
+        0 if args.channel == "mono" else 10)
+    audio = (level / 100) * np.sin(tau * args.tone_hz * time)
+    multiplex = audio.copy()
+    if args.channel != "mono":
         difference = 1 if args.channel == "left" else -1
-        multiplex = (0.4 * audio * (1 + difference * np.sin(tau * 38_000 * time))
-                     + 0.10 * np.sin(tau * 19_000 * time))
-    if args.rds:
-        symbols = np.asarray(rds_symbols())
-        indexes = (np.arange(frames, dtype=np.int64) * 2375) // args.rate
-        multiplex += 0.05 * symbols[indexes % len(symbols)] * np.sin(tau * 57_000 * time)
+        multiplex += audio * difference * np.sin(tau * 38_000 * time)
+    multiplex += (pilot / 100) * np.sin(tau * 19_000 * time)
+    if args.rds_reference is not None:
+        # IEC 62106-1 all-zeroes biphase reference. Each sideband
+        # is half the specified injection amplitude.
+        multiplex += (args.rds_reference / 100) * (
+            np.sin(tau * 1187.5 * time) * np.sin(tau * 57_000 * time))
+    elif symbols is not None:
+        # Shape the chips with the IEC raised-cosine transmitter response.
+        # Cancel the rectangular chip hold's sinc response in the passband.
+        base_rate = 48_000
+        base_time = np.arange((frames // args.rate) * base_rate) / base_rate
+        chips = symbols[(np.arange(len(base_time), dtype=np.int64) * 2375 // base_rate)
+                        % len(symbols)]
+        frequencies = np.fft.rfftfreq(len(chips), 1 / base_rate)
+        shaping = np.zeros_like(frequencies)
+        useful = frequencies < 2375
+        f = frequencies[useful]
+        shaping[useful] = np.cos(np.pi * f / 4750) / np.sinc(f / 2375)
+        shaped = np.fft.irfft(np.fft.rfft(chips) * shaping, n=len(chips))
+        envelope = np.interp(time, base_time, shaped, period=frames / args.rate)
+        # A 1.0-peak IEC reference envelope has 1/sqrt(2) RMS.
+        injection = (args.rds_percent or 5) / 100
+        envelope *= injection / np.sqrt(2 * np.mean(envelope ** 2))
+        multiplex += envelope * np.sin(tau * 57_000 * time)
     # Force exactly whole turns of FM phase across the cyclic buffer.
     deviation = 75_000 * (multiplex - multiplex.mean())
     phase = np.empty(frames)

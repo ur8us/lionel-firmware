@@ -85,7 +85,7 @@ impl Default for SpeakerQueue {
     }
 }
 
-/// Smooth the start of a newly primed speaker stream over five milliseconds.
+/// Smooth the start of a newly primed speaker stream.
 /// The queue and USB samples remain untouched; only packed DAC words change.
 pub struct SpeakerFadeIn {
     total: u32,
@@ -94,8 +94,12 @@ pub struct SpeakerFadeIn {
 
 impl SpeakerFadeIn {
     pub fn new(sample_rate: u32) -> Self {
+        Self::over_millis(sample_rate, 5)
+    }
+
+    pub fn over_millis(sample_rate: u32, duration_ms: u16) -> Self {
         Self {
-            total: (sample_rate / 200).max(1),
+            total: (sample_rate * u32::from(duration_ms) / 1000).max(1),
             position: 0,
         }
     }
@@ -244,14 +248,14 @@ mod tests {
 
     #[test]
     fn speaker_fade_preserves_slots_and_runs_once_across_bank_boundaries() {
-        for rate in [12_000, 48_000] {
-            let mut fade = SpeakerFadeIn::new(rate);
-            let total = (rate / 200) as usize;
-            let mut storage = [0x8000_8000; 247];
+        for (rate, duration_ms) in [(12_000, 5), (48_000, 5), (12_000, 40), (48_000, 40)] {
+            let mut fade = SpeakerFadeIn::over_millis(rate, duration_ms);
+            let total = (rate * u32::from(duration_ms) / 1000) as usize;
+            let mut storage = [0x8000_8000; 1927];
             let samples = &mut storage[..total + 7];
-            let (first, rest) = samples.split_at_mut(total / 2);
-            fade.apply(first);
-            fade.apply(rest);
+            for bank in samples.chunks_mut((rate * 16 / 1000) as usize) {
+                fade.apply(bank);
+            }
             assert_eq!(samples[0], 0);
             for (index, &word) in samples.iter().enumerate() {
                 assert_eq!(word as u16, (word >> 16) as u16);

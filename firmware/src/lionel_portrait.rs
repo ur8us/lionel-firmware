@@ -40,7 +40,34 @@ pub(crate) fn audio_gesture(x: u16, y: u16, key: u8) -> Option<(u16, u16)> {
     }
 }
 
+pub(crate) fn dmr_volume_point(x: u16, y: u16) -> Option<(u16, u16)> {
+    use crate::lionel_drm::{VOLUME_DOWN, VOLUME_UP, dmr_portrait_volume_bounds, playback_control_bounds};
+    let point = Point::new(i32::from(x), i32::from(y));
+    let key = [VOLUME_DOWN, VOLUME_UP].into_iter().find(|&key| {
+        dmr_portrait_volume_bounds(key).is_some_and(|bounds| bounds.contains(point))
+    })?;
+    let logical = playback_control_bounds(false, key)?.center();
+    Some((logical.x as u16, logical.y as u16))
+}
+
 /// Map portrait controls onto the existing shared landscape state machine.
+pub(crate) fn fm_rds_point(panel: &Panel, x: u16, y: u16) -> Option<(u16, u16)> {
+    use crate::lionel_analyzer_ui::{af_bounds, af_key, fm_volume_bounds};
+    use crate::lionel_drm::{VOLUME_DOWN, VOLUME_UP, playback_control_bounds};
+    let point = Point::new(i32::from(x), i32::from(y));
+    let logical = if panel.is_rds_af_page() && let Some(key) = af_key(true, point) {
+        af_bounds(false, key)?.center()
+    } else if panel.is_fm_test_view() {
+        let key = [VOLUME_DOWN, VOLUME_UP].into_iter().find(|&key|
+            fm_volume_bounds(panel.screen, key).is_some_and(|bounds| bounds.contains(point))
+        )?;
+        playback_control_bounds(false, key)?.center()
+    } else {
+        return None;
+    };
+    Some((logical.x as u16, logical.y as u16))
+}
+
 pub fn logical_in_mode(screen: Screen, x: u16, y: u16, mode: Mode) -> Option<(u16, u16)> {
     if mode.supports_audio_agc() && matches!(screen, Screen::Audio | Screen::Squelch)
         && AUDIO_AGC_TOGGLE.contains(Point::new(i32::from(x), i32::from(y)))
@@ -53,6 +80,9 @@ pub fn logical_in_mode(screen: Screen, x: u16, y: u16, mode: Mode) -> Option<(u1
 pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if x >= 172 || y >= 640 {
         return None;
+    }
+    if screen == Screen::DecoderHistory {
+        return crate::lionel_ui::portrait_history_point(x, y);
     }
     if screen == Screen::Home {
         return match y {
@@ -88,14 +118,35 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if screen == Screen::DeviceInfo {
         return None;
     }
-    if screen == Screen::FmAnalysis {
-        return match y {
-            460..=531 => Some((550, 40)),
-            548..=619 => Some((550, 130)),
-            _ => None,
-        };
+    if screen == Screen::UsbDrive { return None; }
+    if screen == Screen::More && crate::lionel_ui::USB_DRIVE_SUPPORTED
+        && crate::lionel_ui::more_usb_drive_bounds(true).contains(Point::new(i32::from(x), i32::from(y)))
+    {
+        return Some((60, 40));
     }
-    if matches!(screen, Screen::Decoder | Screen::RdsDetails) {
+    if screen == Screen::DrmStations {
+        let key = crate::lionel_drm_schedule::key(true, x, y)?;
+        let center = crate::lionel_drm_schedule::bounds(false, key)?.center();
+        return Some((center.x as u16, center.y as u16));
+    }
+    if screen == Screen::DecoderPresets {
+        use crate::lionel_ui::{decoder_preset_bounds, decoder_preset_key};
+        let key = decoder_preset_key(true, Point::new(i32::from(x), i32::from(y)))?;
+        let center = decoder_preset_bounds(false, key)?.center();
+        return Some((center.x as u16, center.y as u16));
+    }
+    if screen == Screen::FmAnalysis {
+        use crate::lionel_analyzer_ui::{fm_bounds, fm_key};
+        let key = fm_key(true, Point::new(i32::from(x), i32::from(y)))?;
+        let center = fm_bounds(false, key)?.center();
+        return Some((center.x as u16, center.y as u16));
+    }
+    if screen == Screen::RdsDetails {
+        use crate::lionel_analyzer_ui::rds_more_bounds;
+        let point = Point::new(i32::from(x), i32::from(y));
+        return rds_more_bounds(true).contains(point).then_some((550, 130));
+    }
+    if screen == Screen::Decoder {
         return match y {
             460..=531 => Some((550, 130)),
             548..=619 => Some((550, 40)),
@@ -105,7 +156,15 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if screen == Screen::Drm {
         if !(5..167).contains(&x) { return None; }
         return match y {
-            316..=371 => Some((160, 130)),
+            316..=371 => {
+                use crate::lionel_drm::favorite_button_bounds;
+                if favorite_button_bounds(true).contains(Point::new(i32::from(x), i32::from(y))) {
+                    let p = favorite_button_bounds(false).center();
+                    Some((p.x as u16, p.y as u16))
+                } else {
+                    (x < 83).then_some((160, 130))
+                }
+            }
             380..=451 => Some((330, 130)),
             460..=517 => Some((550, 130)),
             _ => None,
@@ -160,7 +219,12 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
         return None;
     }
     let index = (y - 60) / 80;
-    (index < 6 && (5..167).contains(&x) && (y - 60) % 80 < 72)
+    let index = if screen == Screen::Time {
+        *crate::lionel_ui::PORTRAIT_TIME_ORDER.get(usize::from(index))? as u16
+    } else {
+        index
+    };
+    ((5..167).contains(&x) && (y - 60) % 80 < 72)
         .then_some((128 + (index % 3) * 171 + 30, (index / 3) * 86 + 40))
 }
 
@@ -374,10 +438,19 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::StationDecoder {
         return crate::lionel_ui::draw_station_decoder(target, panel, s, true);
     }
+    if panel.screen == Screen::DecoderHistory {
+        return crate::lionel_ui::draw_message_history(target, panel, s, true);
+    }
     BACK.into_styled(btn).draw(target)?;
-    let back_label = if panel.screen == Screen::Frequency { "CANCEL" } else { "BACK" };
+    let back_label = match panel.screen { Screen::Frequency => "CANCEL", Screen::UsbDrive => "EXIT", _ => "BACK" };
     crate::lionel_ui::draw_menu_label(target, back_label, BACK, Rgb565::WHITE)?;
     press_outline(target, panel, 0, BACK)?;
+    if panel.screen == Screen::UsbDrive {
+        return crate::lionel_ui::draw_usb_drive(target, panel.usb_drive_status, true);
+    }
+    if panel.screen == Screen::DrmStations {
+        return crate::lionel_drm_schedule::draw(target, panel, true);
+    }
     if panel.screen == Screen::DeviceInfo {
         return crate::lionel_ui::draw_device_info(target, panel.device_info, true);
     }
@@ -394,10 +467,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::Frequency {
         let enabled=panel.entry_frequency().is_some();
         Rectangle::new(Point::new(5,54),Size::new(162,76))
-            .into_styled(PrimitiveStyle::with_fill(if enabled { Rgb565::new(3,13,10) } else { Rgb565::new(6,12,6) })).draw(target)?;
+            .into_styled(if enabled { btn } else { bg }).draw(target)?;
         Text::new("ENTER",Point::new(15,81),MonoTextStyle::new(&FONT_10X20,
             if enabled { Rgb565::WHITE } else { Rgb565::new(16,32,16) })).draw(target)?;
-        Text::new(panel.entry(),Point::new(12,108),accent).draw(target)?;
+        crate::lionel_ui::draw_frequency_entry(target, panel.entry(), Point::new(12, 85))?;
         Text::new("MHz",Point::new(125,128),text).draw(target)?;
         press_outline(target, panel, 13, Rectangle::new(Point::new(5, 54), Size::new(162, 76)))?;
         for (visual,index) in crate::lionel_ui::PORTRAIT_FREQUENCY_KEYS.into_iter().enumerate() {
@@ -409,15 +482,27 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if panel.screen == Screen::FmAnalysis {
-        return crate::lionel_analyzer_ui::draw_fm(target, panel, s, true);
+    if panel.is_fm_test_view() {
+        crate::lionel_drm::draw_playback_volume(target, panel, s, true)?;
     }
-    if matches!(panel.screen, Screen::Decoder | Screen::RdsDetails) {
+    match panel.screen {
+        Screen::FmAnalysis => return crate::lionel_analyzer_ui::draw_fm(target, panel, s, true),
+        Screen::RdsDetails => return crate::lionel_analyzer_ui::draw_rds_details(target, panel, s, true),
+        _ => {}
+    }
+    if panel.screen == Screen::Decoder {
+        if panel.is_dmr_view() {
+            crate::lionel_drm::draw_playback_volume(target, panel, s, true)?;
+        }
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
-            crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
+            if kind == crate::lionel_decoder::DecoderKind::Dmr {
+                crate::lionel_ui::draw_dmr_text(target, &panel.decoder_text, s, true)?;
+            } else {
+                crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
+            }
             let presets = !panel.decoder_presets().is_empty();
-            if presets {
+            if presets || kind == crate::lionel_decoder::DecoderKind::Dmr {
                 crate::lionel_ui::draw_decoder_frequency(
                     target,
                     s.frequency,
@@ -436,7 +521,8 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                 Rectangle::new(Point::new(5, 460), Size::new(162, 72))
                     .into_styled(btn)
                     .draw(target)?;
-                Text::new("MORE", Point::new(12, 502), text).draw(target)?;
+                Text::new(crate::lionel_ui::decoder_page_button(kind, panel.decoder_page),
+                    Point::new(12, 502), text).draw(target)?;
                 press_outline(target, panel, 6, Rectangle::new(Point::new(5, 460), Size::new(162, 72)))?;
             }
         }
@@ -445,13 +531,14 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     let labels: [&str; 6] = match panel.screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "", "MORE"],
+            "SPECTRUM",
+            if panel.drm_available { "DRM STATIONS" } else { "" }],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
-            if panel.drm_available { "DRM B" } else { "" },
             "FST4W-120",
+            if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
@@ -479,7 +566,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             Mode::Nfm => ["2200 Hz", "2700 Hz", "3000 Hz", "", "", ""],
             Mode::Wfm => ["8 kHz", "12 kHz", "15 kHz", "", "", ""],
         },
-        Screen::Step => ["10 Hz", "100 Hz", "1 kHz", "10 kHz", "100 kHz", ""],
+        Screen::Step => crate::lionel_ui::CW_STEP_LABELS,
         Screen::Gain | Screen::LfAntenna => unreachable!(),
         Screen::Audio => unreachable!(),
         Screen::Settings => [
@@ -503,7 +590,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Screen::Deemphasis => ["50 us", "75 us", "", "", "", ""],
         Screen::Rotation => ["0 DEG", "90 DEG", "180 DEG", "270 DEG", "AUTO", ""],
         Screen::Theme => ["AURORA", "AMBER NIGHT", "OCEAN", "RUBY", "DAYLIGHT", ""],
-        Screen::Time => ["HOUR -", "HOUR +", "MIN -", "MIN +", "SEC = 0", ""],
+        Screen::Time => core::array::from_fn(|i| {
+            crate::lionel_ui::PORTRAIT_TIME_ORDER.get(i).map_or("", |&index| crate::lionel_ui::TIME_LABELS[index])
+        }),
         Screen::CwPitch => crate::lionel_ui::CW_PITCH_LABELS,
         Screen::Squelch => unreachable!(),
         _ => ["", "", "", "", "", ""],
@@ -517,8 +606,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Rectangle::new(Point::new(5, y), Size::new(162, 72))
             .into_styled(btn)
             .draw(target)?;
+        let index = if panel.screen == Screen::Time { crate::lionel_ui::PORTRAIT_TIME_ORDER[i] } else { i };
         if highlighted == Some(i)
-            || (!panel.is_choice_screen() && panel.pressed_key() == Some(i as u8 + 1))
+            || (!panel.is_choice_screen() && panel.pressed_key() == Some(index as u8 + 1))
         {
             Rectangle::new(Point::new(6, y + 1), Size::new(160, 70))
                 .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(18, 60, 24), 2))
@@ -542,6 +632,12 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     if matches!(panel.screen,Screen::Settings|Screen::SettingsMore) {
         crate::lionel_ui::draw_menu_label(target,panel.save_label(*s),Rectangle::new(Point::new(5,555),Size::new(162,72)),Rgb565::WHITE)?;
+    }
+    if panel.screen == Screen::More && crate::lionel_ui::USB_DRIVE_SUPPORTED {
+        let bounds = crate::lionel_ui::more_usb_drive_bounds(true);
+        bounds.into_styled(btn).draw(target)?;
+        crate::lionel_ui::draw_menu_label(target, "USB DRIVE", bounds, Rgb565::WHITE)?;
+        press_outline(target, panel, crate::lionel_ui::MORE_USB_DRIVE, bounds)?;
     }
     Ok(())
 }

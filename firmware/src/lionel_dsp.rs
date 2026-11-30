@@ -8,6 +8,14 @@ const AUDIO_RATE: f32 = 48_000.0;
 const WIDE_TAPS: usize = 81;
 const USB_TAPS: usize = 97;
 
+/// FM deviation in hertz for the DMR 48 ksps discriminator tap.
+pub fn dmr_discriminator(previous: (i16, i16), now: (i16, i16)) -> i16 {
+    let (i, q) = (f32::from(previous.0), f32::from(previous.1));
+    let (next_i, next_q) = (f32::from(now.0), f32::from(now.1));
+    let scale = crate::lionel_dmr::SAMPLE_RATE as f32 / (2.0 * core::f32::consts::PI);
+    (phase_angle(i * next_q - q * next_i, i * next_i + q * next_q) * scale) as i16
+}
+
 /// Fast phase angle with a bounded polynomial over the reduced interval.
 #[inline(always)]
 fn phase_angle(y: f32, x: f32) -> f32 {

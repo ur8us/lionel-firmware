@@ -55,6 +55,30 @@ pub struct Service {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Favorite {
+    pub hz: u32,
+    pub vhf: bool,
+    pub label: [u8; 16],
+}
+
+pub type Favorites = [Favorite; 8];
+pub const EMPTY_FAVORITES: Favorites = [Favorite { hz: 0, vhf: false, label: [0; 16] }; 8];
+
+impl Favorite {
+    pub fn new(hz: u32, vhf: bool, label: &str) -> Self {
+        let mut favorite = Self { hz, vhf, ..Self::default() };
+        for (byte, c) in favorite.label.iter_mut().zip(label.chars()) {
+            *byte = if c.is_ascii_graphic() || c == ' ' { c as u8 } else { b'?' };
+        }
+        favorite
+    }
+
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.label).unwrap_or("").trim_end_matches('\0').trim_end()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DataApplication {
     pub id: Option<u16>,
     pub stream: u8,
@@ -68,6 +92,7 @@ impl DataApplication {
         match (self.domain, self.id) {
             (0, Some(0x0000)) => "DRM-TMC",
             (1, Some(0x002)) => "SlideShow",
+            (1, Some(0x003)) => "Broadcast website",
             (1, Some(0x004)) => "TPEG",
             (1, Some(0x007)) => "SPI",
             (1, Some(0x009)) => "DMB",
@@ -137,6 +162,8 @@ impl Status {
 pub mod receiver {
     use super::{DigitalStream, Lock, Service, Status};
     use alloc::{collections::BTreeMap, vec::Vec};
+    #[cfg(feature = "drm-sd")]
+    use crate::lionel_drm_archive::{Archive, Asset, Source, Stamp};
     pub use decdrm_embedded_core::rx::SampleRate as HfSampleRate;
     use decdrm_embedded_core::{
         drm_data::{
@@ -206,6 +233,8 @@ pub mod receiver {
         pub offset: u16,
         journaline: Option<(ApplicationInfo, PacketDemux)>,
         pages: BTreeMap<u16, NmlObject>,
+        #[cfg(feature = "drm-sd")]
+        archive: Option<alloc::boxed::Box<Archive>>,
     }
 
     impl Services {
@@ -215,6 +244,27 @@ pub mod receiver {
 
         pub fn stage(&self) -> (bool, bool, bool) {
             (self.digital.fac != 0, self.digital.sdc != 0, self.digital.msc != 0)
+        }
+
+        #[cfg(feature = "drm-sd")]
+        pub fn archive_ready(&mut self, ready: bool, capture_has_headroom: bool, allocate: fn(usize) -> Option<Vec<u8>>) {
+            if ready && self.archive.is_none() {
+                self.archive = Some(alloc::boxed::Box::new(Archive::new(allocate)));
+            }
+            if let Some(archive) = &mut self.archive {
+                archive.set_ready(ready);
+                archive.capture_has_headroom = capture_has_headroom;
+            }
+        }
+
+        #[cfg(feature = "drm-sd")]
+        pub fn take_archive(&mut self) -> Option<Asset> {
+            self.archive.as_mut()?.take()
+        }
+
+        #[cfg(feature = "drm-sd")]
+        pub fn broadcast_stamp(&self) -> Option<Stamp> {
+            self.ensemble.time().and_then(Stamp::from_sdc)
         }
 
         fn update_fac(&mut self, fac: &Fac) {
@@ -250,6 +300,10 @@ pub mod receiver {
             self.program = Program::default();
             self.journaline = None;
             self.pages.clear();
+            #[cfg(feature = "drm-sd")]
+            if let Some(archive) = &mut self.archive {
+                archive.reset();
+            }
         }
 
         pub fn select(&mut self, short_id: Option<u8>) {
@@ -279,7 +333,11 @@ pub mod receiver {
             let Some(multiplex) = self.ensemble.multiplex() else {
                 return;
             };
-            if self.digital_only && !self.ensemble.services().any(|s| {
+            #[cfg(feature = "drm-sd")]
+            let archiving = self.archive.as_ref().is_some_and(|a| a.ready && a.capture_has_headroom);
+            #[cfg(not(feature = "drm-sd"))]
+            let archiving = false;
+            if self.digital_only && !archiving && !self.ensemble.services().any(|s| {
                 s.applications.iter().any(|a| a.packet_mode && a.user_app_id() == Some(0x44a))
             }) {
                 return;
@@ -393,6 +451,23 @@ pub mod receiver {
                             }
                         }
                         self.pages.insert(object.object_id, object);
+                    }
+                }
+            }
+            #[cfg(feature = "drm-sd")]
+            if let Some(archive) = self.archive.as_mut().filter(|a| a.ready && a.capture_has_headroom) {
+                let stamp = self.ensemble.time().and_then(Stamp::from_sdc);
+                for service in self.ensemble.services() {
+                    let source = Source {
+                        short_id: service.short_id,
+                        id: service.service_id(),
+                        label: service.label.as_deref(),
+                        stamp,
+                    };
+                    for app in service.applications.iter().filter(|a| a.packet_mode) {
+                        if let Some(Some(frame)) = logical.get(usize::from(app.stream_id)) {
+                            archive.data(source, app, &frame.data);
+                        }
                     }
                 }
             }
@@ -817,6 +892,8 @@ pub mod receiver {
         #[test]
         fn mode_e_journaline_navigation_keeps_generating_audio_frames() {
             let mut services = Services::default();
+            #[cfg(feature = "drm-sd")]
+            services.archive_ready(true, true, |size| Some(Vec::with_capacity(size)));
             let audio = ServiceParams {
                 service_id: 1,
                 short_id: 0,
@@ -888,6 +965,16 @@ pub mod receiver {
                     },
                 };
                 services.push_mode_e(&block, |_, _, _, _| delivered += 1);
+                #[cfg(feature = "drm-sd")]
+                if i < 2 {
+                    let asset = services.take_archive().unwrap();
+                    assert_eq!(&asset.date, "undated");
+                    assert!(asset.filename.ends_with(if i == 0 {
+                        "journaline-0000.txt"
+                    } else {
+                        "journaline-0001.txt"
+                    }));
+                }
                 if i == 1 {
                     let root = services.status(Status::default());
                     assert!(root.journaline);
@@ -897,6 +984,8 @@ pub mod receiver {
                 }
             }
             let article = services.status(Status::default());
+            #[cfg(feature = "drm-sd")]
+            assert!(services.take_archive().is_none(), "carousel repeats were already saved");
             assert_eq!(article.journaline_title, "Headlines");
             assert_eq!(article.journaline_text, "Lionel digital radio bench");
             assert_eq!(delivered, 10);
@@ -906,6 +995,15 @@ pub mod receiver {
 
 pub(crate) const VOLUME_DOWN: u8 = 17;
 pub(crate) const VOLUME_UP: u8 = 18;
+pub(crate) const FAVORITE_KEY: u8 = 19;
+
+pub(crate) fn favorite_button_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(89, 316), Size::new(78, 56))
+    } else {
+        Rectangle::new(Point::new(365, 2), Size::new(133, 28))
+    }
+}
 
 pub(crate) const fn is_volume_key(key: u8) -> bool {
     matches!(key, VOLUME_DOWN | VOLUME_UP)
@@ -931,6 +1029,15 @@ pub(crate) fn playback_control(portrait: bool, x: u16, y: u16) -> Option<u8> {
     })
 }
 
+pub(crate) fn dmr_portrait_volume_bounds(key: u8) -> Option<Rectangle> {
+    if !is_volume_key(key) {
+        return None;
+    }
+    let mut bounds = playback_control_bounds(true, key)?;
+    bounds.top_left.y = 590;
+    Some(bounds)
+}
+
 pub(crate) fn portrait_option_bounds(index: usize) -> Rectangle {
     Rectangle::new(Point::new(5, 65 + index as i32 * 76), Size::new(162, 66))
 }
@@ -952,7 +1059,14 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
     let volume = if settings.muted { 0 } else { settings.volume };
     let mut volume_label = String::<12>::new();
     let _ = write!(volume_label, "VOL {volume}%");
-    let label_position = if portrait {
+    let dmr_portrait = portrait && panel.is_dmr_view();
+    let fm_portrait = portrait && panel.is_fm_test_view();
+    let label_position = if fm_portrait {
+        let bounds = crate::lionel_analyzer_ui::fm_volume_bounds(panel.screen, VOLUME_DOWN).unwrap();
+        Point::new(86, bounds.top_left.y - 9)
+    } else if dmr_portrait {
+        Point::new(86, 576)
+    } else if portrait {
         Point::new(86, 587)
     } else {
         Point::new(64, 94)
@@ -970,7 +1084,14 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
         (VOLUME_UP, "+", volume < 100),
         (0, "BACK", true),
     ] {
-        let bounds = playback_control_bounds(portrait, key).unwrap();
+        let bounds = if fm_portrait {
+            crate::lionel_analyzer_ui::fm_volume_bounds(panel.screen, key)
+        } else if dmr_portrait {
+            dmr_portrait_volume_bounds(key)
+        } else {
+            playback_control_bounds(portrait, key)
+        };
+        let Some(bounds) = bounds else { continue };
         bounds.into_styled(fill).draw(target)?;
         draw_menu_label(target, label, bounds, if enabled { Rgb565::WHITE } else { DIM })?;
         if portrait {
@@ -996,7 +1117,7 @@ pub fn draw<
         pixelcolor::Rgb565,
         prelude::*,
         primitives::{PrimitiveStyle, Rectangle},
-        text::Text,
+        text::{Alignment, Text},
     };
 
     let status = &panel.drm;
@@ -1033,6 +1154,23 @@ pub fn draw<
         Screen::Drm => {
             let title = panel.active_decoder().map_or("DRM B", |kind| kind.name());
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
+            let favorite = favorite_button_bounds(portrait);
+            let saved = panel.drm_favorite_index(settings).is_some();
+            let label = if saved {
+                "- FAV"
+            } else if panel.drm_favorites_full() {
+                "FULL"
+            } else {
+                "+ FAV"
+            };
+            let color = if panel.can_edit_drm_favorite(settings) { ACCENT } else { crate::lionel_ui::DIM };
+            favorite.into_styled(fill).draw(target)?;
+            Text::with_alignment(
+                label, favorite.center() + Point::new(0, 6), MonoTextStyle::new(&FONT_10X20, color), Alignment::Center,
+            ).draw(target)?;
+            if portrait {
+                crate::lionel_portrait::press_outline(target, panel, FAVORITE_KEY, favorite)?;
+            }
             let mut snr = String::<16>::new();
             if let Some(db) = status.snr_db {
                 let _ = write!(snr, "SNR {db} dB");
@@ -1154,7 +1292,7 @@ pub fn draw<
                 if visible {
                     let (bx, by, w, h) = if portrait {
                         if index == 3 {
-                            (5, 316, 162, 56)
+                            (5, 316, 78, 56)
                         } else if index == 5 {
                             (5, 460, 162, 58)
                         } else {
@@ -1163,11 +1301,19 @@ pub fn draw<
                     } else {
                         (129 + (index - 3) * 171, 123, 169, 47)
                     };
-                    Rectangle::new(Point::new(bx, by), Size::new(w, h))
-                        .into_styled(fill)
-                        .draw(target)?;
-                    Text::new(label, Point::new(bx + 8, by + (h as i32 / 2) + 5), accent)
-                        .draw(target)?;
+                    let bounds = Rectangle::new(Point::new(bx, by), Size::new(w, h));
+                    bounds.into_styled(fill).draw(target)?;
+                    let label = if portrait && index == 3 {
+                        match panel.drm_channel {
+                            Channel::Mix => "Mix",
+                            Channel::Left => "Left",
+                            Channel::Right => "Right",
+                        }
+                    } else { label };
+                    Text::new(label, Point::new(bx + 8, by + (h as i32 / 2) + 5), accent).draw(target)?;
+                    if portrait {
+                        crate::lionel_portrait::press_outline(target, panel, index as u8 + 1, bounds)?;
+                    }
                 }
             }
         }

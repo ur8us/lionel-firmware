@@ -225,6 +225,9 @@ impl Settings {
             }
             OPTIONS => {
                 s.config.flags = get_u32(p, 0);
+                if s.config.lionel_extended_rf() {
+                    return Err(Status::Argument);
+                }
                 Action::Options
             }
             FIR_UPLOAD => {

@@ -1,9 +1,11 @@
 //! Landscape-to-portrait RGB565 strip buffer for the AXS15231B panel.
 use crate::{
     lionel::Settings,
-    lionel_ui::{self, Panel, Screen},
+    lionel_ui::{self, Panel},
 };
 use core::convert::Infallible;
+#[cfg(test)]
+use crate::lionel_ui::Screen;
 use embedded_graphics::{
     pixelcolor::{Rgb565, raw::RawU16},
     prelude::*,
@@ -89,15 +91,16 @@ impl Frame {
     pub fn pixels(&self) -> &[u8; FRAME_BYTES] {
         &self.pixels
     }
+}
 
-    fn native_position(&self, point: Point) -> (usize, usize) {
-        let (x, y) = (point.x as usize, point.y as usize);
-        match self.orientation {
-            1 => (y, x),
-            2 => (x, 171 - y),
-            3 => (639 - y, 171 - x),
-            _ => (639 - x, y),
-        }
+/// Native (row, column) of a point inside the oriented panel.
+fn native_position(point: Point, orientation: u8) -> (usize, usize) {
+    let (x, y) = (point.x as usize, point.y as usize);
+    match orientation {
+        1 => (y, x),
+        2 => (x, 171 - y),
+        3 => (639 - y, 171 - x),
+        _ => (639 - x, y),
     }
 }
 
@@ -118,7 +121,7 @@ impl DrawTarget for Frame {
         let bounds = self.paint_bounds();
         for Pixel(point, color) in pixels {
             if bounds.contains(point) {
-                let (row, column) = self.native_position(point);
+                let (row, column) = native_position(point, self.orientation);
                 let offset = (row * NATIVE_WIDTH + column) * 2;
                 self.pixels[offset..offset + 2]
                     .copy_from_slice(&RawU16::from(color).into_inner().to_be_bytes());
@@ -132,8 +135,8 @@ impl DrawTarget for Frame {
     fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Self::Error> {
         let clipped = area.intersection(&self.paint_bounds());
         let Some(last) = clipped.bottom_right() else { return Ok(()); };
-        let (row_a, col_a) = self.native_position(clipped.top_left);
-        let (row_b, col_b) = self.native_position(last);
+        let (row_a, col_a) = native_position(clipped.top_left, self.orientation);
+        let (row_b, col_b) = native_position(last, self.orientation);
         let pixel = RawU16::from(color).into_inner().to_be_bytes();
         if col_a.abs_diff(col_b) + 1 == NATIVE_WIDTH {
             let start = row_a.min(row_b) * NATIVE_ROW_BYTES;
@@ -244,23 +247,13 @@ impl<'a> Strip<'a> {
         }
     }
 
-    fn native_position(&self, point: Point) -> (usize, usize) {
-        let (x, y) = (point.x as usize, point.y as usize);
-        match self.orientation {
-            1 => (y, x),
-            2 => (x, 171 - y),
-            3 => (639 - y, 171 - x),
-            _ => (639 - x, y),
-        }
+    pub fn draw_waterfall(&mut self, history: &crate::lionel_spectrum::History, pixels: &[u8], cursor: Option<u16>) {
+        let _ = crate::lionel_analyzer_ui::draw_waterfall(self, self.logical_bounds(), history, pixels, cursor);
     }
 
     pub fn draw_panel(&mut self, panel: &Panel, settings: &Settings) {
-        if panel.screen == Screen::Splash {
-            let clip = self.logical_bounds();
-            let _ = lionel_ui::draw_splash(self, &clip);
-        } else {
-            let _ = lionel_ui::draw(self, panel, settings);
-        }
+        let clip = self.logical_bounds();
+        let _ = lionel_ui::draw_clipped(self, panel, settings, &clip);
     }
 }
 
@@ -291,7 +284,7 @@ impl DrawTarget for Strip<'_> {
             {
                 continue;
             }
-            let (row, column) = self.native_position(point);
+            let (row, column) = native_position(point, self.orientation);
             if row < self.first_row || row >= self.first_row + self.rows {
                 continue;
             }
@@ -307,8 +300,8 @@ impl DrawTarget for Strip<'_> {
         let Some(bottom_right) = clipped.bottom_right() else {
             return Ok(());
         };
-        let (row_a, col_a) = self.native_position(clipped.top_left);
-        let (row_b, col_b) = self.native_position(bottom_right);
+        let (row_a, col_a) = native_position(clipped.top_left, self.orientation);
+        let (row_b, col_b) = native_position(bottom_right, self.orientation);
         let start = col_a.min(col_b) * 2;
         let end = (col_a.max(col_b) + 1) * 2;
         let pixel = RawU16::from(color).into_inner().to_be_bytes();
@@ -423,6 +416,112 @@ mod tests {
                     let offset = row * NATIVE_WIDTH * 2;
                     assert_eq!(&full.pixels()[offset..offset + STRIP_BYTES], &bytes,
                         "{screen:?}, orientation {orientation}, row {row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fm_plots_match_full_frame_at_strip_boundaries() {
+        use crate::lionel_analyzer::{FmSpectrum, FmSpectrumTraces, FmSpectrumView};
+        let settings = Settings::default();
+        let mut panel = Panel::default();
+        panel.fm_spectrum_view = FmSpectrumView::Audio;
+        panel.fm_spectrum = Some(FmSpectrum {
+            view: FmSpectrumView::Audio,
+            traces: FmSpectrumTraces::Stereo(core::array::from_fn(|channel| {
+                core::array::from_fn(|x| ((x * 13 + 17 * channel) % 101) as u8)
+            })),
+        });
+        for n in 0..480u32 {
+            panel.fm_envelope.push(((n * 103) % 32768) as u16);
+        }
+        for orientation in [0, 2] {
+            panel.orientation = orientation;
+            for screen in [Screen::FmSpectrum, Screen::FmEnvelope] {
+                panel.screen = screen;
+                let mut full = super::Frame::new();
+                full.set_orientation(orientation);
+                lionel_ui::draw(&mut full, &panel, &settings).unwrap();
+                for row in (0..640).step_by(STRIP_ROWS) {
+                    let mut bytes = [0; STRIP_BYTES];
+                    Strip::oriented(row, &mut bytes, orientation).unwrap().draw_panel(&panel, &settings);
+                    let offset = row * NATIVE_WIDTH * 2;
+                    assert_eq!(&full.pixels()[offset..offset + STRIP_BYTES], &bytes,
+                        "{screen:?}, orientation {orientation}, row {row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waterfall_cursor_is_above_the_history_and_its_old_column_is_restored() {
+        use crate::lionel_spectrum::{COLUMNS, History};
+        let mut history = History::default();
+        let mut data = vec![0; History::BYTES];
+        history.push(&mut data, 1, &[100; COLUMNS]);
+        let mut panel = Panel::default();
+        panel.screen = Screen::Spectrum;
+        panel.orientation = 2;
+        panel.spectrum_waterfall = true;
+        let settings = Settings::default();
+        let mut render = |column| {
+            panel.spectrum_cursor = Some(column);
+            let mut bytes = [0; STRIP_BYTES];
+            let mut strip = Strip::oriented(160, &mut bytes, 2).unwrap();
+            strip.draw_panel(&panel, &settings);
+            strip.draw_waterfall(&history, &data, panel.spectrum_cursor);
+            bytes
+        };
+        let pixel = |buf: &[u8], x: usize| {
+            let offset = ((x - 160) * NATIVE_WIDTH + 171 - 29) * 2;
+            u16::from_be_bytes([buf[offset], buf[offset + 1]])
+        };
+        let first = render(18);
+        let second = render(20);
+        assert_ne!(pixel(&first, 161), pixel(&first, 163));
+        assert_eq!(pixel(&first, 161), pixel(&second, 163));
+        assert_eq!(pixel(&first, 163), pixel(&second, 161));
+    }
+
+    #[test]
+    fn cached_decoder_cycle_matches_full_render_in_every_orientation() {
+        let mut reference = super::Frame::new();
+        let mut previous = super::Frame::new();
+        let mut tile = [0; STRIP_BYTES];
+        let mut panel = Panel::default();
+        panel.screen = Screen::DecoderHistory;
+        panel.decoder = Some(crate::lionel_decoder::DecoderKind::Ft8);
+        for orientation in 0..4 {
+            panel.orientation = orientation;
+            reference.set_orientation(orientation);
+            previous.set_orientation(orientation);
+            for theme in 0..5 {
+                let settings = Settings { theme, ..Settings::default() };
+                previous.set_native_rows(0..640);
+                panel.decoder_cycle_percent = 0;
+                lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
+                for percent in [33, 98, 0, 12] {
+                    panel.decoder_cycle_percent = percent;
+                    lionel_ui::draw(&mut reference, &panel, &settings).unwrap();
+                    let damage = lionel_ui::decoder_cycle_damage(&panel);
+                    let rows = if orientation >= 2 {
+                        640 - damage.end..640 - damage.start
+                    } else {
+                        damage
+                    };
+                    assert!(!rows.is_empty() && rows.end < 640);
+                    let row_bytes = NATIVE_WIDTH * 2;
+                    for first in (0..640).step_by(STRIP_ROWS) {
+                        Strip::oriented(first, &mut tile, orientation).unwrap().draw_panel(&panel, &settings);
+                        let start = first * row_bytes;
+                        assert!(tile == reference.pixels()[start..start + STRIP_BYTES],
+                            "tile differs at orientation {orientation}, theme {theme}, row {first}, {percent}%");
+                    }
+                    previous.set_native_rows(rows);
+                    lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
+                    assert!(previous.pixels() == reference.pixels(),
+                        "clipped frame differs at orientation {orientation}, theme {theme}, {percent}%");
                 }
             }
         }

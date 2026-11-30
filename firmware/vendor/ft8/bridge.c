@@ -28,6 +28,11 @@ typedef struct {
 
 _Static_assert(_Alignof(lionel_ft8_t) <= 8, "FT8 workspace requires more than 8-byte alignment");
 
+size_t lionel_ft8_workspace_bytes(void)
+{
+    return sizeof(lionel_ft8_t);
+}
+
 void lionel_ft8_reset(lionel_ft8_t *decoder)
 {
     int frequency_osr = decoder->ft4 ? 2 : 1;
@@ -105,6 +110,27 @@ int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
     return decoder->blocks >= decoder->wf.max_blocks;
 }
 
+int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
+{
+    lionel_ft8_reset(decoder);
+    uint32_t symbol = decoder->symbol_samples;
+    uint32_t hop = symbol / decoder->wf.time_osr;
+    uint32_t rows = samples < symbol ? 0 : 1 + (samples - symbol) / hop;
+    uint32_t limit = decoder->wf.max_blocks * decoder->wf.time_osr;
+    if (rows >= limit) {
+        return 0;
+    }
+
+    // The FFT of silence yields magnitude zero in every waterfall bin.
+    // Advance the overlap and row counters as if those samples were pushed.
+    decoder->blocks = decoder->wf.num_blocks = rows / decoder->wf.time_osr;
+    decoder->phase = rows % decoder->wf.time_osr;
+    decoder->used = samples - rows * hop;
+    memset(decoder->waterfall, 0, rows * decoder->wf.num_bins * decoder->wf.freq_osr);
+    memset(decoder->samples, 0, decoder->used * sizeof(float));
+    return 1;
+}
+
 int lionel_ft8_prepare(lionel_ft8_t *decoder)
 {
     decoder->candidates_count = ftx_find_candidates(
@@ -113,7 +139,51 @@ int lionel_ft8_prepare(lionel_ft8_t *decoder)
     return decoder->candidates_count;
 }
 
-int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int *hz)
+static int estimate_snr(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate, float spacing)
+{
+    bool ft4 = wf->protocol == FTX_PROTOCOL_FT4;
+    int groups = ft4 ? FT4_NUM_SYNC : FT8_NUM_SYNC;
+    int length = ft4 ? FT4_LENGTH_SYNC : FT8_LENGTH_SYNC;
+    int stride = ft4 ? FT4_SYNC_OFFSET : FT8_SYNC_OFFSET;
+    int highest = ft4 ? 3 : 7;
+    int neighbors[] = {-5, -3, highest + 3, highest + 5};
+    float on = 0.0f, off = 0.0f;
+    for (int group = 0; group < groups; ++group) {
+        for (int i = 0; i < length; ++i) {
+            int block = candidate->time_offset + group * stride + i + (ft4 ? 1 : 0);
+            if (block < 0 || block >= wf->num_blocks) {
+                continue;
+            }
+            const uint8_t *row = wf->mag + block * wf->block_stride
+                + (candidate->time_sub * wf->freq_osr + candidate->freq_sub) * wf->num_bins;
+            int tone = ft4 ? kFT4_Costas_pattern[group][i] : kFT8_Costas_pattern[i];
+            uint8_t peak = row[candidate->freq_offset + tone];
+            float noise = 0.0f;
+            int count = 0;
+            for (unsigned n = 0; n < sizeof(neighbors) / sizeof(neighbors[0]); ++n) {
+                int bin = candidate->freq_offset + neighbors[n];
+                if (bin >= 0 && bin < wf->num_bins) {
+                    noise += powf(10.0f, 0.05f * row[bin]);
+                    ++count;
+                }
+            }
+            // Ignore rows consisting entirely of zero padding.
+            if (count && (peak || noise > count)) {
+                on += powf(10.0f, 0.05f * peak);
+                off += noise / count;
+            }
+        }
+    }
+    if (off == 0.0f) {
+        return INT32_MIN;
+    }
+    // A Hann-windowed FFT bin integrates 1.5 times the symbol bandwidth.
+    float ratio = (on / off - 1.0f) * (1.5f * spacing / 2500.0f);
+    float db = 10.0f * log10f(fmaxf(ratio, 1e-5f));
+    return (int)roundf(fminf(db, 49.0f));
+}
+
+int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int *hz, int *snr_db)
 {
     while (decoder->next_candidate < decoder->candidates_count) {
         ftx_candidate_t *candidate = &decoder->candidates[decoder->next_candidate++];
@@ -144,6 +214,7 @@ int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int
         float spacing = decoder->ft4 ? 1.0f / FT4_SYMBOL_PERIOD : 6.25f;
         *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr)
             * spacing + 0.5f);
+        *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
     return 0;

@@ -245,6 +245,54 @@ fn journaline_navigation_keeps_audio_decoding() {
 }
 
 #[test]
+#[cfg(feature = "drm-sd")]
+#[ignore = "requires local Mode B I/Q recordings with Journaline and MOT SlideShow"]
+fn recorded_mode_b_carousels_produce_archive_files() {
+    fn archive(path: &Path, seconds: usize, expected: impl Fn(&str, &[u8]) -> bool) {
+        let mut input = samples(path);
+        let mut decoder = Decoder::for_firmware();
+        decoder
+            .services
+            .archive_ready(true, true, |size| Some(Vec::with_capacity(size)));
+        let mut captured = [0; 256];
+        let mut normalized = [0.0; 128];
+        for _ in 0..seconds * 750 {
+            input.read_exact(&mut captured).unwrap();
+            for (bytes, sample) in captured.chunks_exact(2).zip(&mut normalized) {
+                *sample = f32::from(i16::from_le_bytes(bytes.try_into().unwrap())) / 32768.0;
+            }
+            decoder.push(&normalized, |_, _, _, _| {});
+            while let Some(asset) = decoder.services.take_archive() {
+                println!(
+                    "{}/{}/{} ({} bytes)",
+                    asset.station, asset.date, asset.filename, asset.data.len()
+                );
+                if expected(&asset.filename, &asset.data) {
+                    return;
+                }
+            }
+        }
+        panic!(
+            "Expected archived content in {}. Decoder: {:?}",
+            path.display(),
+            decoder.status(false)
+        );
+    }
+
+    let journaline = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
+    archive(&journaline, 30, |name, data| {
+        name.ends_with(".txt")
+            && std::str::from_utf8(data).is_ok_and(|text| text.contains("DecDRM transmits DRM30"))
+    });
+    let dir = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
+    archive(
+        &dir.join("ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav"),
+        204,
+        |_, data| data.starts_with(b"\xff\xd8\xff") && data.ends_with(b"\xff\xd9"),
+    );
+}
+
+#[test]
 #[cfg(not(feature = "drm-hf-audio"))]
 #[ignore = "requires the owner's external I/Q recordings"]
 fn receive_only_reports_hf_signalling_and_payload_without_extracting_audio() {

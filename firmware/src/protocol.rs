@@ -43,6 +43,10 @@ impl Request {
         if bytes[5] != CONFIGURE && bytes[12..28] != [0; 16] {
             return Err(Error::Protocol);
         }
+        let flags = get_u32(bytes, 24);
+        if flags & crate::LIONEL_EXTENDED_RF != 0 {
+            return Err(Error::Protocol);
+        }
         Ok(Self {
             opcode: bytes[5],
             id: get_u32(bytes, 8),
@@ -50,7 +54,7 @@ impl Request {
                 frequency: get_u32(bytes, 12),
                 rate: get_u32(bytes, 16),
                 bandwidth: get_u32(bytes, 20),
-                flags: get_u32(bytes, 24),
+                flags,
             },
         })
     }

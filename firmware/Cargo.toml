@@ -12,7 +12,9 @@ rp235xb = ["embassy-rp/rp235xb"]
 board-lionel = ["rp235xb"]
 basic-receiver = []
 drm-hf = ["dep:decdrm-embedded-core", "dep:linked_list_allocator"]
-drm-hf-audio = ["drm-hf"]
+drm-hf-audio = ["drm-hf", "drm-sd"]
+usb-drive = ["dep:hadris-io"]
+drm-sd = ["drm-hf", "usb-drive", "dep:hadris-fat", "dep:miniz_oxide"]
 freedv = ["dep:linked_list_allocator"]
 
 [[bin]]
@@ -37,6 +39,9 @@ embedded-hal-async = "=1.0.0"
 libm = "=0.2.16"
 embassy-futures = "=0.1.2"
 decdrm-embedded-core = { path = "../third_party/decdrm-core", optional = true }
+hadris-fat = { version = "=2.5.0", default-features = false, features = ["async", "write", "lfn"], optional = true }
+hadris-io = { version = "=2.5.0", default-features = false, features = ["async"], optional = true }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 critical-section = "=1.2.0"

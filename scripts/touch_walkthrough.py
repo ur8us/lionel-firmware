@@ -36,7 +36,7 @@ def utc():
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--elf", type=Path, default=PROJECT / "artifacts/lionel-full/lionel.elf",
+    parser.add_argument("--elf", type=Path, default=PROJECT / "artifacts/lionel.elf",
                         help="ELF matching the firmware currently on Lionel")
     parser.add_argument("--out", type=Path, help="directory for this capture")
     parser.add_argument("--capture-only", type=float, metavar="SECONDS",

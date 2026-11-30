@@ -8,16 +8,16 @@
 //! most 2047. This fits the nominal 1.5–1.9 GHz VCO window whenever possible
 //! under that minimum-L constraint. Near 130 MHz, L=4 necessarily exceeds
 //! 1.9 GHz; retain this experimental coverage without claiming lock margin.
-//! Preserve the existing experimental overrides: L=3 above 130 MHz through
-//! 170 MHz, L=2 above 170 MHz. These may also exceed the nominal VCO window;
-//! successful planning does not imply the chip will lock.
+//! Astra's experimental overrides use L=3 above 130 through 170 MHz and L=2
+//! above 170 MHz. Lionel's extended profile uses its measured divider limits.
+//! Successful planning does not imply oscillator lock or RF reception.
 //!
 //! A positive LO below ceil(1.5 GHz / (4 * 2047)) cannot reach the minimum
 //! VCO frequency and returns `Error::Frequency`, rather than silently clamping
 //! L. In particular, 70 kHz RF with a high-side 96 kHz IF is not representable;
 //! a high-side 120 kHz IF is. An unsupported IF returns `Error::Profile`.
 
-use crate::{EXPERIMENTAL_MAX_HZ, EXPERIMENTAL_MIN_HZ, Error};
+use crate::{Config, EXPERIMENTAL_MAX_HZ, EXPERIMENTAL_MIN_HZ, Error, lionel};
 
 const REFERENCE_HZ: u64 = 38_400_000;
 const FRACTION_SCALE: u64 = 1 << 24;
@@ -52,7 +52,16 @@ pub struct Plan {
 /// Validate exact-Hz RF and the 96/120 kHz IF selection before any chip I/O.
 /// Sample-rate/profile validation remains the responsibility of `Config`.
 pub fn plan(frequency: u32, lo_below: bool, if_hz: u32) -> Result<Plan, Error> {
-    if !(EXPERIMENTAL_MIN_HZ..=EXPERIMENTAL_MAX_HZ).contains(&frequency) {
+    plan_for(frequency, lo_below, if_hz, false)
+}
+
+pub(crate) fn plan_receive(config: Config, lo_below: bool, if_hz: u32) -> Result<Plan, Error> {
+    plan_for(config.frequency, lo_below, if_hz, config.lionel_extended_rf())
+}
+
+fn plan_for(frequency: u32, lo_below: bool, if_hz: u32, lionel_extended: bool) -> Result<Plan, Error> {
+    let max_hz = if lionel_extended { lionel::MAX_FREQUENCY } else { EXPERIMENTAL_MAX_HZ };
+    if !(EXPERIMENTAL_MIN_HZ..=max_hz).contains(&frequency) {
         return Err(Error::Frequency);
     }
     if !matches!(if_hz, 96_000 | 120_000) {
@@ -66,12 +75,21 @@ pub fn plan(frequency: u32, lo_below: bool, if_hz: u32) -> Result<Plan, Error> {
     if lo == 0 {
         return Err(Error::Frequency);
     }
-    let l = if frequency > 170_000_000 {
-        2
-    } else if frequency > 130_000_000 {
-        3
+    let l = if lionel_extended {
+        // Measured limits on the Lionel board. The VCO still has lock and
+        // receive gaps between the sampled bands, particularly above L=2.
+        match frequency {
+            ..=132_700_000 => VCO_MIN_HZ.div_ceil(4 * lo).max(4),
+            ..=159_500_000 => 3,
+            ..=265_300_000 => 2,
+            _ => 1,
+        }
     } else {
-        VCO_MIN_HZ.div_ceil(4 * lo).max(4)
+        match frequency {
+            ..=130_000_000 => VCO_MIN_HZ.div_ceil(4 * lo).max(4),
+            ..=170_000_000 => 3,
+            _ => 2,
+        }
     };
     if l > L_MAX {
         return Err(Error::Frequency);
@@ -179,6 +197,29 @@ mod tests {
                 for if_hz in [96_000, 120_000] {
                     assert_eq!(plan(frequency, lo_below, if_hz).unwrap().l, expected_l);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lionel_selects_measured_dividers_up_to_525_mhz() {
+        for (frequency, divider) in [
+            (130_000_000, 4),
+            (132_700_000, 4),
+            (132_700_001, 3),
+            (159_500_001, 2),
+            (174_050_000, 2),
+            (265_300_000, 2),
+            (265_300_001, 1),
+            (525_000_000, 1),
+        ] {
+            let config = lionel::Settings { frequency, ..Default::default() }.radio_config().unwrap();
+            for if_hz in [96_000, 120_000] {
+                let p = plan_receive(config, true, if_hz).unwrap();
+                assert_eq!(p.l, divider);
+                let vco = 4 * u64::from(frequency - if_hz) * u64::from(divider);
+                let actual = ((u64::from(p.n) << 24) | u64::from(p.fraction)) * REFERENCE_HZ;
+                assert!(actual.abs_diff(vco * FRACTION_SCALE) <= REFERENCE_HZ / 2);
             }
         }
     }

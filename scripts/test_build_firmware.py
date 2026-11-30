@@ -4,7 +4,7 @@ import json
 import struct
 import unittest
 from pathlib import Path
-from build_firmware import FLASH_START, RECEIVER_STACK_TOP, RP2350_ARM_S_FAMILY, SETTINGS_START, cargo_executable, usb_identity, validate_uf2
+from build_firmware import FLASH_START, RECEIVER_STACK_TOP, RP2350_ARM_S_FAMILY, SETTINGS_START, build_variant, cargo_executable, usb_identity, validate_uf2
 
 
 def block(address, number=0, total=1):
@@ -17,6 +17,16 @@ def block(address, number=0, total=1):
 
 
 class Uf2Validation(unittest.TestCase):
+    def test_basic_build_cannot_replace_the_full_receiver_artifact(self):
+        standard_dir, standard_features, *_ = build_variant({})
+        basic_dir, basic_features, *_ = build_variant({"LIONEL_BASIC_RECEIVER": "1"})
+        self.assertEqual(standard_dir, "")
+        self.assertIn("usb-drive", standard_features)
+        self.assertNotIn("drm-sd", standard_features)
+        self.assertNotIn("basic-receiver", standard_features)
+        self.assertEqual(basic_dir, "lionel-basic")
+        self.assertIn("basic-receiver", basic_features)
+
     def test_cargo_executable_uses_reported_path(self):
         manifest = Path("/workspace/firmware/Cargo.toml")
         artifact = {"reason": "compiler-artifact", "manifest_path": str(manifest),

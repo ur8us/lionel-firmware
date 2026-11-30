@@ -143,6 +143,7 @@ impl<'a> Decoder<'a> {
         Some(Message {
             text: unpack(payload)?,
             audio_hz: (audio_hz + 0.5) as u16,
+            snr_db: None,
         })
     }
 }

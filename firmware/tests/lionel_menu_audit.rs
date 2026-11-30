@@ -57,8 +57,30 @@ fn every_settings_entry_choice_and_back_path() {
     for index in 0..5 {
         let mut p=Panel::default();p.screen=Screen::Time;choose(&mut p,initial,index);
         assert!(p.take_time_action().is_some());assert_eq!(p.screen,Screen::Time);count+=1;
-        p.screen=Screen::Step;let next=choose(&mut p,Settings{mode:Mode::Cw,..initial},index);
-        assert_eq!(next.tuning_step(),[10,100,1000,10_000,100_000][index]);count+=1;
+    }
+    let cw = Settings { mode: Mode::Cw, ..initial };
+    for portrait in [false, true] {
+        for (index, expected) in [10, 100, 1_000].into_iter().enumerate() {
+            let mut panel = Panel::default();
+            tap(&mut panel, cw, 180, 140);
+            assert_eq!(panel.screen, Screen::Step);
+            let next = if portrait {
+                let logical = astra918_firmware::lionel_portrait::logical;
+                let (x, y) = logical(Screen::Step, 86, 90 + index as u16 * 80).unwrap();
+                tap(&mut panel, cw, x, y)
+            } else {
+                choose(&mut panel, cw, index)
+            };
+            assert_eq!(next.tuning_step(), expected);
+            assert_eq!(panel.screen, Screen::Home);
+            count += 1;
+        }
+    }
+    for index in 3..6 {
+        let mut panel = Panel::default();
+        panel.screen = Screen::Step;
+        assert_eq!(choose(&mut panel, cw, index), cw);
+        assert_eq!(panel.screen, Screen::Step);
     }
     println!("Audited {} settings navigation/choice actions and their return paths",count);
 }

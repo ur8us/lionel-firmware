@@ -38,10 +38,56 @@ fn pluto_fixtures_measure_stereo_pilot_and_decode_rds() {
         let (report, rds) = replay(directory.join(name));
         println!("{name}: {report:?}, PI {:04x}, PS {:?}", rds.pi,
             std::str::from_utf8(&rds.ps).unwrap());
-        assert!((6500..=8000).contains(&report.pilot_hz));
-        assert!(report.tone_separation.unwrap()[index] >= 140);
+        assert!((7350..=7650).contains(&report.pilot_hz), "{report:?}");
+        assert!(report.stereo);
+        assert!(report.audio_dbfs[index] - report.audio_dbfs[1 - index] >= 140, "{report:?}");
         assert!(report.positive_hz > 50_000 && report.negative_hz > 50_000);
         assert_eq!(rds.pi, 0x1234);
         assert_eq!(&rds.ps, b"LIONEL  ");
+    }
+}
+
+#[test]
+fn rds_injection_tracks_peak_deviation_of_the_iec_reference() {
+    const RATE: f64 = 480_000.0;
+    const TAU: f64 = core::f64::consts::TAU;
+
+    for deviation_hz in [0.0, 1_500.0, 3_750.0] {
+        let mut receiver = ReceiveDsp::new(&Settings {
+            mode: Mode::Wfm,
+            ..Settings::default()
+        })
+        .unwrap();
+        let mut analyzer = FmAnalyzer::default();
+        let mut multiplex = FmMultiplex::default();
+        let (mut speaker, mut usb, mut phases) = ([0; 256], [0; 256], [0; 128]);
+        let mut phase: f64 = 0.0;
+        let mut input = [(0, 0); 256];
+        let mut report = None;
+        for block in 0..500 {
+            for (i, iq) in input.iter_mut().enumerate() {
+                let time = (block * 256 + i) as f64 / RATE;
+                let audio = 25_000.0 * (TAU * 1_000.0 * time).sin();
+                let pilot = 7_500.0 * (TAU * 19_000.0 * time).sin();
+                let reference = deviation_hz
+                    * (TAU * 1_187.5 * time).sin()
+                    * (TAU * 57_000.0 * time).sin();
+                *iq = ((phase.cos() * 24_000.0) as i16, (phase.sin() * 24_000.0) as i16);
+                phase += (audio + pilot + reference) * (TAU / RATE);
+            }
+            let (_, count) = receiver
+                .process_wfm_phase_block(&input, &mut speaker, &mut usb, &mut phases)
+                .unwrap();
+            for &sample in &phases[..count] {
+                if let Some(mpx) = multiplex.push_pair(sample, true) {
+                    report = analyzer.push(mpx).or(report);
+                }
+            }
+        }
+        let report = report.unwrap();
+        assert!((7350..=7650).contains(&report.pilot_hz), "{report:?}");
+        let measured = report.rds_injection_hz;
+        assert!((measured as f64 - deviation_hz).abs() < 0.02 * deviation_hz + 35.0,
+            "FM deviation due to RDS {deviation_hz} Hz measured as {measured} Hz");
     }
 }

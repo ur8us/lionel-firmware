@@ -3,17 +3,20 @@ use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 use heapless::String;
 
 unsafe extern "C" {
+    fn lionel_ft8_workspace_bytes() -> usize;
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
+    fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
-    fn lionel_ft8_next(decoder: *mut c_void, text: *mut u8, hz: *mut i32) -> i32;
+    fn lionel_ft8_next(decoder: *mut c_void, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
 }
 
 #[derive(Debug)]
 pub struct Message {
     pub audio_hz: u16,
+    pub snr_db: Option<i8>,
     pub text: String<43>,
 }
 
@@ -23,6 +26,11 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
+    pub fn workspace_words() -> usize {
+        // The C layout can differ between the host and the receiver.
+        unsafe { lionel_ft8_workspace_bytes() }.div_ceil(size_of::<u64>())
+    }
+
     pub fn new(memory: &'a mut [MaybeUninit<u64>], ft4: bool) -> Option<Self> {
         Self::with_mode(memory, i32::from(ft4))
     }
@@ -51,6 +59,12 @@ impl<'a> Decoder<'a> {
         unsafe { lionel_ft8_reset(self.state.as_ptr()) }
     }
 
+    /// Reset and pad the missing start of a cycle. Returns false if the
+    /// analysis window already ended and there is no room for live samples.
+    pub fn start_after_silence(&mut self, samples: u32) -> bool {
+        unsafe { lionel_ft8_start_after_silence(self.state.as_ptr(), samples) != 0 }
+    }
+
     /// Returns true after one analysis window has been filled.
     pub fn push(&mut self, sample: i16) -> bool {
         unsafe { lionel_ft8_push(self.state.as_ptr(), sample) != 0 }
@@ -70,13 +84,15 @@ impl<'a> Decoder<'a> {
     pub fn next_message(&mut self) -> Option<Message> {
         let mut text = [0u8; 44];
         let mut hz = 0i32;
-        if unsafe { lionel_ft8_next(self.state.as_ptr(), text.as_mut_ptr(), &mut hz) } == 0 {
+        let mut snr_db = 0i32;
+        if unsafe { lionel_ft8_next(self.state.as_ptr(), text.as_mut_ptr(), &mut hz, &mut snr_db) } == 0 {
             return None;
         }
         let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
         let message = core::str::from_utf8(&text[..len]).ok()?;
         Some(Message {
             audio_hz: hz.clamp(0, u16::MAX as i32) as u16,
+            snr_db: i8::try_from(snr_db).ok(),
             text: String::try_from(message).ok()?,
         })
     }
@@ -109,14 +125,17 @@ mod tests {
         let messages = [
             Message {
                 audio_hz: 1234,
+                snr_db: None,
                 text: String::try_from("CQ TEST AA00").unwrap(),
             },
             Message {
                 audio_hz: 1500,
+                snr_db: None,
                 text: String::try_from("K1ABC K2XYZ 73").unwrap(),
             },
             Message {
                 audio_hz: 2300,
+                snr_db: None,
                 text: String::try_from("CQ OTHER BB22").unwrap(),
             },
         ];
@@ -128,18 +147,22 @@ mod tests {
     fn decodes_a_known_over_the_air_recording() {
         // Fixture and expected message are from ft8_lib's test/wav corpus.
         let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
-        let mut workspace = vec![MaybeUninit::uninit(); 160 * 1024 / 8];
-        assert!(Decoder::new(&mut workspace[..1], false).is_none());
+        let words = Decoder::workspace_words();
+        let mut workspace = vec![MaybeUninit::uninit(); words];
+        assert!(Decoder::new(&mut workspace[..words - 1], false).is_none());
 
-        for _ in 0..2 {
+        for missing in [0, 18_001] {
             let mut decoder = Decoder::new(&mut workspace, false).unwrap();
-            for sample in wav[44..].chunks_exact(2) {
+            assert!(!decoder.start_after_silence(93 * 1920));
+            assert!(decoder.start_after_silence(missing));
+            for sample in wav[44 + 2 * missing as usize..].chunks_exact(2) {
                 decoder.push(i16::from_le_bytes([sample[0], sample[1]]));
             }
             assert!(decoder.prepare() > 0);
             let mut found = false;
             while let Some(message) = decoder.next_message() {
                 if message.text == "CQ R7IW LN35" {
+                    assert!(message.snr_db.is_some());
                     found = true;
                 }
             }
@@ -154,21 +177,20 @@ mod tests {
         // CQ K1ABC FN42 at 1500 Hz.
         let wav = include_bytes!("../tests/data/ft4-k1abc.wav");
         let mut workspace = vec![MaybeUninit::uninit(); 160 * 1024 / 8];
-        for preroll in [0, 11_000, 13_000] {
+        for (preroll, missing) in [(0, 0), (11_000, 0), (13_000, 10_001)] {
             let mut decoder = Decoder::new(&mut workspace, true).unwrap();
-            for _ in 0..preroll {
-                decoder.push(0);
-            }
+            assert!(!decoder.start_after_silence(301 * 288));
+            assert!(decoder.start_after_silence(preroll + missing));
             let mut complete = false;
-            for sample in wav[44..].chunks_exact(2) {
+            for sample in wav[44 + 2 * missing as usize..].chunks_exact(2) {
                 complete = decoder.push(i16::from_le_bytes([sample[0], sample[1]]));
             }
             assert!(complete);
             assert!(decoder.prepare() > 0);
             assert!(
                 core::iter::from_fn(|| decoder.next_message())
-                    .any(|m| { m.text == "CQ K1ABC FN42" && m.audio_hz.abs_diff(1500) <= 12 }),
-                "FT4 reference decode with {preroll} samples of preroll"
+                    .any(|m| { m.text == "CQ K1ABC FN42" && m.audio_hz.abs_diff(1500) <= 12 && m.snr_db.is_some() }),
+                "FT4 reference decode with {preroll} preroll samples and {missing} missing"
             );
         }
     }

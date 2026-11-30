@@ -22,12 +22,13 @@ pub enum Contact {
     Single(Point),
     Multiple,
     Invalid,
+    Expired,
     Pressed(Point),
 }
 
 impl Contact {
     pub const fn is_release(self) -> bool {
-        matches!(self, Self::Released | Self::Lifted(_))
+        matches!(self, Self::Released | Self::Lifted(_) | Self::Expired)
     }
 }
 
@@ -93,6 +94,7 @@ pub fn no_new_report(data: &[u8]) -> bool {
 
 const LOST_CONTACT_US: u64 = 350_000;
 const MULTITOUCH_REARM_US: u64 = 70_000;
+const RELEASE_CONFIRM_US: u64 = 80_000;
 
 /// Track an unambiguous single-finger gesture through lift.
 #[derive(Default)]
@@ -101,6 +103,7 @@ pub struct SingleTouch {
     ignored: u16,
     blocked_at: Option<u64>,
     rearm_at: u64,
+    release_candidate: Option<u64>,
 }
 
 impl SingleTouch {
@@ -111,6 +114,7 @@ impl SingleTouch {
     pub fn read(&mut self, data: &[u8], irq: bool, now: u64) -> Option<Contact> {
         let Some(slots) = slots(data) else { return None; };
         let active = slots.iter().filter(|slot| slot.event != Event::Up).count();
+        let previous_release = self.release_candidate.take();
         if self.blocked_at.is_some() {
             if active == 0 && (irq || !slots.is_empty()) {
                 self.blocked_at = None;
@@ -134,14 +138,6 @@ impl SingleTouch {
             }
             return None;
         }
-        if slots.is_empty() {
-            if irq {
-                self.ignored = 0;
-                return self.primary.take().map(|_| Contact::Released);
-            }
-            return None;
-        }
-
         for slot in slots.iter().filter(|slot| slot.event == Event::Up) {
             self.ignored &= !(1 << slot.id);
         }
@@ -158,6 +154,18 @@ impl SingleTouch {
                 // is only needed for sliders and may be absent at the edge.
                 return Some(up.point.map_or(Contact::Released, Contact::Lifted));
             }
+            if active == 0 {
+                // The controller can end a gesture with an empty report or
+                // retain only another slot's lift. Require two matching reads
+                // when there was no report interrupt to vouch for the change.
+                if irq || previous_release.is_some_and(|at| now.saturating_sub(at) <= RELEASE_CONFIRM_US) {
+                    self.primary = None;
+                    self.ignored = 0;
+                    return Some(Contact::Released);
+                }
+                self.release_candidate = Some(now);
+                return None;
+            }
             if let Some(contact) = contact {
                 let point = if irq && contact.event == Event::Move {
                     contact.point.unwrap()
@@ -167,7 +175,9 @@ impl SingleTouch {
                 self.primary = Some((id, point, now));
                 return Some(Contact::Single(point));
             }
-            if !irq {
+            if !irq || slots.iter().any(|slot| slot.event == Event::Move) {
+                // A report can briefly move the contact to another ID. Keep
+                // the captured button, without using that point for sliders.
                 return None;
             }
             // Losing the primary ID, without a lift, cancels its gesture.
@@ -179,6 +189,9 @@ impl SingleTouch {
         }
         if !irq {
             return None;
+        }
+        if slots.is_empty() {
+            self.ignored = 0;
         }
         let down = slots.iter().find(|slot| {
             slot.event == Event::Down && self.ignored & (1 << slot.id) == 0
@@ -200,7 +213,8 @@ impl SingleTouch {
             return None;
         }
         self.primary = None;
-        Some(Contact::Invalid)
+        self.release_candidate = None;
+        Some(Contact::Expired)
     }
 }
 
@@ -279,6 +293,11 @@ impl Tracker {
         contact: Contact,
         settings: crate::lionel::Settings,
     ) -> Option<crate::lionel::Settings> {
+        let contact = if contact == Contact::Expired {
+            if panel.recovers_unreported_lift() { Contact::Released } else { Contact::Invalid }
+        } else {
+            contact
+        };
         let fresh = if matches!(contact, Contact::Pressed(_)) {
             // A fresh report replaces any gesture whose lift was missed.
             panel.cancel();
@@ -287,6 +306,10 @@ impl Tracker {
             true
         } else {
             false
+        };
+        let contact = match contact {
+            Contact::Lifted(point) if point.x >= 640 || point.y >= 172 => Contact::Released,
+            other => other,
         };
         let lift = matches!(contact, Contact::Lifted(_));
         let contact = match contact {
@@ -313,7 +336,14 @@ impl Tracker {
                 };
                 let logical = captured
                     .and_then(|key| crate::lionel_portrait::audio_gesture(x, y, key))
-                    .or_else(|| crate::lionel_portrait::logical_in_mode(panel.screen, x, y, settings.mode));
+                    .or_else(|| crate::lionel_portrait::fm_rds_point(panel, x, y))
+                    .or_else(|| {
+                        if panel.is_dmr_view() && y >= 548 {
+                            crate::lionel_portrait::dmr_volume_point(x, y)
+                        } else {
+                            crate::lionel_portrait::logical_in_mode(panel.screen, x, y, settings.mode)
+                        }
+                    });
                 match logical {
                     Some((x, y)) => Contact::Single(Point { x, y }),
                     None => Contact::Single(Point {
@@ -342,7 +372,7 @@ impl Tracker {
             }
             Contact::Single(point) if !self.blocked && (fresh || self.last.is_some()) => {
                 if self.last.is_none() {
-                    panel.down_in_mode(point.x, point.y, settings.mode);
+                    panel.down_with_settings(point.x, point.y, &settings);
                 } else {
                     panel.move_to(point.x, point.y);
                 }
@@ -497,6 +527,43 @@ mod tests {
     }
 
     #[test]
+    fn lift_on_another_id_finishes_the_original_tap_once() {
+        use crate::lionel::Settings;
+        use crate::lionel_ui::{Panel, Screen};
+        let mut sensor = SingleTouch::default();
+        let mut panel = Panel::default();
+        let mut tracker = Tracker::default();
+        let settings = Settings::default();
+        let down = report(&[(0, 0, 451, 140)]);
+        tracker.update(&mut panel, sensor.read(&down, true, 0).unwrap(), settings);
+        let frame = panel.pressed_bounds();
+        assert!(frame.is_some());
+        // The controller briefly renumbers the point while the same finger
+        // moves over another button, then reports that slot as lifted.
+        assert_eq!(sensor.read(&report(&[(1, 2, 551, 140)]), true, 24_000), None);
+        assert_eq!(panel.pressed_bounds(), frame);
+        let lift = report(&[(1, 1, 551, 140)]);
+        tracker.update(&mut panel, sensor.read(&lift, true, 48_000).unwrap(), settings);
+        assert_eq!(panel.screen, Screen::Audio);
+        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(sensor.read(&lift, true, 56_000), None);
+    }
+
+    #[test]
+    fn only_confirmed_idle_polls_can_recover_a_missed_lift_interrupt() {
+        let mut sensor = SingleTouch::default();
+        let down = report(&[(0, 0, 451, 140)]);
+        let move_on_same_finger = report(&[(0, 2, 451, 140)]);
+        let idle = report(&[]);
+        assert!(matches!(sensor.read(&down, true, 0), Some(Contact::Pressed(_))));
+        assert_eq!(sensor.read(&idle, false, 24_000), None);
+        assert!(matches!(sensor.read(&move_on_same_finger, true, 40_000), Some(Contact::Single(_))));
+        assert_eq!(sensor.read(&idle, false, 64_000), None);
+        assert_eq!(sensor.read(&idle, false, 88_000), Some(Contact::Released));
+        assert_eq!(sensor.read(&idle, false, 112_000), None);
+    }
+
+    #[test]
     fn a_jump_inside_cw_leaves_the_pressed_choice_captured() {
         let mut panel = crate::lionel_ui::Panel::default();
         panel.screen = Screen::Mode;
@@ -606,7 +673,7 @@ mod tests {
             assert_eq!(reader.read(&reply, false, now), None);
             assert_eq!(reader.expire(now), None);
         }
-        assert_eq!(reader.expire(350_000), Some(Contact::Invalid));
+        assert_eq!(reader.expire(350_000), Some(Contact::Expired));
         assert_eq!(reader.read(&down, false, 360_000), None);
         assert_eq!(reader.read(&down, true, 400_000), Some(Contact::Pressed(point)));
         assert_eq!(reader.read(&report(&[]), false, 430_000), None);
@@ -647,6 +714,40 @@ mod tests {
         tracker.update(&mut panel, Contact::Single(outside), settings);
         tracker.update(&mut panel, Contact::Lifted(audio), settings);
         assert_eq!(panel.screen, Screen::Audio);
+    }
+
+    #[test]
+    fn portrait_decoder_back_accepts_a_tap_near_the_edge_and_release_drift() {
+        use crate::lionel::{Mode, Settings};
+        use crate::lionel_decoder::DecoderKind;
+        use crate::lionel_ui::Panel;
+
+        let settings = Settings { mode: Mode::Usb, ..Settings::default() };
+        for orientation in [1, 3] {
+            for (kind, parent) in [(DecoderKind::Ft8, Screen::Decoders),
+                (DecoderKind::Ft4, Screen::DecodersMore), (DecoderKind::Wspr, Screen::DecodersMore)]
+            {
+                let physical = |x, y| if orientation == 1 {
+                    Point { x: 639 - y, y: x }
+                } else {
+                    Point { x: y, y: 171 - x }
+                };
+                let mut panel = Panel::default();
+                panel.screen = Screen::DecoderHistory;
+                panel.orientation = orientation;
+                panel.decoder = Some(kind);
+                let mut tracker = Tracker::default();
+                // The mode heading is still outside the Back target.
+                tracker.update(&mut panel, Contact::Pressed(physical(66, 84)), settings);
+                tracker.update(&mut panel, Contact::Released, settings);
+                assert_eq!(panel.screen, Screen::DecoderHistory);
+                // A point reported just below the previous button is inside
+                // the new one, and a lift outside still ends this press.
+                tracker.update(&mut panel, Contact::Pressed(physical(66, 58)), settings);
+                tracker.update(&mut panel, Contact::Lifted(physical(67, 75)), settings);
+                assert_eq!(panel.screen, parent, "{kind:?}, orientation {orientation}");
+            }
+        }
     }
 
     #[test]

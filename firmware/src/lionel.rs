@@ -1,7 +1,12 @@
 //! Receiver settings and sample-rate profiles for the Lionel front panel.
 
 pub const MIN_FREQUENCY: u32 = 70_000;
-pub const MAX_FREQUENCY: u32 = 130_000_000;
+pub const MAX_FREQUENCY: u32 = 525_000_000;
+const EXTENDED_RF_START: u32 = 130_000_000;
+
+pub(crate) const fn extended_rf(frequency: u32) -> bool {
+    frequency > EXTENDED_RF_START
+}
 pub const WFM_TUNING_STEP: u32 = 100_000;
 /// Supported audio beat frequencies for CW reception, in hertz.
 pub const CW_PITCHES: [u16; 5] = [500, 600, 700, 850, 900];
@@ -318,6 +323,7 @@ pub const VOLUME_LEVELS: &[u8] = &[
     50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
 ];
 pub(crate) const AM_NFM_STEPS: [u32; 2] = [1_000, 10_000];
+pub(crate) const CW_STEPS: [u32; 3] = [10, 100, 1_000];
 pub fn volume_step(volume: u8, up: bool) -> u8 {
     if up {
         VOLUME_LEVELS.iter().copied().find(|&v| v > volume).unwrap_or(100)
@@ -446,7 +452,8 @@ impl Settings {
             frequency: self.frequency,
             bandwidth: profile.bandwidth,
             rate: profile.iq_rate,
-            flags: crate::EXPERIMENTAL_RF | crate::UNQUALIFIED_RATE,
+            flags: crate::EXPERIMENTAL_RF | crate::UNQUALIFIED_RATE
+                | if extended_rf(self.frequency) { crate::LIONEL_EXTENDED_RF } else { 0 },
         }
         .validate()
     }
@@ -533,10 +540,10 @@ impl Settings {
             return false;
         }
         if let Some(index) = self.mode.step_index() {
-            let allowed: &[u32] = if matches!(self.mode, Mode::Am | Mode::Nfm) {
-                &AM_NFM_STEPS
-            } else {
-                &[10, 100, 1_000, 10_000, 100_000]
+            let allowed: &[u32] = match self.mode {
+                Mode::Am | Mode::Nfm => &AM_NFM_STEPS,
+                Mode::Cw => &CW_STEPS,
+                _ => &[10, 100, 1_000, 10_000, 100_000],
             };
             if allowed.contains(&step) {
                 self.steps[index] = step;
@@ -607,10 +614,8 @@ impl Receiver {
     pub fn prepare(&mut self, settings: Settings) -> bool {
         if self.pending.is_some()
             || !(MIN_FREQUENCY..=MAX_FREQUENCY).contains(&settings.frequency)
-            || settings
-                .steps[..2]
-                .iter()
-                .any(|step| ![10, 100, 1_000, 10_000, 100_000].contains(step))
+            || ![10, 100, 1_000, 10_000, 100_000].contains(&settings.steps[0])
+            || !CW_STEPS.contains(&settings.steps[1])
             || settings.steps[2..].iter().any(|step| !AM_NFM_STEPS.contains(step))
             || ![50_000,100_000].contains(&settings.wfm_step)
             || settings.volume > 100
@@ -967,6 +972,12 @@ mod tests {
         assert_eq!(s.tuning_step(), 10_000);
         s.mode = Mode::Cw;
         assert!(s.set_tuning_step(100));
+        for invalid in [10_000, 100_000] {
+            assert!(!s.set_tuning_step(invalid));
+            let mut candidate = s;
+            candidate.steps[1] = invalid;
+            assert!(!Receiver::default().prepare(candidate));
+        }
         s.mode = Mode::Am;
         assert!(!s.set_tuning_step(100));
         assert!(s.set_tuning_step(10_000));
@@ -1005,11 +1016,13 @@ mod tests {
         assert_eq!(parse_mhz("14.200049"), Some(14_200_049));
         assert_eq!(parse_mhz("0.07"), Some(70_000));
         assert_eq!(parse_mhz("130"), Some(130_000_000));
+        assert_eq!(parse_mhz("174.050001"), Some(174_050_001));
+        assert_eq!(parse_mhz("525"), Some(MAX_FREQUENCY));
         for invalid in [
             "",
             ".1",
             "0.069999",
-            "130.000001",
+            "525.000001",
             "1.0000001",
             "1.2.3",
             "-1",

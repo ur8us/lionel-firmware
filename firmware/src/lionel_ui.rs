@@ -5,10 +5,11 @@ use embedded_graphics::{
     pixelcolor::{Rgb565, raw::RawU16},
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
-    text::Text,
+    text::{Alignment, Text},
 };
 
-use crate::lionel::{Mode, Settings, parse_mhz};
+use crate::lionel::{CW_STEPS, Mode, Settings, parse_mhz};
+use crate::lionel_decoder::MAX_HISTORY_LINE_BYTES;
 use crate::lionel_presets::{self, Preset};
 use core::fmt::Write;
 use heapless::String;
@@ -20,6 +21,17 @@ pub fn frequency_key_point(index:usize)->(u16,u16) {
     (128+(visual%6) as u16*85+35,(visual/6) as u16*86+40)
 }
 pub const PORTRAIT_FREQUENCY_KEYS: [usize; 12] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 10, 5];
+pub(crate) const TIME_LABELS: [&str; 6] = ["HOUR +", "MIN +", "SEC = 0", "HOUR -", "MIN -", ""];
+pub(crate) const PORTRAIT_TIME_ORDER: [usize; 5] = [3, 0, 4, 1, 2];
+pub(crate) const CW_STEP_LABELS: [&str; 6] = ["10 Hz", "100 Hz", "1 kHz", "", "", ""];
+
+pub(crate) fn decoder_page_button(kind: crate::lionel_decoder::DecoderKind, page: u8) -> &'static str {
+    if kind == crate::lionel_decoder::DecoderKind::Dmr {
+        if page == 0 { "SLOT 1" } else { "SLOT 2" }
+    } else {
+        "MORE"
+    }
+}
 pub(crate) const CW_PITCH_LABELS: [&str; 6] = ["500 Hz", "600 Hz", "700 Hz", "850 Hz", "900 Hz", ""];
 
 pub(crate) fn filter_mode_label(settings: &Settings) -> String<16> {
@@ -30,6 +42,10 @@ pub(crate) fn filter_mode_label(settings: &Settings) -> String<16> {
 }
 
 const PRESETS_PER_PAGE: usize = 4;
+const PRESET_PREV: u8 = PRESETS_PER_PAGE as u8 + 1;
+const PRESET_NEXT: u8 = PRESET_PREV + 1;
+pub(crate) const MORE_USB_DRIVE: u8 = 7;
+pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(feature = "basic-receiver")));
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
 
@@ -164,10 +180,23 @@ pub enum Screen {
     LfAntenna,
     FmAnalysis,
     RdsDetails,
-    DrmSpectrum,
-    DrmTestInfo,
-    StationDecoder,
+    Spectrum,
+    StationDecoder = 35,
     DecoderStations,
+    DecoderHistory,
+    DrmStations,
+    FmEnvelope,
+    FmSpectrum,
+    UsbDrive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UsbDriveStatus {
+    #[default]
+    Preparing,
+    Shared,
+    NoCard,
+    Ejected,
 }
 
 impl Screen {
@@ -187,6 +216,74 @@ pub struct DeviceInfo {
     pub psram_bytes: Option<u32>,
 }
 
+const MESSAGE_HISTORY_BYTES: usize = if cfg!(feature = "basic-receiver") { 1 } else { 1008 };
+
+#[derive(Default)]
+struct MessageHistory {
+    bytes: heapless::Deque<u8, MESSAGE_HISTORY_BYTES>,
+    count: usize,
+    // None follows the latest messages. Otherwise keep the reader's first row.
+    first: Option<usize>,
+}
+
+impl MessageHistory {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.count = 0;
+        self.first = None;
+    }
+
+    fn append(&mut self, text: &str) {
+        if text.len() > MAX_HISTORY_LINE_BYTES || text.len() >= MESSAGE_HISTORY_BYTES {
+            return;
+        }
+        while self.bytes.capacity() - self.bytes.len() <= text.len() {
+            while self.bytes.pop_front().is_some_and(|byte| byte != b'\n') {}
+            self.count -= 1;
+            self.first = self.first.map(|first| first.saturating_sub(1));
+        }
+        for byte in text.bytes().chain(core::iter::once(b'\n')) {
+            let _ = self.bytes.push_back(byte);
+        }
+        self.count += 1;
+    }
+
+    fn first_row(&self, rows: usize) -> usize {
+        let newest = self.count.saturating_sub(rows);
+        self.first.map_or(newest, |first| first.min(newest))
+    }
+
+    fn can_scroll(&self, down: bool, rows: usize) -> bool {
+        let first = self.first_row(rows);
+        if down { first + rows < self.count } else { first > 0 }
+    }
+
+    fn scroll(&mut self, down: bool, rows: usize) {
+        let first = self.first_row(rows);
+        if down {
+            self.first = (first + 1 < self.count.saturating_sub(rows)).then_some(first + 1);
+        } else if first > 0 {
+            self.first = Some(first - 1);
+        }
+    }
+
+    fn visible(&self, rows: usize) -> impl Iterator<Item = String<MAX_HISTORY_LINE_BYTES>> + '_ {
+        let mut bytes = self.bytes.iter().copied();
+        core::iter::from_fn(move || {
+            let mut line = heapless::Vec::new();
+            for byte in bytes.by_ref() {
+                if byte == b'\n' {
+                    return String::from_utf8(line).ok();
+                }
+                let _ = line.push(byte);
+            }
+            None
+        })
+        .skip(self.first_row(rows))
+        .take(rows)
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub screen: Screen,
@@ -194,22 +291,47 @@ pub struct Panel {
     pub decoder_text: String<96>,
     pub decoder_page: u8,
     pub decoder_page_count: u8,
+    pub decoder_cycle_percent: u8,
+    message_history: MessageHistory,
     preset_page: usize,
+    pub usb_drive_status: UsbDriveStatus,
     preset_request: Option<Preset>,
     preset_failed: bool,
     pub drm_available: bool,
     pub drm: crate::lionel_drm::Status,
     pub fm_report: Option<crate::lionel_analyzer::FmReport>,
-    pub(crate) fm_test: u8,
-    rds_from_fm: bool,
-    pub spectrum: Option<crate::lionel_analyzer::Spectrum>,
-    pub(crate) spectrum_e: bool,
-    pub scan_stage: crate::lionel_drm::ScanStage,
-    pub(crate) scan_service: usize,
+    pub fm_spectrum_view: crate::lionel_analyzer::FmSpectrumView,
+    pub fm_spectrum: Option<crate::lionel_analyzer::FmSpectrum>,
+    pub rds_quality: Option<crate::lionel_rds::Quality>,
+    pub fm_envelope: crate::lionel_analyzer::EnvelopeTrace,
+    pub rds_data: Option<crate::lionel_rds::Data>,
+    rds_back: Screen,
+    rds_af_pressed: Option<u32>,
+    rds_af_origin: Option<u32>,
+    pub(crate) rds_af_tuning: bool,
+    pub(crate) rds_af_failed: bool,
+    rds_af_request: Option<u32>,
+    pub spectrum: Option<crate::lionel_spectrum::Row>,
+    pub spectrum_waterfall: bool,
+    pub spectrum_zoom: u8,
+    pub spectrum_cursor: Option<u16>,
+    spectrum_center: Option<u32>,
+    pub spectrum_epoch: u32,
+    pub spectrum_row: u32,
     pub drm_service: Option<u8>,
     pub drm_channel: crate::lionel_drm::Channel,
     pub drm_page: u16,
     pub drm_offset: u16,
+    drm_station_band: crate::lionel_drm_schedule::Band,
+    drm_station_page: usize,
+    drm_station_request: Option<u32>,
+    drm_station_vhf: bool,
+    drm_station_failed: bool,
+    drm_station_busy: bool,
+    drm_station_return: bool,
+    drm_favorites_view: bool,
+    pub drm_favorite_entries: crate::lionel_drm::Favorites,
+    drm_favorites_changed: bool,
     pressed: Option<(Screen, u8)>,
     inside_pressed: bool,
     entry: String<10>,
@@ -217,6 +339,7 @@ pub struct Panel {
     save_result: Option<bool>,
     saved_settings: Option<Settings>,
     pub clock: Option<crate::lionel_rtc::Time>,
+    pub clock_weekday: Option<u8>,
     pub battery_mv: Option<u16>,
     pub device_info: DeviceInfo,
     pub charging: Option<bool>,
@@ -233,54 +356,89 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn update_station_scan(
-        &mut self,
-        stage: crate::lionel_drm::ScanStage,
-        status: crate::lionel_drm::Status,
-    ) -> bool {
-        use crate::lionel_drm::ScanStage;
-        let selection = self.drm.services.get(self.scan_service)
-            .and_then(|selected| status.services.iter().position(|service| {
-                match (selected.service_id, service.service_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => selected.id == service.id,
-                }
-            }));
-        let keep_previous = !self.drm.services.is_empty()
-            && (stage == ScanStage::Decoding || status.services.is_empty()
-                || stage == ScanStage::Partial
-                    && (status.services.len() < self.drm.services.len() || selection.is_none()));
-        let stage = if keep_previous && status.services.is_empty() && stage != ScanStage::Decoding {
-            ScanStage::NoNewInfo
-        } else {
-            stage
-        };
-        let changed = self.scan_stage != stage;
-        self.scan_stage = stage;
-        if keep_previous || self.drm == status {
-            return changed;
+    pub(crate) fn is_dmr_view(&self) -> bool {
+        self.screen == Screen::Decoder
+            && self.decoder == Some(crate::lionel_decoder::DecoderKind::Dmr)
+    }
+
+    fn has_playback_controls(&self) -> bool {
+        self.screen.has_playback_controls() || self.is_dmr_view() || self.is_fm_test_view()
+    }
+
+    pub(crate) fn is_fm_test_view(&self) -> bool {
+        matches!(self.screen, Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum)
+            || self.screen == Screen::RdsDetails && self.rds_back == Screen::FmAnalysis
+    }
+
+    pub(crate) fn is_rds_af_page(&self) -> bool {
+        self.screen == Screen::RdsDetails && self.decoder_page == crate::lionel_rds::AF_PAGE
+    }
+
+    pub(crate) fn rds_af_hz(&self, key: u8) -> Option<u32> {
+        if !self.is_rds_af_page() {
+            return None;
         }
-        self.scan_service = selection.unwrap_or(0);
-        self.drm = status;
-        true
+        self.rds_data?.alternate_frequencies().frequency(crate::lionel_analyzer_ui::af_slot(key)?)
+    }
+
+    // Only these taps can complete when the controller went quiet after
+    // reporting a clean single down. Ambiguous reports still cancel.
+    pub(crate) fn recovers_unreported_lift(&self) -> bool {
+        match self.captured_key() {
+            Some(crate::lionel_analyzer_ui::FM_ENVELOPE) if self.screen == Screen::FmAnalysis => true,
+            Some(_) if self.is_rds_af_page() => self.rds_af_pressed.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn rds_af_completed(&mut self, accepted: bool) {
+        self.rds_af_tuning = false;
+        self.rds_af_failed = !accepted;
+    }
+
+    pub fn take_rds_af(&mut self) -> Option<u32> {
+        self.rds_af_request.take()
+    }
+
+    fn reset_spectrum(&mut self, zoom: u8) {
+        self.spectrum_zoom = zoom;
+        self.spectrum_cursor = None;
+        self.spectrum_center = None;
+        self.spectrum_epoch = self.spectrum_epoch.wrapping_add(1);
+        self.spectrum = None;
+        self.decoder_text.clear();
+    }
+
+    pub fn spectrum_window(&self, dial: u32) -> crate::lionel_spectrum::Window {
+        crate::lionel_spectrum::Window::new(self.spectrum_center.unwrap_or(dial), self.spectrum_zoom)
+    }
+
+    pub(crate) fn spectrum_marker(&self, view: crate::lionel_spectrum::Window) -> Option<(u16, u32)> {
+        if let Some(column) = self.spectrum_cursor {
+            Some((column, view.frequency_at(usize::from(column))))
+        } else {
+            self.spectrum_center.map(|hz| (view.column(hz) as u16, hz))
+        }
+    }
+
+    pub fn spectrum_marker_column(&self, dial: u32) -> Option<u16> {
+        self.spectrum_marker(self.spectrum_window(dial)).map(|(column, _)| column)
+    }
+
+    fn zoom_spectrum(&mut self, zoom: u8, dial: u32) {
+        // Preserve the selected Hz across zooms, even when the new bin is wider.
+        let center = self.spectrum_marker(self.spectrum_window(dial)).map(|(_, hz)| hz);
+        self.reset_spectrum(zoom);
+        self.spectrum_center = center;
     }
 
     pub fn active_decoder(&self) -> Option<crate::lionel_decoder::DecoderKind> {
         use crate::lionel_decoder::DecoderKind;
         match self.screen {
-            Screen::Decoder | Screen::DecoderPresets | Screen::RdsDetails
+            Screen::Decoder | Screen::DecoderHistory | Screen::DecoderPresets | Screen::RdsDetails
             | Screen::StationDecoder | Screen::DecoderStations => self.decoder,
-            Screen::FmAnalysis => Some(DecoderKind::FmAnalysis),
-            Screen::DrmSpectrum => Some(if self.spectrum_e {
-                DecoderKind::DrmSpectrumE
-            } else {
-                DecoderKind::DrmSpectrumB
-            }),
-            Screen::DrmTestInfo => Some(if self.spectrum_e {
-                DecoderKind::DrmInfoE
-            } else {
-                DecoderKind::DrmInfoB
-            }),
+            Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum => Some(DecoderKind::FmAnalysis),
+            Screen::Spectrum => Some(DecoderKind::Spectrum),
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
                 self.decoder.or(Some(crate::lionel_decoder::DecoderKind::DrmHf))
             }
@@ -288,13 +446,17 @@ impl Panel {
         }
     }
 
-    fn open_rds_details(&mut self, from_fm: bool) {
+    fn open_rds_details(&mut self, back: Screen) {
         self.decoder = Some(crate::lionel_decoder::DecoderKind::Rds);
         self.decoder_page = 0;
         self.decoder_page_count = crate::lionel_rds::PAGE_COUNT;
         self.decoder_text.clear();
         let _ = self.decoder_text.push_str("SEARCHING RDS");
-        self.rds_from_fm = from_fm;
+        self.rds_back = back;
+        self.rds_data = None;
+        self.rds_quality = None;
+        self.rds_af_tuning = false;
+        self.rds_af_failed = false;
         self.screen = Screen::RdsDetails;
     }
 
@@ -312,15 +474,124 @@ impl Panel {
         self.decoder.map_or(&[], lionel_presets::for_decoder)
     }
 
+    pub fn decoder_preset_page(&self) -> usize {
+        self.preset_page
+    }
+
+    fn decoder_preset_pages(&self) -> usize {
+        self.decoder_presets().len().div_ceil(PRESETS_PER_PAGE)
+    }
+
+    fn preset_for_key(&self, key: u8) -> Option<Preset> {
+        let index = usize::from(key.checked_sub(1)?);
+        (index < PRESETS_PER_PAGE).then_some(())?;
+        self.decoder_presets().get(self.preset_page * PRESETS_PER_PAGE + index).copied()
+    }
+
+    fn preset_key_enabled(&self, key: u8) -> bool {
+        match key {
+            PRESET_PREV => self.preset_page > 0,
+            PRESET_NEXT => self.preset_page + 1 < self.decoder_preset_pages(),
+            _ => self.preset_for_key(key).is_some(),
+        }
+    }
+
     pub fn take_preset(&mut self) -> Option<Preset> {
         self.preset_request.take()
+    }
+
+    pub fn drm_station_view(&self) -> (crate::lionel_drm_schedule::Band, usize, bool, bool) {
+        (self.drm_station_band, self.drm_station_page, self.drm_station_failed, self.drm_favorites_view)
+    }
+
+    pub(crate) fn drm_favorite_index(&self, settings: &Settings) -> Option<usize> {
+        let vhf = self.decoder == Some(crate::lionel_decoder::DecoderKind::DrmVhf);
+        self.drm_favorite_entries.iter().position(|item| item.hz == settings.frequency && item.vhf == vhf)
+    }
+
+    fn drm_favorite_service(&self) -> Option<&crate::lionel_drm::Service> {
+        self.drm.services.iter().find(|service| Some(service.id) == self.drm.selected)
+            .or_else(|| self.drm.services.first())
+    }
+
+    pub(crate) fn can_edit_drm_favorite(&self, settings: &Settings) -> bool {
+        self.drm_favorite_index(settings).is_some() || self.drm_favorite_service().is_some()
+            && self.drm_favorite_entries.iter().any(|item| item.hz == 0)
+    }
+
+    pub(crate) fn drm_favorites_full(&self) -> bool {
+        self.drm_favorite_service().is_some() && self.drm_favorite_entries.iter().all(|item| item.hz != 0)
+    }
+
+    pub fn take_drm_favorites_changed(&mut self) -> bool {
+        core::mem::take(&mut self.drm_favorites_changed)
+    }
+
+    pub(crate) fn drm_favorites_pages(&self) -> usize {
+        self.drm_favorites().count().div_ceil(crate::lionel_drm_schedule::ROWS).max(1)
+    }
+
+    pub(crate) fn drm_favorites(&self) -> impl Iterator<Item = &crate::lionel_drm::Favorite> {
+        self.drm_favorite_entries.iter().filter(|item| item.hz != 0)
+    }
+
+    pub fn drm_schedule_time(&self) -> Option<(u16, Option<u8>)> {
+        let time = self.clock.filter(|time| time.valid)?;
+        Some((u16::from(time.hour) * 60 + u16::from(time.minute), self.clock_weekday))
+    }
+
+    pub fn take_drm_station(&mut self) -> Option<u32> {
+        let frequency = self.drm_station_request.take()?;
+        self.drm_station_busy = true;
+        Some(frequency)
+    }
+
+    pub fn drm_station_completed(&mut self, success: bool) {
+        self.drm_station_busy = false;
+        self.drm_station_failed = !success;
+        if success && self.screen == Screen::DrmStations {
+            self.open_drm(self.drm_station_vhf, true);
+        }
+    }
+
+    fn open_drm(&mut self, vhf: bool, return_to_stations: bool) {
+        use crate::lionel_decoder::DecoderKind;
+        self.decoder = Some(if vhf { DecoderKind::DrmVhf } else { DecoderKind::DrmHf });
+        self.drm = crate::lionel_drm::Status::default();
+        self.drm_service = None;
+        self.drm_channel = crate::lionel_drm::Channel::Mix;
+        self.drm_page = 0;
+        self.drm_offset = 0;
+        self.decoder_text.clear();
+        self.drm_station_return = return_to_stations;
+        self.screen = Screen::Drm;
     }
 
     pub fn preset_completed(&mut self, success: bool) {
         self.preset_failed = !success;
         if success {
-            self.screen = Screen::Decoder;
+            self.screen = self.decoder_screen();
         }
+    }
+
+    fn decoder_screen(&self) -> Screen {
+        if self.decoder.is_some_and(crate::lionel_decoder::DecoderKind::uses_message_history) {
+            Screen::DecoderHistory
+        } else {
+            Screen::Decoder
+        }
+    }
+
+    pub fn add_received_messages(&mut self, text: &str) {
+        if self.decoder.is_some_and(crate::lionel_decoder::DecoderKind::uses_message_history) {
+            for line in text.lines().filter(|line| !line.is_empty()) {
+                self.message_history.append(line);
+            }
+        }
+    }
+
+    pub fn clear_received_messages(&mut self) {
+        self.message_history.clear();
     }
 
     pub(crate) fn pressed_key(&self) -> Option<u8> {
@@ -412,16 +683,47 @@ impl Panel {
         if x >= 640 || y >= 172 {
             return None;
         }
-        if self.screen.has_playback_controls() && x < 128 {
+        if self.screen == Screen::DecoderHistory {
+            return history_key(false, x, y);
+        }
+        if self.screen == Screen::DrmStations && self.drm_station_busy {
+            return None;
+        }
+        if self.has_playback_controls() && x < 128 {
             return crate::lionel_drm::playback_control(false, x, y);
         }
+        if self.screen == Screen::Spectrum {
+            return crate::lionel_analyzer_ui::spectrum_key(self.spectrum_zoom, x, y);
+        }
         if x < 128 {
+            if self.screen == Screen::More && USB_DRIVE_SUPPORTED {
+                let point = Point::new(i32::from(x), i32::from(y));
+                return if more_usb_drive_bounds(false).contains(point) { Some(MORE_USB_DRIVE) }
+                    else { (y >= 105).then_some(0) };
+            }
             if self.screen==Screen::Frequency {
                 return if y<66 {Some(0)} else if y>=70 && self.entry_frequency().is_some() {Some(13)} else {None};
             }
             return Some(0);
         }
+        if self.screen == Screen::UsbDrive { return None; }
         if self.screen == Screen::DeviceInfo { return None; }
+        if self.screen == Screen::DrmStations {
+            let key = crate::lionel_drm_schedule::key(false, x, y)?;
+            if self.drm_favorites_view {
+                return (key != 5).then_some(key);
+            }
+            let enabled = match key {
+                1..=4 => self.drm_station_band.entries().nth(self.drm_station_page * crate::lionel_drm_schedule::ROWS + usize::from(key - 1)).is_some(),
+                6 => self.drm_station_page > 0,
+                7 => self.drm_station_page + 1 < self.drm_station_band.pages(),
+                _ => true,
+            };
+            return enabled.then_some(key);
+        }
+        if self.is_dmr_view() {
+            return (x >= 470 && y >= 86).then_some(6);
+        }
         if self.screen == Screen::StationDecoder {
             return station_selector_bounds(false)
                 .contains(Point::new(i32::from(x), i32::from(y))).then_some(STATION_SELECT_KEY);
@@ -432,20 +734,32 @@ impl Panel {
             return (0..stations.len()).find(|&index| station_option_bounds(false, index).contains(point))
                 .map(|index| index as u8 + 1);
         }
+        let position = Point::new(i32::from(x), i32::from(y));
+        if self.screen == Screen::DecoderPresets {
+            return decoder_preset_key(false, position).filter(|&key| self.preset_key_enabled(key));
+        }
         if self.screen == Screen::FmAnalysis {
-            return (x >= 470).then_some(if y < 86 { 3 } else { 6 });
+            return crate::lionel_analyzer_ui::fm_key(false, position);
         }
-        if self.screen == Screen::DrmSpectrum {
-            return (y <= 34 && x >= 272).then_some(match x {
-                272..=377 => 2,
-                378..=483 => 3,
-                _ => 4,
-            });
+        if self.screen == Screen::FmEnvelope {
+            return None;
         }
-        if self.screen == Screen::DrmTestInfo {
-            return (y >= 133 && x >= 486 && self.drm.services.len() > 1).then_some(3);
+        if self.screen == Screen::FmSpectrum {
+            return crate::lionel_analyzer_ui::fm_spectrum_key(position);
+        }
+        if self.screen == Screen::RdsDetails {
+            if self.is_rds_af_page() && let Some(key) = crate::lionel_analyzer_ui::af_key(false, position) {
+                return (!self.rds_af_tuning && self.rds_af_hz(key).is_some()).then_some(key);
+            }
+            return (self.decoder_page_count > 1 && crate::lionel_analyzer_ui::rds_more_bounds(false).contains(position)).then_some(6);
         }
         if matches!(self.screen, Screen::Drm | Screen::DrmServices) {
+            if self.screen == Screen::Drm
+                && crate::lionel_drm::favorite_button_bounds(false)
+                    .contains(Point::new(i32::from(x), i32::from(y)))
+            {
+                return Some(crate::lionel_drm::FAVORITE_KEY);
+            }
             let col = x.checked_sub(129)?;
             if col % 171 >= 169 {
                 return None;
@@ -489,7 +803,11 @@ impl Panel {
             return Some(1+HORIZONTAL_FREQUENCY_KEYS[visual] as u8);
         }
         let key = 1 + ((x - 128) / 171).min(2) as u8 + 3 * u8::from(y >= 86);
-        (self.screen != Screen::Decoders || key != 5).then_some(key)
+        match self.screen {
+            Screen::Step if usize::from(key) > CW_STEPS.len() => None,
+            Screen::Time if key == 6 => None,
+            _ => Some(key),
+        }
     }
 
     pub fn entry_frequency(&self) -> Option<u32> { parse_mhz(&self.entry) }
@@ -549,6 +867,34 @@ impl Panel {
     pub fn down_in_mode(&mut self, x: u16, y: u16, mode: Mode) {
         self.pressed = self.key_in_mode(x, y, mode).map(|key| (self.screen, key));
         self.inside_pressed = self.pressed.is_some();
+        self.update_spectrum_cursor(x);
+        self.rds_af_origin = None;
+        self.rds_af_pressed = self.captured_key().and_then(|key| (!self.rds_af_tuning).then(|| self.rds_af_hz(key)).flatten());
+    }
+
+    pub fn down_with_settings(&mut self, x: u16, y: u16, settings: &Settings) {
+        self.down_in_mode(x, y, settings.mode);
+        if self.rds_af_pressed.is_some() {
+            self.rds_af_origin = Some(settings.frequency);
+        }
+        let Some(key) = self.captured_key() else { return };
+        if self.screen == Screen::Drm && key == crate::lionel_drm::FAVORITE_KEY
+            && !self.can_edit_drm_favorite(settings)
+        {
+            self.cancel();
+        }
+        if self.screen == Screen::DrmStations && self.drm_favorites_view {
+            use crate::lionel_drm_schedule::ROWS;
+            let enabled = match key {
+                1..=4 => self.drm_favorites().nth(self.drm_station_page * ROWS + usize::from(key - 1)).is_some(),
+                6 => self.drm_station_page > 0,
+                7 => self.drm_station_page + 1 < self.drm_favorites_pages(),
+                _ => true,
+            };
+            if !enabled {
+                self.cancel();
+            }
+        }
     }
 
     fn key_in_mode(&self, x: u16, y: u16, mode: Mode) -> Option<u8> {
@@ -567,22 +913,44 @@ impl Panel {
 
     /// Buttons retain their frame through the gesture. Sliders use position.
     pub fn move_to(&mut self, x: u16, y: u16) {
+        self.update_spectrum_cursor(x);
         if self.slider_captured() {
             self.inside_pressed = self.captured_key() == self.key(x, y);
+        }
+    }
+
+    fn update_spectrum_cursor(&mut self, x: u16) {
+        use crate::lionel_analyzer_ui::{SPECTRUM_CURSOR, spectrum_column};
+        if self.screen == Screen::Spectrum && self.captured_key() == Some(SPECTRUM_CURSOR) {
+            self.spectrum_cursor = Some(spectrum_column(x));
         }
     }
 
     pub fn cancel(&mut self) {
         self.pressed = None;
         self.inside_pressed = false;
+        self.rds_af_pressed = None;
+        self.rds_af_origin = None;
     }
 
     /// Activate the captured button on lift. Only sliders use the lift position.
     pub fn up(&mut self, x: u16, y: u16, settings: Settings) -> Option<Settings> {
         self.inside_pressed = false;
         let slider = self.slider_captured();
+        let af_pressed = self.rds_af_pressed.take();
+        let af_origin = self.rds_af_origin.take();
         let (screen, key) = self.pressed.take()?;
         if screen != self.screen || slider && self.key(x, y) != Some(key) {
+            return None;
+        }
+        if let Some(hz) = af_pressed {
+            if settings.mode == Mode::Wfm && self.is_rds_af_page() && settings.frequency != hz
+                && af_origin.is_none_or(|origin| origin == settings.frequency)
+            {
+                self.rds_af_request = Some(hz);
+                self.rds_af_tuning = true;
+                self.rds_af_failed = false;
+            }
             return None;
         }
         let mut next = settings;
@@ -631,7 +999,7 @@ impl Panel {
                     if let Some(hz) = self.entry_frequency() { next.frequency = hz; self.screen = Screen::Home; }
                 }
             }
-        } else if screen.has_playback_controls() && crate::lionel_drm::is_volume_key(key) {
+        } else if self.has_playback_controls() && crate::lionel_drm::is_volume_key(key) {
             let up = key == crate::lionel_drm::VOLUME_UP;
             let volume = if settings.muted { 0 } else { settings.volume };
             next.volume = crate::lionel::volume_step(volume, up);
@@ -655,16 +1023,16 @@ impl Panel {
         } else if key == 0 {
             self.screen = match screen {
                 Screen::More => Screen::Home,
-                Screen::FmAnalysis | Screen::DrmSpectrum => Screen::More,
-                Screen::DrmTestInfo => Screen::DrmSpectrum,
+                Screen::FmAnalysis | Screen::Spectrum => Screen::More,
+                Screen::FmEnvelope | Screen::FmSpectrum => Screen::FmAnalysis,
                 Screen::RdsDetails => {
                     self.decoder = None;
-                    if self.rds_from_fm { Screen::FmAnalysis } else { Screen::More }
+                    self.rds_back
                 }
-                Screen::Settings | Screen::Decoders => Screen::More,
+                Screen::Settings | Screen::Decoders | Screen::UsbDrive => Screen::More,
                 Screen::DecodersMore => Screen::Decoders,
                 Screen::DecodersExtra => Screen::DecodersMore,
-                Screen::DecoderPresets => Screen::Decoder,
+                Screen::DecoderPresets => self.decoder_screen(),
                 Screen::DecoderStations => Screen::StationDecoder,
                 Screen::StationDecoder => {
                     self.decoder = None;
@@ -672,10 +1040,14 @@ impl Panel {
                 }
                 Screen::Drm => {
                     self.decoder = None;
-                    Screen::DecodersMore
+                    if self.drm_favorites_view {
+                        self.drm_station_page = self.drm_station_page.min(self.drm_favorites_pages() - 1);
+                    }
+                    if self.drm_station_return { Screen::DrmStations } else { Screen::DecodersMore }
                 }
+                Screen::DrmStations => Screen::More,
                 Screen::DrmServices | Screen::DrmJournaline => Screen::Drm,
-                Screen::Decoder => {
+                Screen::Decoder | Screen::DecoderHistory => {
                     let from_more = matches!(
                         self.decoder,
                         Some(
@@ -694,6 +1066,7 @@ impl Panel {
                         )
                     );
                     self.decoder = None;
+                    self.clear_received_messages();
                     if from_extra {
                         Screen::DecodersExtra
                     } else if from_more {
@@ -736,47 +1109,102 @@ impl Panel {
                     self.screen = Screen::Settings;
                 }
                 Screen::Step if settings.mode == Mode::Wfm => self.screen = Screen::Home,
-                Screen::Step if index < 5 => {
-                    next.set_tuning_step([10, 100, 1000, 10000, 100000][index]);
+                Screen::Step if index < CW_STEPS.len() => {
+                    next.set_tuning_step(CW_STEPS[index]);
                     self.screen = Screen::Home;
                 }
                 Screen::More => match index {
+                    _ if key == MORE_USB_DRIVE && USB_DRIVE_SUPPORTED => {
+                        self.usb_drive_status = UsbDriveStatus::Preparing;
+                        self.screen = Screen::UsbDrive;
+                    }
                     0 if cfg!(feature = "basic-receiver") => self.screen = Screen::Settings,
                     0 => self.screen = Screen::Decoders,
                     1 => self.screen = Screen::Settings,
                     2 if !cfg!(feature = "basic-receiver") => {
                         self.fm_report = None;
-                        self.fm_test = 0;
+                        self.decoder_text.clear();
                         self.screen = Screen::FmAnalysis;
                     }
-                    3 if !cfg!(feature = "basic-receiver") => self.open_rds_details(false),
-                    4 if self.drm_available => {
-                        self.spectrum = None;
-                        self.spectrum_e = settings.frequency >= 40_000_000;
-                        self.screen = Screen::DrmSpectrum;
+                    3 if !cfg!(feature = "basic-receiver") => self.open_rds_details(Screen::More),
+                    4 if !cfg!(feature = "basic-receiver") => {
+                        self.reset_spectrum(crate::lionel_spectrum::DEFAULT_ZOOM);
+                        self.spectrum_waterfall = false;
+                        self.screen = Screen::Spectrum;
+                    }
+                    5 if self.drm_available => {
+                        self.drm_station_failed = false;
+                        self.screen = Screen::DrmStations;
                     }
                     _ => {}
                 },
-                Screen::FmAnalysis if index == 2 => self.open_rds_details(true),
-                Screen::FmAnalysis if index == 5 => self.fm_test = (self.fm_test + 1) % 3,
-                Screen::DrmSpectrum if index == 1 || index == 2 && settings.frequency >= 40_000_000 => {
-                    if self.spectrum_e != (index == 2) {
-                        self.spectrum_e = index == 2;
-                        self.spectrum = None;
+                Screen::DrmStations => {
+                    self.drm_station_failed = false;
+                    use crate::lionel_drm_schedule::ROWS;
+                    let row = self.drm_station_page * ROWS + index;
+                    match key {
+                        1..=4 if self.drm_favorites_view => {
+                            let favorite = self.drm_favorites().nth(row).copied();
+                            if let Some(favorite) = favorite {
+                                self.drm_station_request = Some(favorite.hz);
+                                self.drm_station_vhf = favorite.vhf;
+                            }
+                        }
+                        1..=4 => {
+                            if let Some(station) = self.drm_station_band.entries().nth(row) {
+                                self.drm_station_request = Some(station.hz);
+                                self.drm_station_vhf = station.hz >= 40_000_000;
+                            }
+                        }
+                        5 => {
+                            self.drm_station_band = self.drm_station_band.next();
+                            self.drm_station_page = 0;
+                        }
+                        6 => self.drm_station_page = self.drm_station_page.saturating_sub(1),
+                        7 => {
+                            let pages = if self.drm_favorites_view {
+                                self.drm_favorites_pages()
+                            } else { self.drm_station_band.pages() };
+                            self.drm_station_page = (self.drm_station_page + 1).min(pages - 1);
+                        }
+                        8 => {
+                            self.drm_favorites_view = !self.drm_favorites_view;
+                            self.drm_station_page = 0;
+                        }
+                        _ => {}
                     }
                 }
-                Screen::DrmSpectrum if index == 3 => {
-                    self.scan_stage = Default::default();
-                    self.scan_service = 0;
-                    self.drm = Default::default();
-                    self.screen = Screen::DrmTestInfo;
+                Screen::FmAnalysis => match key {
+                    crate::lionel_analyzer_ui::FM_ENVELOPE => self.screen = Screen::FmEnvelope,
+                    crate::lionel_analyzer_ui::FM_RDS => self.open_rds_details(Screen::FmAnalysis),
+                    crate::lionel_analyzer_ui::FM_SPECTRUM => {
+                        self.fm_spectrum = None;
+                        self.fm_spectrum_view = Default::default();
+                        self.screen = Screen::FmSpectrum;
+                    }
+                    _ => {}
+                },
+                Screen::FmSpectrum => {
+                    if let Some(view) = crate::lionel_analyzer::FmSpectrumView::from_code(u32::from(key))
+                        && view != self.fm_spectrum_view
+                    {
+                        self.fm_spectrum_view = view;
+                        self.fm_spectrum = None;
+                    }
                 }
-                Screen::DrmTestInfo if index == 2 && self.drm.services.len() > 1 => {
-                    self.scan_service = (self.scan_service + 1) % self.drm.services.len();
-                }
+                Screen::Spectrum => match key {
+                    1 => self.spectrum_waterfall = !self.spectrum_waterfall,
+                    2 => self.zoom_spectrum(self.spectrum_zoom.saturating_sub(1), settings.frequency),
+                    3 => self.zoom_spectrum(
+                        (self.spectrum_zoom + 1).min(crate::lionel_spectrum::SPANS.len() as u8 - 1),
+                        settings.frequency,
+                    ),
+                    _ => {}
+                },
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
                 Screen::Decoders if index == 1 => self.open_station(crate::lionel_decoder::DecoderKind::Dcf77),
                 Screen::Decoders if index == 2 => self.open_station(crate::lionel_decoder::DecoderKind::Ddh47),
+                Screen::Decoders if index == 3 => self.open_rds_details(Screen::Decoders),
                 Screen::StationDecoder if key == STATION_SELECT_KEY => self.screen = Screen::DecoderStations,
                 Screen::DecoderStations => {
                     if let Some(station) = self.decoder.and_then(|kind| kind.station_choices().get(index)).copied() {
@@ -788,21 +1216,13 @@ impl Panel {
                     }
                 }
                 Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
-                Screen::DecodersMore if matches!(index, 2 | 4) && self.drm_available => {
-                    use crate::lionel_decoder::DecoderKind;
-                    self.decoder = Some(if index == 2 { DecoderKind::DrmHf } else { DecoderKind::DrmVhf });
-                    self.drm = crate::lionel_drm::Status::default();
-                    self.drm_service = None;
-                    self.drm_channel = crate::lionel_drm::Channel::Mix;
-                    self.drm_page = 0;
-                    self.drm_offset = 0;
-                    self.decoder_text.clear();
-                    self.screen = Screen::Drm;
+                Screen::DecodersMore if matches!(index, 3 | 4) && self.drm_available => {
+                    self.open_drm(index == 4, false);
                 }
                 Screen::Decoders | Screen::DecodersMore | Screen::DecodersExtra
                     if (screen == Screen::Decoders && index < 4)
                         || (screen == Screen::DecodersMore
-                            && (index < 2 || index == 3))
+                            && index < 3)
                         || (screen == Screen::DecodersExtra
                             && (index < 2 || cfg!(feature = "freedv") && index < 4)) =>
                 {
@@ -811,18 +1231,26 @@ impl Panel {
                     } else if screen == Screen::DecodersExtra {
                         index as u32 + crate::lionel_decoder::DecoderKind::Sitor as u32
                     } else {
-                        index as u32 + 6
+                        [
+                            crate::lionel_decoder::DecoderKind::Ft4,
+                            crate::lionel_decoder::DecoderKind::Wspr,
+                            crate::lionel_decoder::DecoderKind::Fst4w,
+                        ][index] as u32
                     };
                     self.decoder = crate::lionel_decoder::DecoderKind::from_code(code);
                     self.decoder_text.clear();
+                    self.clear_received_messages();
                     self.decoder_page = 0;
-                    self.decoder_page_count =
-                        if self.decoder == Some(crate::lionel_decoder::DecoderKind::Rds) {
-                            crate::lionel_rds::PAGE_COUNT
-                        } else {
-                            1
-                        };
+                    self.decoder_page_count = 1;
                     let _ = self.decoder_text.push_str("STARTING CORE");
+                    self.screen = self.decoder_screen();
+                }
+                Screen::Decoders if index == 4 => {
+                    self.decoder = Some(crate::lionel_decoder::DecoderKind::Dmr);
+                    self.decoder_page = 0;
+                    self.decoder_page_count = 2;
+                    self.decoder_text.clear();
+                    let _ = self.decoder_text.push_str("SEARCHING DMR");
                     self.screen = Screen::Decoder;
                 }
                 Screen::Decoder | Screen::RdsDetails if index == 5 && self.decoder_page_count > 1 => {
@@ -830,7 +1258,9 @@ impl Panel {
                     self.decoder_text.clear();
                     let _ = self.decoder_text.push_str("LOADING");
                 }
-                Screen::Decoder if index == 2 && !self.decoder_presets().is_empty() => {
+                Screen::Decoder | Screen::DecoderHistory
+                    if index == 2 && !self.decoder_presets().is_empty() =>
+                {
                     self.preset_failed = false;
                     self.preset_page = self
                         .decoder_presets()
@@ -840,22 +1270,27 @@ impl Panel {
                         .map_or(0, |(i, _)| i / PRESETS_PER_PAGE);
                     self.screen = Screen::DecoderPresets;
                 }
+                Screen::DecoderHistory if matches!(key, HISTORY_UP | HISTORY_DOWN) => {
+                    self.message_history.scroll(key == HISTORY_DOWN, history_rows(self.display_orientation() % 2 == 1));
+                }
                 Screen::DecoderPresets => {
                     self.preset_failed = false;
-                    match index {
-                        0..PRESETS_PER_PAGE => {
-                            self.preset_request = self
-                                .decoder_presets()
-                                .get(self.preset_page * PRESETS_PER_PAGE + index)
-                                .copied();
-                        }
-                        4 => self.preset_page = self.preset_page.saturating_sub(1),
-                        5 if (self.preset_page + 1) * PRESETS_PER_PAGE
-                            < self.decoder_presets().len() =>
-                        {
-                            self.preset_page += 1;
-                        }
-                        _ => {}
+                    match key {
+                        PRESET_PREV => self.preset_page = self.preset_page.saturating_sub(1),
+                        PRESET_NEXT if self.preset_key_enabled(key) => self.preset_page += 1,
+                        _ => self.preset_request = self.preset_for_key(key),
+                    }
+                }
+                Screen::Drm if key == crate::lionel_drm::FAVORITE_KEY => {
+                    if let Some(index) = self.drm_favorite_index(&settings) {
+                        self.drm_favorite_entries[index] = Default::default();
+                        self.drm_favorites_changed = true;
+                    } else if let Some(service) = self.drm_favorite_service()
+                        && let Some(index) = self.drm_favorite_entries.iter().position(|item| item.hz == 0)
+                    {
+                        let vhf = self.decoder == Some(crate::lionel_decoder::DecoderKind::DrmVhf);
+                        self.drm_favorite_entries[index] = crate::lionel_drm::Favorite::new(settings.frequency, vhf, &service.label);
+                        self.drm_favorites_changed = true;
                     }
                 }
                 Screen::Drm if index == 4 && self.drm.audio_services().count() > 1 => {
@@ -931,11 +1366,11 @@ impl Panel {
                 Screen::Time if index < 5 => {
                     self.time_action = Some(
                         [
-                            crate::lionel_rtc::Action::HourDown,
                             crate::lionel_rtc::Action::HourUp,
-                            crate::lionel_rtc::Action::MinuteDown,
                             crate::lionel_rtc::Action::MinuteUp,
                             crate::lionel_rtc::Action::ZeroSeconds,
+                            crate::lionel_rtc::Action::HourDown,
+                            crate::lionel_rtc::Action::MinuteDown,
                         ][index],
                     );
                 }
@@ -1041,10 +1476,96 @@ pub(crate) fn draw_decoder_text<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+fn dmr_identity(line: &str) -> Option<(&str, &str, bool)> {
+    let identity = line.strip_prefix("LAST ").unwrap_or(line);
+    let (tag, rest) = identity.split_once(' ')?;
+    if !matches!(tag, "SRC" | "TG" | "ID") {
+        return None;
+    }
+    let (id, name) = rest.split_once(' ').unwrap_or((rest, ""));
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((&line[..line.len() - rest.len() + id.len()], name, tag == "SRC"))
+}
+
+pub(crate) fn draw_dmr_text<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, value: &str, settings: &Settings, portrait: bool,
+) -> Result<(), D::Error> {
+    use embedded_graphics::mono_font::ascii::FONT_7X13;
+    let other = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    let short = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+    let x = if portrait { 10 } else { 145 };
+    let mut rows = value.lines();
+    if let Some(status) = rows.next() {
+        Text::new(status, Point::new(x, if portrait { 145 } else { 62 }), other).draw(target)?;
+    }
+    let mut y = if portrait { 165 } else { 67 };
+    for line in rows {
+        if let Some((id, name, source)) = dmr_identity(line) {
+            let color = if source {
+                ACCENT
+            } else if settings.theme == 4 {
+                Rgb565::new(1, 20, 22)
+            } else {
+                Rgb565::new(10, 47, 31)
+            };
+            if portrait {
+                for (label, ink) in [(id, Rgb565::WHITE), (name, color)] {
+                    let mut row = String::<40>::new();
+                    for word in label.split_whitespace() {
+                        if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > 10 {
+                            draw_medium_text(target, &row, Point::new(x, y), ink)?;
+                            y += 32;
+                            row.clear();
+                        }
+                        if !row.is_empty() { let _ = row.push(' '); }
+                        for ch in word.chars() {
+                            if row.chars().count() == 10 {
+                                draw_medium_text(target, &row, Point::new(x, y), ink)?;
+                                y += 32;
+                                row.clear();
+                            }
+                            let _ = row.push(ch);
+                        }
+                    }
+                    if !row.is_empty() {
+                        draw_medium_text(target, &row, Point::new(x, y), ink)?;
+                        y += 32;
+                    }
+                }
+                y += 8;
+            } else {
+                draw_medium_text(target, id, Point::new(x, y), Rgb565::WHITE)?;
+                if !name.is_empty() {
+                    let offset = 15 * (id.chars().count() as i32 + 1);
+                    if offset + 15 * name.chars().count() as i32 <= 320 {
+                        draw_medium_text(target, name, Point::new(x + offset, y), color)?;
+                    } else {
+                        Text::new(name, Point::new(x, y + 40),
+                            MonoTextStyle::new(&FONT_10X20, color)).draw(target)?;
+                    }
+                }
+                y += 44;
+            }
+        } else {
+            let tail = if portrait { Point::new(x, y + 16) } else { Point::new(x, 169) };
+            Text::new(line, tail, short).draw(target)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn draw_large_key<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, label: &str, origin: Point,
 ) -> Result<(), D::Error> {
     draw_scaled_text::<2, 1, _>(target, label, origin, Rgb565::WHITE)
+}
+
+pub(crate) fn draw_frequency_entry<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, entry: &str, origin: Point,
+) -> Result<(), D::Error> {
+    draw_scaled_text::<6, 5, _>(target, entry, origin, ACCENT)
 }
 
 /// 1.5× the standard 10×20 UI font, with deterministic 15×30 cells.
@@ -1597,7 +2118,7 @@ pub(crate) fn selected_index(screen: Screen, settings: &Settings) -> Option<usiz
             .filters()
             .iter()
             .position(|value| *value == settings.filter()),
-        Screen::Step => [10, 100, 1_000, 10_000, 100_000]
+        Screen::Step => CW_STEPS
             .iter()
             .position(|value| *value == settings.tuning_step()),
         Screen::Brightness => [35, 65, 100]
@@ -1671,6 +2192,50 @@ pub(crate) fn draw_device_info<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+pub(crate) fn decoder_preset_bounds(portrait: bool, key: u8) -> Option<Rectangle> {
+    let index = i32::from(key.checked_sub(1)?);
+    (key <= PRESET_NEXT).then(|| if portrait {
+        Rectangle::new(Point::new(5, 60 + index * 80), Size::new(162, 72))
+    } else {
+        Rectangle::new(Point::new(129 + index % 3 * 171, 1 + index / 3 * 86), Size::new(169, 84))
+    })
+}
+
+pub(crate) fn more_usb_drive_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(5, 540), Size::new(162, 72))
+    } else {
+        Rectangle::new(Point::new(1, 1), Size::new(126, 94))
+    }
+}
+
+pub(crate) fn draw_usb_drive<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, status: UsbDriveStatus, portrait: bool,
+) -> Result<(), D::Error> {
+    let (status, hint, portrait_hint) = match status {
+        UsbDriveStatus::Preparing => ("Preparing SD", "Reception paused", ["Reception", "paused"]),
+        UsbDriveStatus::Shared => ("SD card shared", "Eject on PC before Exit", ["Eject on PC", "before Exit"]),
+        UsbDriveStatus::NoCard => ("No SD card", "Insert card, then reopen", ["Insert card,", "then reopen"]),
+        UsbDriveStatus::Ejected => ("SD card ejected", "Exit to resume reception", ["Exit to resume", "reception"]),
+    };
+    let style = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    if portrait {
+        draw_menu_label(target, "USB DRIVE", Rectangle::new(Point::new(5, 80), Size::new(162, 82)), ACCENT)?;
+        for (label, y) in [(status, 210), (portrait_hint[0], 300), (portrait_hint[1], 326)] {
+            Text::with_alignment(label, Point::new(86, y), style, Alignment::Center).draw(target)?;
+        }
+    } else {
+        draw_medium_text(target, "USB DRIVE", Point::new(145, 12), ACCENT)?;
+        Text::new(status, Point::new(145, 77), style).draw(target)?;
+        Text::new(hint, Point::new(145, 117), style).draw(target)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decoder_preset_key(portrait: bool, point: Point) -> Option<u8> {
+    (1..=PRESET_NEXT).find(|&key| decoder_preset_bounds(portrait, key).unwrap().contains(point))
+}
+
 pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
@@ -1680,8 +2245,7 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     let Some(kind) = panel.decoder else {
         return Ok(());
     };
-    let presets = panel.decoder_presets();
-    let pages = presets.len().div_ceil(PRESETS_PER_PAGE);
+    let pages = panel.decoder_preset_pages();
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let accent = MonoTextStyle::new(&FONT_10X20, Rgb565::new(18, 60, 24));
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
@@ -1705,49 +2269,44 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     if panel.preset_failed {
         Text::new("TUNE FAILED", error_pos, text).draw(target)?;
     }
-    for index in 0..6 {
-        let preset = if index < PRESETS_PER_PAGE {
-            presets.get(panel.preset_page * PRESETS_PER_PAGE + index)
-        } else {
-            None
-        };
-        let label = match (index, preset) {
+    for key in 1..=PRESET_NEXT {
+        let preset = panel.preset_for_key(key);
+        let label = match (key, preset) {
             (_, Some(preset)) => preset.band,
-            (4, _) if panel.preset_page > 0 => "PREV",
-            (5, _) if panel.preset_page + 1 < pages => "NEXT",
+            (PRESET_PREV, _) if pages > 1 => "PREV",
+            (PRESET_NEXT, _) if pages > 1 => "NEXT",
             _ => continue,
         };
-        let (x, y, w, h) = if portrait {
-            (5, 60 + index as i32 * 80, 162, 72)
-        } else {
-            (
-                129 + (index % 3) as i32 * 171,
-                1 + (index / 3) as i32 * 86,
-                169,
-                84,
-            )
-        };
-        Rectangle::new(Point::new(x, y), Size::new(w, h))
-            .into_styled(fill)
-            .draw(target)?;
+        let bounds = decoder_preset_bounds(portrait, key).unwrap();
+        bounds.into_styled(fill).draw(target)?;
         if let Some(preset) = preset {
             let style = if settings.frequency == preset.hz && settings.mode == Mode::Usb {
                 accent
             } else {
                 text
             };
-            Text::new(label, Point::new(x + 7, y + 27), style).draw(target)?;
-            draw_decoder_frequency(target, preset.hz, Point::new(x + 7, y + 53), style)?;
+            Text::new(label, bounds.top_left + Point::new(7, 27), style).draw(target)?;
+            draw_decoder_frequency(target, preset.hz, bounds.top_left + Point::new(7, 53), style)?;
         } else {
-            Text::new(label, Point::new(x + 7, y + 44), text).draw(target)?;
+            let color = if panel.preset_key_enabled(key) { Rgb565::WHITE } else { DIM };
+            draw_menu_label(target, label, bounds, color)?;
         }
-        if portrait && panel.pressed_key() == Some(index as u8 + 1) {
-            Rectangle::new(Point::new(x + 1, y + 1), Size::new(w - 2, h - 2))
-                .into_styled(PrimitiveStyle::with_stroke(Rgb565::new(18, 60, 24), 2))
-                .draw(target)?;
+        if portrait {
+            crate::lionel_portrait::press_outline(target, panel, key, bounds)?;
         }
     }
     Ok(())
+}
+
+fn decoder_frequency_label(frequency: u32) -> String<16> {
+    let mut dial = String::new();
+    let _ = write!(dial, "{}.{:06}", frequency / 1_000_000, frequency % 1_000_000);
+    let min_len = dial.len() - 3;
+    while dial.len() > min_len && dial.ends_with('0') {
+        dial.pop();
+    }
+    let _ = dial.push_str(" MHz");
+    dial
 }
 
 pub(crate) fn draw_decoder_frequency<D: DrawTarget<Color = Rgb565>>(
@@ -1756,8 +2315,7 @@ pub(crate) fn draw_decoder_frequency<D: DrawTarget<Color = Rgb565>>(
     point: Point,
     style: MonoTextStyle<'_, Rgb565>,
 ) -> Result<(), D::Error> {
-    let mut dial = String::<16>::new();
-    let _ = write!(dial, "{} MHz", crate::lionel::frequency_label(frequency));
+    let dial = decoder_frequency_label(frequency);
     Text::new(&dial, point, style).draw(target)?;
     Ok(())
 }
@@ -1855,10 +2413,170 @@ pub(crate) fn draw_station_options<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+const HISTORY_SETTINGS: u8 = 3;
+const HISTORY_UP: u8 = 4;
+const HISTORY_DOWN: u8 = 5;
+const HISTORY_PORTRAIT_BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 62));
+
+const fn history_rows(portrait: bool) -> usize {
+    if portrait { 13 } else { 6 }
+}
+
+fn history_controls(portrait: bool) -> [(u8, Rectangle); 4] {
+    let rect = |x, y, w, h| Rectangle::new(Point::new(x, y), Size::new(w, h));
+    if portrait {
+        [
+            (0, HISTORY_PORTRAIT_BACK),
+            (HISTORY_SETTINGS, rect(5, 533, 162, 52)),
+            (HISTORY_UP, rect(5, 591, 78, 44)),
+            (HISTORY_DOWN, rect(89, 591, 78, 44)),
+        ]
+    } else {
+        [
+            (0, rect(1, 88, 126, 82)),
+            (HISTORY_SETTINGS, rect(1, 2, 126, 82)),
+            (HISTORY_UP, rect(580, 2, 58, 82)),
+            (HISTORY_DOWN, rect(580, 88, 58, 82)),
+        ]
+    }
+}
+
+fn history_key(portrait: bool, x: u16, y: u16) -> Option<u8> {
+    let point = Point::new(i32::from(x), i32::from(y));
+    // Back is the only control in this part of the screen. Include the
+    // narrow bezel-side margins and a little room below the visible button.
+    if portrait && x < 172 && i32::from(y) < HISTORY_PORTRAIT_BACK.top_left.y
+        + HISTORY_PORTRAIT_BACK.size.height as i32 + 4
+    {
+        return Some(0);
+    }
+    history_controls(portrait).into_iter()
+        .find_map(|(key, bounds)| bounds.contains(point).then_some(key))
+}
+
+pub(crate) fn portrait_history_point(x: u16, y: u16) -> Option<(u16, u16)> {
+    let key = history_key(true, x, y)?;
+    let point = history_controls(false).into_iter()
+        .find_map(|(control, bounds)| (control == key).then(|| bounds.center()))?;
+    Some((point.x as u16, point.y as u16))
+}
+
+fn decoder_cycle_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(9, 121), Size::new(154, 8))
+    } else {
+        Rectangle::new(Point::new(141, 27), Size::new(428, 8))
+    }
+}
+
+fn decoder_cycle_fill(bounds: Rectangle, percent: u8) -> u32 {
+    bounds.size.width * u32::from(percent.min(100)) / 100
+}
+
+/// Rows to repaint in the cached frame. Repaint the entire bar, including
+/// the track, before sending the frame to the panel.
+pub fn decoder_cycle_damage(panel: &Panel) -> core::ops::Range<usize> {
+    let portrait = panel.display_orientation() % 2 == 1;
+    let bounds = decoder_cycle_bounds(portrait);
+    if portrait {
+        let y = bounds.top_left.y as usize;
+        return y..y + bounds.size.height as usize;
+    }
+    let end = 640 - bounds.top_left.x as usize;
+    end - bounds.size.width as usize..end
+}
+
+pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    settings: &Settings,
+    portrait: bool,
+) -> Result<(), D::Error> {
+    use embedded_graphics::{mono_font::ascii::{FONT_6X12, FONT_7X13, FONT_8X13}, primitives::Triangle};
+
+    let rows = history_rows(portrait);
+    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
+    for (key, bounds) in history_controls(portrait) {
+        bounds.into_styled(fill).draw(target)?;
+        match key {
+            0 => draw_menu_label(target, "BACK", bounds, Rgb565::WHITE)?,
+            HISTORY_SETTINGS if !portrait => draw_medium_text(
+                target, "SETTINGS", bounds.top_left + Point::new(3, 26), Rgb565::WHITE,
+            )?,
+            HISTORY_SETTINGS => draw_menu_label(target, "SETTINGS", bounds, Rgb565::WHITE)?,
+            _ => {
+                let down = key == HISTORY_DOWN;
+                let color = if panel.message_history.can_scroll(down, rows) { Rgb565::WHITE } else { DIM };
+                let center = bounds.center();
+                let direction = if down { 1 } else { -1 };
+                Triangle::new(
+                    center + Point::new(0, 10 * direction),
+                    center + Point::new(-12, -7 * direction),
+                    center + Point::new(12, -7 * direction),
+                )
+                .into_styled(PrimitiveStyle::with_fill(color))
+                .draw(target)?;
+            }
+        }
+        if portrait {
+            crate::lionel_portrait::press_outline(target, panel, key, bounds)?;
+        }
+    }
+    let Some(kind) = panel.decoder else { return Ok(()) };
+    let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
+    let (heading, frequency, list) = if portrait {
+        (Point::new(9, 91), Point::new(9, 115), Point::new(9, 144))
+    } else {
+        (Point::new(141, 22), Point::new(219, 22), Point::new(141, 50))
+    };
+    Text::new(kind.name(), heading, title).draw(target)?;
+    draw_decoder_frequency(target, settings.frequency, frequency, title)?;
+    let bounds = decoder_cycle_bounds(portrait);
+    target.fill_solid(&bounds, DIM)?;
+    let width = decoder_cycle_fill(bounds, panel.decoder_cycle_percent);
+    if width != 0 {
+        target.fill_solid(&Rectangle::new(bounds.top_left, Size::new(width, bounds.size.height)), ACCENT)?;
+    }
+    if panel.message_history.count == 0 {
+        draw_decoder_text(target, &panel.decoder_text, list.x, list.y, if portrait { 15 } else { 43 }, 3)?;
+    }
+    for (row, line) in panel.message_history.visible(rows).enumerate() {
+        let origin = list + Point::new(0, row as i32 * if portrait { 30 } else { 23 });
+        let length = line.chars().count();
+        let (font, columns) = if portrait {
+            if (23..=26).contains(&length) || length > 44 {
+                (&FONT_6X12, 26)
+            } else {
+                (&FONT_7X13, 22)
+            }
+        } else if length <= 43 {
+            (&FONT_10X20, 43)
+        } else {
+            (&FONT_8X13, 53)
+        };
+        let style = MonoTextStyle::new(font, Rgb565::WHITE);
+        if portrait && let Some((limit, _)) = line.char_indices().nth(columns) {
+            // Prefer a word boundary that still leaves room for the second line.
+            let fits = |&at: &usize| at <= limit && line[at + 1..].chars().count() <= columns;
+            let split = line.strip_suffix(" dB").and_then(|report| report.rfind(' '))
+                .filter(fits)
+                .or_else(|| line[..limit].rfind(' ').filter(fits))
+                .unwrap_or(limit);
+            let (first, second) = line.split_at(split);
+            Text::new(first, origin, style).draw(target)?;
+            Text::new(second.trim_start(), origin + Point::new(0, 14), style).draw(target)?;
+        } else {
+            Text::new(&line, origin, style).draw(target)?;
+        }
+    }
+    Ok(())
+}
+
 fn draw_content<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
     settings: &Settings,
+    clip: &Rectangle,
 ) -> Result<(), D::Error> {
     let screen = panel.screen;
     if screen == Screen::Home {
@@ -1899,17 +2617,37 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     Rectangle::new(Point::zero(), Size::new(640, 172))
         .into_styled(background)
         .draw(target)?;
+    if screen == Screen::Spectrum {
+        return crate::lionel_analyzer_ui::draw_spectrum(target, panel, settings);
+    }
     if screen.is_drm_playback() {
         return crate::lionel_drm::draw(target, panel, settings, false);
     }
     if screen == Screen::StationDecoder {
         return draw_station_decoder(target, panel, settings, false);
     }
-    Rectangle::new(Point::new(1, 1), Size::new(126, 170))
-        .into_styled(button)
-        .draw(target)?;
-    draw_menu_label(target,if screen==Screen::Frequency {"CANCEL"} else {"BACK"},
-        Rectangle::new(Point::new(1,105),Size::new(126,65)),Rgb565::WHITE)?;
+    if screen == Screen::DecoderHistory {
+        return draw_message_history(target, panel, settings, false);
+    }
+    if panel.has_playback_controls() {
+        crate::lionel_drm::draw_playback_volume(target, panel, settings, false)?;
+    } else {
+        let back = Rectangle::new(Point::new(1, 105), Size::new(126, 65));
+        if screen == Screen::More && USB_DRIVE_SUPPORTED {
+            back.into_styled(button).draw(target)?;
+            let usb = more_usb_drive_bounds(false);
+            usb.into_styled(button).draw(target)?;
+            draw_menu_label(target, "USB DRIVE", usb, Rgb565::WHITE)?;
+        } else {
+            Rectangle::new(Point::new(1, 1), Size::new(126, 170)).into_styled(button).draw(target)?;
+        }
+        let label = match screen { Screen::Frequency => "CANCEL", Screen::UsbDrive => "EXIT", _ => "BACK" };
+        draw_menu_label(target, label, back, Rgb565::WHITE)?;
+    }
+    if screen == Screen::UsbDrive { return draw_usb_drive(target, panel.usb_drive_status, false); }
+    if screen == Screen::DrmStations {
+        return crate::lionel_drm_schedule::draw(target, panel, false);
+    }
     if screen == Screen::Settings || screen == Screen::SettingsMore {
         draw_menu_label(target,panel.save_label(*settings),Rectangle::new(Point::new(1,1),Size::new(126,84)),Rgb565::WHITE)?;
     }
@@ -1936,9 +2674,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Text::new("CANCEL",Point::new(15,40),text).draw(target)?;
         let enabled=panel.entry_frequency().is_some();
         Rectangle::new(Point::new(1,71),Size::new(126,100))
-            .into_styled(PrimitiveStyle::with_fill(if enabled {Rgb565::new(3,13,10)} else {Rgb565::new(6,12,6)})).draw(target)?;
+            .into_styled(if enabled { button } else { background }).draw(target)?;
         Text::new("ENTER",Point::new(15,93),MonoTextStyle::new(&FONT_10X20,if enabled {Rgb565::WHITE} else {Rgb565::new(16,32,16)})).draw(target)?;
-        Text::new(&panel.entry,Point::new(12,125),text).draw(target)?;
+        draw_frequency_entry(target, &panel.entry, Point::new(4, 102))?;
         Text::new("MHz",Point::new(15,157),text).draw(target)?;
         for (visual,index) in HORIZONTAL_FREQUENCY_KEYS.into_iter().enumerate() {
             let x=128+(visual%6) as i32*85;let y=(visual/6) as i32*86;
@@ -1950,18 +2688,25 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::FmAnalysis {
         return crate::lionel_analyzer_ui::draw_fm(target, panel, settings, false);
     }
-    if screen == Screen::DrmSpectrum {
-        return crate::lionel_analyzer_ui::draw_spectrum(target, panel, settings);
+    if screen == Screen::FmEnvelope {
+        return crate::lionel_analyzer_ui::draw_envelope(target, panel, clip);
     }
-    if screen == Screen::DrmTestInfo {
-        return crate::lionel_analyzer_ui::draw_drm_test_info(target, panel, settings);
+    if screen == Screen::FmSpectrum {
+        return crate::lionel_analyzer_ui::draw_fm_spectrum(target, panel, clip);
     }
-    if matches!(screen, Screen::Decoder | Screen::RdsDetails) {
+    if screen == Screen::RdsDetails {
+        return crate::lionel_analyzer_ui::draw_rds_details(target, panel, settings, false);
+    }
+    if screen == Screen::Decoder {
         if let Some(kind) = panel.decoder {
             Text::new(kind.name(), Point::new(145, 40), text).draw(target)?;
-            draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
+            if kind == crate::lionel_decoder::DecoderKind::Dmr {
+                draw_dmr_text(target, &panel.decoder_text, settings, false)?;
+            } else {
+                draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
+            }
             let presets = !panel.decoder_presets().is_empty();
-            if presets {
+            if presets || kind == crate::lionel_decoder::DecoderKind::Dmr {
                 draw_decoder_frequency(target, settings.frequency, Point::new(300, 40), text)?;
             }
             if presets {
@@ -1974,7 +2719,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
                 Rectangle::new(Point::new(470, 88), Size::new(168, 82))
                     .into_styled(button)
                     .draw(target)?;
-                Text::new("MORE", Point::new(490, 135), text).draw(target)?;
+                Text::new(decoder_page_button(kind, panel.decoder_page), Point::new(490, 135), text).draw(target)?;
             }
         }
         return Ok(());
@@ -1982,13 +2727,14 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     let labels = match screen {
         Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
         Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            if panel.drm_available { "DRM TEST" } else { "" }, ""],
-        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "", "MORE"],
+            "SPECTRUM",
+            if panel.drm_available { "DRM STATIONS" } else { "" }],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE"],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
-            if panel.drm_available { "DRM B" } else { "" },
             "FST4W-120",
+            if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
@@ -2008,10 +2754,11 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             "",
             "",
         ],
-        Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => unreachable!(),
+        Screen::Drm | Screen::DrmServices | Screen::DrmJournaline | Screen::DrmStations => unreachable!(),
         Screen::Decoder => unreachable!(),
-        Screen::FmAnalysis | Screen::RdsDetails | Screen::DrmSpectrum | Screen::DrmTestInfo => unreachable!(),
+        Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum | Screen::RdsDetails | Screen::Spectrum => unreachable!(),
         Screen::DecoderPresets => unreachable!(),
+        Screen::UsbDrive => unreachable!(),
         Screen::Mode => ["LSB", "USB", "CW", settings.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match settings.mode {
             Mode::Lsb | Mode::Usb => ["1800 Hz", "2400 Hz", "3000 Hz", "", "", ""],
@@ -2020,7 +2767,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             Mode::Nfm => ["2200 Hz", "2700 Hz", "3000 Hz", "", "", ""],
             Mode::Wfm => ["8 kHz", "12 kHz", "15 kHz", "", "", ""],
         },
-        Screen::Step => ["10 Hz", "100 Hz", "1 kHz", "10 kHz", "100 kHz", ""],
+        Screen::Step => CW_STEP_LABELS,
         Screen::Audio => unreachable!(),
         Screen::Settings => [
             "FILTER",
@@ -2045,13 +2792,13 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::Deemphasis => ["50 us", "75 us", "", "", "", ""],
         Screen::Rotation => ["0 DEG", "90 DEG", "180 DEG", "270 DEG", "AUTO", ""],
         Screen::Theme => ["AURORA", "AMBER NIGHT", "OCEAN", "RUBY", "DAYLIGHT", ""],
-        Screen::Time => ["HOUR -", "HOUR +", "MIN -", "MIN +", "SEC = 0", ""],
+        Screen::Time => TIME_LABELS,
         Screen::CwPitch => CW_PITCH_LABELS,
         Screen::Squelch => unreachable!(),
         Screen::Frequency => unreachable!(),
         Screen::Home => unreachable!(),
         Screen::Splash => unreachable!(),
-        Screen::StationDecoder | Screen::DecoderStations => unreachable!(),
+        Screen::StationDecoder | Screen::DecoderStations | Screen::DecoderHistory => unreachable!(),
     };
     let highlighted = panel.highlighted_choice(settings, &labels);
     for (index, label) in labels.into_iter().enumerate() {
@@ -2078,7 +2825,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         } else {
             let _ = label.push_str("--:--:--");
         }
-        draw_medium_text(target,&label,Point::new(480,128),Rgb565::WHITE)?;
+        draw_menu_label(target, &label, Rectangle::new(Point::new(471, 87), Size::new(169, 84)), Rgb565::WHITE)?;
     }
     Ok(())
 }
@@ -2108,9 +2855,18 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     panel: &Panel,
     settings: &Settings,
 ) -> Result<(), D::Error> {
+    let clip = target.bounding_box();
+    draw_clipped(target, panel, settings, &clip)
+}
+
+pub(crate) fn draw_clipped<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    settings: &Settings,
+    clip: &Rectangle,
+) -> Result<(), D::Error> {
     if panel.screen == Screen::Splash {
-        let clip = target.bounding_box();
-        return draw_splash(target, &clip);
+        return draw_splash(target, clip);
     }
     let target = &mut ThemeTarget::new(target, settings.theme);
     if panel.display_orientation() % 2 == 1 {
@@ -2123,7 +2879,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             panel.ready,
         );
     }
-    draw_content(target, panel, settings)?;
+    draw_content(target, panel, settings, clip)?;
     let show_press_outline = if panel.is_choice_screen() {
         panel.pressed_key() == Some(0) // Back is separate from the choices.
     } else {
@@ -2146,7 +2902,7 @@ impl Panel {
     pub fn display_orientation(&self) -> u8 {
         match self.screen {
             Screen::Splash => 2,
-            Screen::DrmSpectrum | Screen::DrmTestInfo => self.orientation & 2,
+            Screen::Spectrum | Screen::FmEnvelope | Screen::FmSpectrum => self.orientation & 2,
             _ => self.orientation.min(3),
         }
     }
@@ -2159,10 +2915,43 @@ impl Panel {
         let Some((screen, key)) = self.pressed.filter(|(screen, _)| *screen == self.screen) else {
             return None;
         };
-        if screen.has_playback_controls()
+        if screen == Screen::Spectrum {
+            return crate::lionel_analyzer_ui::spectrum_bounds(key);
+        }
+        if screen == Screen::DecoderHistory {
+            return history_controls(false).into_iter()
+                .find_map(|(control, bounds)| (control == key).then_some(bounds));
+        }
+        if screen == Screen::DecoderPresets && key != 0 {
+            return decoder_preset_bounds(false, key);
+        }
+        if screen == Screen::More && USB_DRIVE_SUPPORTED {
+            if key == MORE_USB_DRIVE { return Some(more_usb_drive_bounds(false)); }
+            if key == 0 { return Some(Rectangle::new(Point::new(1, 105), Size::new(126, 65))); }
+        }
+        if screen == Screen::DrmStations && key != 0 {
+            return crate::lionel_drm_schedule::bounds(false, key);
+        }
+        if screen == Screen::Drm && key == crate::lionel_drm::FAVORITE_KEY {
+            return Some(crate::lionel_drm::favorite_button_bounds(false));
+        }
+        if self.has_playback_controls()
             && let Some(bounds) = crate::lionel_drm::playback_control_bounds(false, key)
         {
             return Some(bounds);
+        }
+        if screen == Screen::FmAnalysis {
+            return crate::lionel_analyzer_ui::fm_bounds(false, key);
+        }
+        if screen == Screen::FmSpectrum {
+            return crate::lionel_analyzer_ui::fm_spectrum_bounds(key);
+        }
+        if screen == Screen::RdsDetails && key != 0 {
+            return if key == 6 {
+                Some(crate::lionel_analyzer_ui::rds_more_bounds(false))
+            } else {
+                crate::lionel_analyzer_ui::af_bounds(false, key)
+            };
         }
         if screen == Screen::StationDecoder && key == STATION_SELECT_KEY {
             return Some(station_selector_bounds(false));
@@ -2195,14 +2984,6 @@ impl Panel {
                 }
                 _ => return None,
             }
-        } else if screen == Screen::DrmSpectrum && matches!(key, 2 | 3 | 4) {
-            match key {
-                2 => (272, 0, 106, 35),
-                3 => (378, 0, 106, 35),
-                _ => (484, 0, 156, 35),
-            }
-        } else if screen == Screen::DrmTestInfo && key == 3 {
-            (486, 133, 154, 39)
         } else if screen == Screen::Drm && (4..=6).contains(&key) {
             (129 + i32::from(key - 4) * 171, 123, 169, 47)
         } else if screen == Screen::DrmServices && key != 0 {
@@ -2231,56 +3012,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn station_info_keeps_profile_and_paging_across_automatic_scans() {
-        use crate::lionel_decoder::DecoderKind;
-        use crate::lionel_drm::{ScanStage, Service, Status};
-        let mut panel = Panel::default();
-        panel.screen = Screen::More;
-        panel.orientation = 1;
-        panel.drm_available = true;
-        let settings = Settings { frequency: 99_100_000, ..Settings::default() };
-        let tap = |p: &mut Panel, x, y| {
-            p.down(x, y);
-            p.up(x, y, settings);
+    fn decoder_frequencies_keep_significant_digits_without_padding() {
+        assert_eq!(super::decoder_frequency_label(3_573_000), "3.573 MHz");
+        assert_eq!(super::decoder_frequency_label(77_500), "0.0775 MHz");
+        assert_eq!(super::decoder_frequency_label(14_200_001), "14.200001 MHz");
+        assert_eq!(super::decoder_frequency_label(130_000_000), "130.000 MHz");
+    }
+
+    #[test]
+    fn spectrum_controls_cover_every_zoom_and_keep_landscape() {
+        let settings = Settings::default();
+        let mut panel = Panel { screen: Screen::More, orientation: 3, ..Panel::default() };
+        let tap = |panel: &mut Panel, x, y| {
+            panel.down(x, y);
+            assert!(panel.up(x, y, settings).is_none());
         };
         tap(&mut panel, 350, 130);
-        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
-        assert_eq!(panel.display_orientation(), 0);
-        tap(&mut panel, 550, 17);
-        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoE));
-        assert_eq!(panel.display_orientation(), 0);
-        assert_eq!(panel.key(414, 151), None);
-        assert_eq!(panel.key(550, 151), None);
-        let mut status = Status { carriers: Some(213), ..Status::default() };
-        for id in [1, 2] {
-            status.services.push(Service {
-                id, service_id: Some(u32::from(id)), ..Service::default()
-            }).unwrap();
+        assert_eq!(panel.active_decoder(), Some(crate::lionel_decoder::DecoderKind::Spectrum));
+        assert_eq!(panel.display_orientation(), 2);
+        let epoch = panel.spectrum_epoch;
+        for (x, y) in [(64, 80), (34, 54), (34, 111), (95, 54), (95, 111)] {
+            assert_eq!(panel.key(x, y), None);
+            tap(&mut panel, x, y);
         }
-        panel.update_station_scan(ScanStage::Complete, status.clone());
-        tap(&mut panel, 550, 151);
-        assert_eq!(panel.scan_service, 1);
-        panel.update_station_scan(ScanStage::Decoding, Status::default());
-        assert_eq!(panel.drm.carriers, Some(213));
-        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
-        let mut partial = status.clone();
-        partial.services.pop();
-        panel.update_station_scan(ScanStage::Partial, partial);
-        assert_eq!(panel.drm.services.len(), 2);
-        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
-        panel.update_station_scan(ScanStage::Complete, Status::default());
-        assert_eq!(panel.scan_stage, ScanStage::NoNewInfo);
-        status.services.swap(0, 1);
-        panel.update_station_scan(ScanStage::Complete, status);
-        assert_eq!(panel.scan_service, 0);
-        assert_eq!(panel.drm.services[panel.scan_service].id, 2);
-        tap(&mut panel, 60, 100);
-        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumE));
-        tap(&mut panel, 320, 17);
-        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmSpectrumB));
-        tap(&mut panel, 550, 17);
-        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmInfoB));
-        assert!(panel.drm.services.is_empty());
+        assert_eq!(panel.spectrum_epoch, epoch);
+        for _ in 0..17 { tap(&mut panel, 35, 80); }
+        assert_eq!(panel.spectrum_zoom, 0);
+        assert_ne!(panel.spectrum_epoch, epoch);
+        for _ in 0..17 { tap(&mut panel, 95, 80); }
+        assert_eq!(panel.spectrum_zoom, 16);
+        let mut frame = crate::lionel_display::Frame::new();
+        frame.set_orientation(2);
+        draw(&mut frame, &panel, &settings).unwrap();
+        let pixels = frame.pixels().to_vec();
+        let offset = |x: usize, y: usize| (x * 172 + 171 - y) * 2;
+        let margin = offset(2, 2);
+        for (x, y) in [(64, 80), (34, 54), (34, 111)] {
+            let i = offset(x, y);
+            assert_eq!(pixels[i..i + 2], pixels[margin..margin + 2]);
+        }
+        tap(&mut panel, 65, 35);
+        assert!(panel.spectrum_waterfall);
+        draw(&mut frame, &panel, &settings).unwrap();
+        for x in 143..460 {
+            let start = offset(x, 24);
+            let end = offset(x, 0) + 2;
+            assert_eq!(&frame.pixels()[start..end], &pixels[start..end]);
+        }
+        tap(&mut panel, 65, 35);
+        assert!(!panel.spectrum_waterfall);
+        tap(&mut panel, 60, 135);
+        assert_eq!(panel.screen, Screen::More);
+        assert_eq!(panel.display_orientation(), 3);
+    }
+
+    #[test]
+    fn spectrum_drag_reads_bins_without_retuning_or_activating_buttons() {
+        use crate::{
+            lionel_spectrum::Window,
+            lionel_touch::{Contact, Point as TouchPoint, Tracker},
+        };
+        let settings = Settings { frequency: 14_074_000, ..Settings::default() };
+        let window = Window::new(settings.frequency, 0);
+        for orientation in [0, 2] {
+            let mut panel = Panel { screen: Screen::Spectrum, orientation, ..Panel::default() };
+            let mut tracker = Tracker::default();
+            let position = |x, y| {
+                let (x, y) = if orientation == 2 { (639 - x, 171 - y) } else { (x, y) };
+                TouchPoint { x, y }
+            };
+            let updates = [
+                (Contact::Pressed(position(143, 50)), 0, 14_073_760),
+                (Contact::Single(position(383, 60)), 240, 14_074_000),
+                (Contact::Single(position(639, 75)), 479, 14_074_239),
+                (Contact::Lifted(position(60, 135)), 479, 14_074_239),
+            ];
+            for (contact, column, frequency) in updates {
+                assert!(tracker.update(&mut panel, contact, settings).is_none());
+                assert_eq!(panel.spectrum_cursor, Some(column));
+                assert_eq!(window.frequency_at(usize::from(column)), frequency);
+            }
+            assert_eq!(panel.screen, Screen::Spectrum);
+            assert!(!panel.spectrum_waterfall);
+            assert!(tracker.update(&mut panel, Contact::Pressed(position(60, 28)), settings).is_none());
+            assert!(tracker.update(&mut panel, Contact::Released, settings).is_none());
+            assert!(panel.spectrum_waterfall);
+            assert_eq!(panel.spectrum_cursor, Some(479));
+            assert!(tracker.update(&mut panel, Contact::Pressed(position(95, 80)), settings).is_none());
+            assert!(tracker.update(&mut panel, Contact::Released, settings).is_none());
+            let view = panel.spectrum_window(settings.frequency);
+            assert_eq!(panel.spectrum_marker(view), Some((240, 14_074_239)));
+        }
+    }
+
+    #[test]
+    fn spectrum_zoom_keeps_the_exact_marker_and_respects_the_tuning_limits() {
+        use crate::lionel::{MAX_FREQUENCY, MIN_FREQUENCY};
+        use crate::lionel_spectrum::{COLUMNS, DEFAULT_ZOOM, SPANS};
+
+        for (dial, x) in [(14_074_000, 472), (MIN_FREQUENCY, 143), (MAX_FREQUENCY, 622)] {
+            let settings = Settings { frequency: dial, ..Settings::default() };
+            let mut panel = Panel { screen: Screen::Spectrum, spectrum_zoom: DEFAULT_ZOOM, ..Panel::default() };
+            let tap = |panel: &mut Panel, x, y| {
+                panel.down(x, y);
+                assert!(panel.up(x, y, settings).is_none());
+            };
+            tap(&mut panel, 35, 82);
+            let start = panel.spectrum_window(dial);
+            assert_eq!(start, crate::lionel_spectrum::Window::new(dial, DEFAULT_ZOOM - 1));
+            tap(&mut panel, x, 60);
+            let (_, hz) = panel.spectrum_marker(start).unwrap();
+            for (key_x, step) in [(35, -1), (95, 1), (60, 0), (95, 1), (95, 1), (35, -1)] {
+                let zoom = (i32::from(panel.spectrum_zoom) + step) as u8;
+                let selection = panel.spectrum_epoch;
+                tap(&mut panel, key_x, if step == 0 { 28 } else { 82 });
+                assert_eq!(panel.spectrum_zoom, zoom);
+                assert_eq!(panel.spectrum_epoch != selection, step != 0);
+                let view = panel.spectrum_window(dial);
+                assert_eq!(view.span, SPANS[usize::from(zoom)]);
+                assert_eq!(view.low, hz.saturating_sub(view.span / 2).clamp(MIN_FREQUENCY, MAX_FREQUENCY - view.span));
+                let (column, marker_hz) = panel.spectrum_marker(view).unwrap();
+                assert_eq!(marker_hz, hz);
+                assert!(usize::from(column) < COLUMNS);
+                if dial > MIN_FREQUENCY && dial < MAX_FREQUENCY { assert_eq!(usize::from(column), COLUMNS / 2); }
+            }
+            // A new touch selects a frequency within the already recentered view.
+            let view = panel.spectrum_window(dial);
+            tap(&mut panel, 383, 80);
+            let selected = view.frequency_at(COLUMNS / 2);
+            tap(&mut panel, 35, 82);
+            assert_eq!(panel.spectrum_marker(panel.spectrum_window(dial)).unwrap().1, selected);
+        }
     }
 
     fn key_character(panel:&mut Panel, settings:Settings, ch:u8)->Option<Settings> {
@@ -2334,21 +3196,21 @@ mod tests {
     #[test]
     fn keypad_accepts_whole_hz_only_and_keeps_invalid_full_entries_editable() {
         let settings=Settings::default();
-        for (text,expected) in [("14.200049",14_200_049),("0.070000",70_000),("130.000000",130_000_000)] {
+        for (text,expected) in [("14.200049",14_200_049),("0.070000",70_000),("525.000000",525_000_000)] {
             let mut panel=Panel::default(); panel.screen=Screen::Frequency;
             let mut result=None;
             for ch in text.bytes() { result=key_character(&mut panel,settings,ch).or(result); }
             assert_eq!(result.unwrap().frequency,expected); assert_eq!(panel.screen,Screen::Home);
         }
         let mut panel=Panel::default(); panel.screen=Screen::Frequency;
-        for ch in b"130.000001" { assert!(key_character(&mut panel,settings,*ch).is_none()); }
+        for ch in b"525.000001" { assert!(key_character(&mut panel,settings,*ch).is_none()); }
         assert!(panel.entry_frequency().is_none());
         let before=panel.entry.clone();
         key_character(&mut panel,settings,b'7'); assert_eq!(panel.entry(),before);
         panel.down(20,100); assert!(panel.pressed_bounds().is_none());
         assert!(panel.up(20,100,settings).is_none()); assert_eq!(panel.screen,Screen::Frequency);
         key_character(&mut panel,settings,b'<');
-        assert_eq!(key_character(&mut panel,settings,b'0').unwrap().frequency,130_000_000);
+        assert_eq!(key_character(&mut panel,settings,b'0').unwrap().frequency,525_000_000);
     }
     #[test]
     fn keypad_does_not_silently_truncate_an_out_of_range_integer() {
@@ -2372,12 +3234,22 @@ mod tests {
             (Screen::DrmServices, Screen::Drm),
             (Screen::DrmJournaline, Screen::Drm),
             (Screen::StationDecoder, Screen::Decoders),
+            (Screen::Decoder, Screen::Decoders),
         ] {
             for orientation in 0..4 {
                 let mut panel = Panel { screen, orientation, ..Panel::default() };
+                if screen == Screen::Decoder {
+                    panel.decoder = Some(crate::lionel_decoder::DecoderKind::Dmr);
+                }
                 let mut tracker = Tracker::default();
                 let native_point = |key| {
-                    let point = playback_control_bounds(orientation % 2 == 1, key).unwrap().center();
+                    let portrait = orientation % 2 == 1;
+                    let point = if screen == Screen::Decoder && portrait {
+                        crate::lionel_drm::dmr_portrait_volume_bounds(key)
+                            .map_or(Point::new(86, 26), |bounds| bounds.center())
+                    } else {
+                        playback_control_bounds(portrait, key).unwrap().center()
+                    };
                     let (x, y) = (point.x as u16, point.y as u16);
                     let (x, y) = match orientation {
                         1 => (639 - y, x),
@@ -2404,6 +3276,67 @@ mod tests {
                 assert!(tracker.update(&mut panel, Contact::Released, before).is_none());
                 assert_eq!(panel.screen, parent);
             }
+        }
+    }
+
+    #[test]
+    fn decoded_drm_favorite_marks_the_schedule_and_tunes_in_both_layouts() {
+        use crate::lionel_decoder::DecoderKind;
+        use crate::lionel_display::Frame;
+        use crate::lionel_drm::{Service, favorite_button_bounds, playback_control_bounds};
+        use crate::lionel_drm_schedule::{Band, bounds};
+        use crate::lionel_touch::{Contact, Point as TouchPoint, Tracker};
+
+        for orientation in 0..4 {
+            let portrait = orientation % 2 == 1;
+            let station = Band::Shortwave.entries().next().unwrap();
+            let settings = Settings { frequency: station.hz, mode: Mode::Am, ..Settings::default() };
+            let mut panel = Panel { orientation, ..Panel::default() };
+            panel.open_drm(false, true);
+            let mut tracker = Tracker::default();
+            let mut click = |panel: &mut Panel, logical: Point, settings: Settings| {
+                let (x, y) = (logical.x as u16, logical.y as u16);
+                let (x, y) = match orientation {
+                    1 => (639 - y, x),
+                    2 => (639 - x, 171 - y),
+                    3 => (y, 171 - x),
+                    _ => (x, y),
+                };
+                let point = TouchPoint { x, y };
+                tracker.update(panel, Contact::Pressed(point), settings);
+                tracker.update(panel, Contact::Lifted(point), settings)
+            };
+            let button = favorite_button_bounds(portrait).center();
+            assert!(click(&mut panel, button, settings).is_none());
+            panel.drm.services.push(Service { label: "Decoded name".try_into().unwrap(), ..Service::default() }).unwrap();
+            panel.drm.selected = Some(0);
+            assert!(click(&mut panel, button, settings).is_none());
+            assert!(panel.take_drm_favorites_changed());
+            let added = panel.drm_favorite_entries;
+            assert_eq!(added[0].hz, station.hz);
+            assert_eq!(added[0].name(), "Decoded name");
+
+            let back = playback_control_bounds(portrait, 0).unwrap().center();
+            assert!(click(&mut panel, back, settings).is_none());
+            assert_eq!(panel.screen, Screen::DrmStations);
+            let mut frame = Frame::new();
+            frame.set_orientation(orientation);
+            panel.drm_favorite_entries = crate::lionel_drm::EMPTY_FAVORITES;
+            draw(&mut frame, &panel, &settings).unwrap();
+            let unmarked = frame.pixels().to_vec();
+            panel.drm_favorite_entries = added;
+            draw(&mut frame, &panel, &settings).unwrap();
+            assert_ne!(&unmarked, frame.pixels());
+
+            assert!(click(&mut panel, bounds(portrait, 8).unwrap().center(), settings).is_none());
+            assert!(panel.drm_station_view().3);
+            assert!(click(&mut panel, bounds(portrait, 1).unwrap().center(), settings).is_none());
+            assert_eq!(panel.take_drm_station(), Some(station.hz));
+            panel.drm_station_completed(true);
+            assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
+            assert!(click(&mut panel, button, settings).is_none());
+            assert!(panel.take_drm_favorites_changed());
+            assert_eq!(panel.drm_favorite_entries, crate::lionel_drm::EMPTY_FAVORITES);
         }
     }
 
@@ -2570,13 +3503,13 @@ mod tests {
     }
 
     #[test]
-    fn timed_decoders_open_from_the_second_menu_and_can_page() {
+    fn timed_decoders_open_from_the_second_menu() {
         use crate::lionel_decoder::DecoderKind;
         let settings = Settings::default();
         for (kind, x, y) in [
             (DecoderKind::Ft4, 200, 40),
             (DecoderKind::Wspr, 350, 40),
-            (DecoderKind::Fst4w, 200, 130),
+            (DecoderKind::Fst4w, 550, 40),
         ] {
             let mut panel = Panel::default();
             panel.screen = Screen::Decoders;
@@ -2586,15 +3519,112 @@ mod tests {
             panel.down(x, y);
             panel.up(x, y, settings);
             assert_eq!(panel.decoder, Some(kind));
-            panel.decoder_page_count = 2;
-            panel.down(550, 130);
-            panel.up(550, 130, settings);
-            assert_eq!(panel.decoder_page, 1);
-            panel.down(20, 40);
-            panel.up(20, 40, settings);
+            assert_eq!(panel.screen, if kind.uses_message_history() { Screen::DecoderHistory } else { Screen::Decoder });
+            panel.down(20, 130);
+            panel.up(20, 130, settings);
             assert_eq!(panel.decoder, None);
             assert_eq!(panel.screen, Screen::DecodersMore);
         }
+    }
+
+    #[test]
+    #[cfg(not(feature = "basic-receiver"))]
+    fn timed_history_follows_new_cycles_and_preserves_a_scrolled_view() {
+        use crate::lionel_decoder::{DecoderKind, DecoderResult};
+        use crate::lionel_ft8::Message;
+        use crate::lionel_touch::{Contact, Point as TouchPoint, Tracker};
+
+        for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Wspr] {
+            for orientation in 0..4 {
+                let portrait = orientation % 2 == 1;
+                let rows = history_rows(portrait);
+                let settings = Settings::default();
+                let mut panel = Panel {
+                    screen: Screen::DecoderHistory,
+                    decoder: Some(kind),
+                    orientation,
+                    ..Default::default()
+                };
+                let mut tracker = Tracker::default();
+                let mut tap = |panel: &mut Panel, key| {
+                    let point = history_controls(portrait).into_iter()
+                        .find(|(k, _)| *k == key).unwrap().1.center();
+                    let (x, y) = (point.x as u16, point.y as u16);
+                    let (x, y) = match orientation {
+                        1 => (639 - y, x),
+                        2 => (639 - x, 171 - y),
+                        3 => (y, 171 - x),
+                        _ => (x, y),
+                    };
+                    tracker.update(panel, Contact::Pressed(TouchPoint { x, y }), settings);
+                    tracker.update(panel, Contact::Released, settings);
+                };
+                let add = |panel: &mut Panel, text| {
+                    let result = DecoderResult::received_message(32, kind, &Message {
+                        text: String::try_from(text).unwrap(), audio_hz: 1500, snr_db: None,
+                    });
+                    panel.add_received_messages(result.history_text().unwrap());
+                };
+                for _ in 1..rows {
+                    add(&mut panel, "CQ K1ABC FN42");
+                }
+                add(&mut panel, "LAST FROM FIRST CYCLE");
+                add(&mut panel, "FIRST FROM NEXT CYCLE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "FIRST FROM NEXT CYCLE");
+                tap(&mut panel, HISTORY_UP);
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                add(&mut panel, "ANOTHER NEW MESSAGE");
+                panel.decoder_text = String::try_from("NO MESSAGES").unwrap();
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                tap(&mut panel, HISTORY_SETTINGS);
+                assert_eq!(panel.screen, Screen::DecoderPresets);
+                panel.down(60, 130);
+                panel.up(60, 130, settings);
+                assert_eq!(panel.screen, Screen::DecoderHistory);
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                tap(&mut panel, HISTORY_DOWN);
+                tap(&mut panel, HISTORY_DOWN);
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "ANOTHER NEW MESSAGE");
+                add(&mut panel, "FOLLOW NEWEST AGAIN");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "FOLLOW NEWEST AGAIN");
+                tap(&mut panel, 0);
+                assert_eq!(panel.message_history.count, 0);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "basic-receiver"))]
+    fn timed_history_evicts_complete_oldest_messages() {
+        let mut history = MessageHistory::default();
+        let mut row = String::<43>::new();
+        for i in 0..30 {
+            row.clear();
+            write!(row, "DECODED MESSAGE {:02}                         ", i).unwrap();
+            assert_eq!(row.len(), 43);
+            history.append(&row);
+        }
+        assert_eq!(history.count, MESSAGE_HISTORY_BYTES / 44);
+        assert!(history.visible(6).last().unwrap().starts_with("DECODED MESSAGE 29"));
+        assert!(history.visible(6).next().unwrap().starts_with("DECODED MESSAGE 24"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "basic-receiver"))]
+    fn timed_history_keeps_snr_with_a_maximum_length_message() {
+        use crate::{lionel_decoder::{DecoderKind, DecoderResult}, lionel_ft8::Message};
+        let kind = DecoderKind::Ft8;
+        let mut panel = Panel::default();
+        panel.decoder = Some(kind);
+        let message = Message {
+            text: String::try_from("0123456789012345678901234567890123456789012").unwrap(),
+            audio_hz: 1500,
+            snr_db: Some(-17),
+        };
+        let result = DecoderResult::received_message(32, kind, &message);
+        panel.add_received_messages(result.history_text().unwrap());
+        let line = panel.message_history.visible(1).next().unwrap();
+        assert_eq!(line, "0123456789012345678901234567890123456789012 -17 dB");
     }
 
     #[test]
@@ -2663,7 +3693,7 @@ mod tests {
     }
 
     #[test]
-    fn time_editor_emits_all_five_actions() {
+    fn time_editor_maps_landscape_columns_and_portrait_rows() {
         use crate::lionel_rtc::Action;
         let settings = Settings::default();
         let mut panel = Panel::default();
@@ -2672,16 +3702,29 @@ mod tests {
         panel.up(550, 40, settings);
         assert_eq!(panel.screen, Screen::Time);
         for (x, y, expected) in [
-            (200, 40, Action::HourDown),
-            (350, 40, Action::HourUp),
-            (550, 40, Action::MinuteDown),
-            (200, 130, Action::MinuteUp),
-            (350, 130, Action::ZeroSeconds),
+            (200, 40, Action::HourUp),
+            (200, 130, Action::HourDown),
+            (350, 40, Action::MinuteUp),
+            (350, 130, Action::MinuteDown),
+            (550, 40, Action::ZeroSeconds),
         ] {
             panel.down(x, y);
             assert_eq!(panel.up(x, y, settings), None);
             assert_eq!(panel.take_time_action(), Some(expected));
             assert_eq!(panel.take_time_action(), None);
+        }
+        panel.down(550, 130);
+        assert!(panel.pressed_bounds().is_none());
+        assert_eq!(panel.up(550, 130, settings), None);
+        assert_eq!(panel.take_time_action(), None);
+
+        for (slot, expected) in [Action::HourDown, Action::HourUp, Action::MinuteDown,
+            Action::MinuteUp, Action::ZeroSeconds].into_iter().enumerate()
+        {
+            let (x, y) = crate::lionel_portrait::logical(Screen::Time, 86, 96 + 80 * slot as u16).unwrap();
+            panel.down(x, y);
+            assert_eq!(panel.up(x, y, settings), None);
+            assert_eq!(panel.take_time_action(), Some(expected));
         }
     }
 

@@ -340,6 +340,24 @@ impl<'a> Decoder<'a> {
         self.spectrum.reset();
     }
 
+    /// Prime the filter and spectrum with silence without running its FFTs.
+    pub fn start_after_silence(&mut self, samples: u32) -> bool {
+        let input = samples as usize;
+        let decimated = input / 32;
+        let rows = decimated.checked_sub(SYMBOL_SAMPLES).map_or(0, |n| n / HOP + 1);
+        self.spectrum.reset();
+        if rows >= ROWS {
+            return false;
+        }
+
+        self.spectrum.input = input;
+        self.spectrum.decimated = decimated;
+        self.spectrum.rows = rows;
+        self.spectrum.workspace.symbol.fill(Iq::default());
+        self.spectrum.workspace.spectrum[..rows * BINS].fill(0);
+        true
+    }
+
     pub fn push(&mut self, sample: i16) -> bool {
         self.spectrum.push(sample)
     }
@@ -431,8 +449,52 @@ impl<'a> Decoder<'a> {
             1500.0 + (candidate.bin as f32 - (BINS / 2) as f32 + 3.0) * RATE / FFT as f32;
         Some(Message {
             audio_hz: (audio_hz + 0.5) as u16,
+            snr_db: self.estimate_snr(candidate, payload),
             text,
         })
+    }
+
+    fn estimate_snr(&self, candidate: Candidate, payload: u64) -> Option<i8> {
+        // Re-encode the decoded payload to recover the transmitted tone per
+        // symbol. The off-channel bins estimate local noise power.
+        let neighbors = [candidate.bin.checked_sub(10), candidate.bin.checked_sub(6),
+            Some(candidate.bin + 12), Some(candidate.bin + 16)];
+        let bins = || neighbors.into_iter().flatten().filter(|&bin| bin < BINS);
+        let count = bins().count() as f32;
+        let mut air_order = (0..=u8::MAX).map(|i| usize::from(i.reverse_bits())).filter(|&i| i < SYMBOLS);
+        let mut register = 0u32;
+        let mut on = 0.0f32;
+        let mut off = 0.0f32;
+        for bit in 0..SYMBOLS / 2 {
+            register <<= 1;
+            if bit < 50 {
+                register |= (payload >> (49 - bit)) as u32 & 1;
+            }
+            for polynomial in POLY {
+                let symbol = air_order.next()?;
+                // A quarter of the symbols covers the whole receive window.
+                if symbol % 4 != 0 {
+                    continue;
+                }
+                let coded = (polynomial & register).count_ones() as usize & 1;
+                let row = candidate.row + symbol * 4;
+                let tone = candidate.bin + 2 * usize::from(SYNC[symbol]) + 4 * coded;
+                let peak = self.spectrum.level(row, tone);
+                let power = |bin| libm::powf(10.0, 0.05 * self.spectrum.level(row, bin) as f32);
+                let noise: f32 = bins().map(power).sum();
+                if peak != 0 || noise > count {
+                    on += libm::powf(10.0, 0.05 * peak as f32);
+                    off += noise / count;
+                }
+            }
+        }
+
+        if off == 0.0 {
+            return None;
+        }
+        let ratio = (on / off - 1.0) * (RATE / SYMBOL_SAMPLES as f32 / 2500.0);
+        let db = 10.0 * libm::log10f(ratio.max(1e-5));
+        Some(libm::roundf(db).min(49.0) as i8)
     }
 }
 
@@ -629,8 +691,9 @@ mod tests {
         let mut memory = std::vec![MaybeUninit::uninit(); Decoder::WORKSPACE_WORDS];
         assert!(Decoder::new(&mut memory[..1]).is_none());
         let mut decoder = Decoder::new(&mut memory).unwrap();
-        for amplitude in [900.0, 0.0] {
-            decoder.reset();
+        for (amplitude, missing) in [(900.0, 0), (900.0, 31_019), (0.0, 0)] {
+            assert!(!decoder.start_after_silence(((SYMBOL_SAMPLES + (ROWS - 1) * HOP) * 32) as u32));
+            assert!(decoder.start_after_silence(missing));
             let mut phase = 0.0f64;
             let mut rng = 1u32;
             for i in 0..120 * 12_000 {
@@ -645,7 +708,7 @@ mod tests {
                 };
                 rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
                 let noise = f64::from((rng >> 16) as i32 - 32768) * 0.2;
-                if decoder.push((tone + noise) as i16) {
+                if i >= missing as i32 && decoder.push((tone + noise) as i16) {
                     break;
                 }
             }
@@ -656,6 +719,7 @@ mod tests {
                 assert!(
                     messages.iter().any(|m| {
                         m.text == "K1ABC FN42 33DBM" && m.audio_hz.abs_diff(1477) <= 1
+                            && m.snr_db.is_some_and(|snr| (-17..=-7).contains(&snr))
                     }),
                     "{messages:?}"
                 );

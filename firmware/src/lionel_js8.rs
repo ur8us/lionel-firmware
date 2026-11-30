@@ -73,6 +73,7 @@ impl<'a> Decoder<'a> {
                     if result
                         .push(Message {
                             audio_hz,
+                            snr_db: None,
                             text: part,
                         })
                         .is_err()
@@ -81,7 +82,7 @@ impl<'a> Decoder<'a> {
                     }
                 }
             } else {
-                let _ = result.push(Message { audio_hz, text });
+                let _ = result.push(Message { audio_hz, snr_db: None, text });
             }
         }
         result

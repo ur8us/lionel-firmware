@@ -296,17 +296,35 @@ fn render_walkthrough(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         &receiver,
         &mut display,
     )?;
-    panel.screen = Screen::Decoder;
+    panel.screen = Screen::DecoderHistory;
     panel.decoder = Some(astra918_firmware::lionel_decoder::DecoderKind::Ft8);
     panel.decoder_text.clear();
-    let _ = panel.decoder_text.push_str("WAITING FOR UTC SLOT");
+    let _ = panel.decoder_text.push_str("STARTING AUDIO");
     snapshot(
         "23-ft8-placeholder",
-        Screen::Decoder,
+        Screen::DecoderHistory,
         &panel,
         &receiver,
         &mut display,
     )?;
+    let ft8_settings = Settings { mode: Mode::Usb, frequency: 3_573_000, ..receiver.applied() };
+    panel.decoder_cycle_percent = 52;
+    panel.add_received_messages(concat!(
+        "CQ K1ABC FN42 -12 dB\nG4ABC ON5ABC -11 -8 dB\nON5ABC G4ABC R-09 -14 dB\n",
+        "CQ EA3ABC JN11 -17 dB\nCQ DX DL1ABC JO62 +3 dB\nDL1ABC K3ABC -06 -2 dB\n",
+        "K3ABC DL1ABC R-10 -7 dB\nCQ F4ABC JN18 -21 dB\nCQ S51ABC JN76 -16 dB\n",
+        "CQ PA3ABC JO22 -14 dB\nS51ABC EI2ABC -05 -2 dB\nEI2ABC S51ABC R-03 +1 dB\n",
+        "CQ HB9ABC JN47 -9 dB\nCQ VK2ABC QF56 -20 dB\nCQ I2ABC JN45 -16 dB\n"
+    ));
+    draw(&mut display, &panel, &ft8_settings)?;
+    display.to_rgb_output_image(&output).save_png(directory.join("ft8-history-landscape.png"))?;
+    panel.orientation = 1;
+    let mut history_portrait = SimulatorDisplay::<Rgb565>::new(Size::new(172, 640));
+    draw(&mut history_portrait, &panel, &ft8_settings)?;
+    history_portrait.to_rgb_output_image(&output).save_png(directory.join("ft8-history-portrait.png"))?;
+    panel.orientation = 0;
+    panel.clear_received_messages();
+    panel.screen = Screen::Decoder;
     panel.decoder = Some(astra918_firmware::lionel_decoder::DecoderKind::Rds);
     panel.decoder_page_count = astra918_firmware::lionel_rds::PAGE_COUNT;
     panel.decoder_text.clear();
@@ -356,7 +374,7 @@ fn render_walkthrough(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         panel.orientation=1;draw(&mut portrait,&panel,&receiver.applied())?;
         portrait.to_rgb_output_image(&output).save_png(directory.join(format!("{name}-portrait.png")))?;
     }
-    for (name, digits) in [("valid","98.300"),("invalid","130.000001")] {
+    for (name, digits) in [("valid","525.000"),("invalid","525.000001")] {
         let mut entry=Panel::default();
         tap(&mut entry,&mut receiver,50,20);
         for ch in digits.chars() {

@@ -1,5 +1,6 @@
 //! Two-page Lionel settings record, compatible with Astra's commit marker.
 use crate::lionel::{AmDetector, AudioAgc, GainProfile, Mode, Receiver, Settings};
+use crate::lionel_drm::{EMPTY_FAVORITES, Favorite, Favorites};
 use crate::persistence::{PAGE, commit_page, crc32};
 
 /// Eight committed two-page records in each of the two reserved sectors.
@@ -24,6 +25,10 @@ pub fn write_plan(newest: Option<u32>, blank: u16) -> WritePlan {
 }
 
 pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
+    record_with_favorites(settings, sequence, &EMPTY_FAVORITES)
+}
+
+pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favorites) -> [u8; PAGE] {
     let mut page = [0xff; PAGE];
     page[..4].copy_from_slice(b"LNV6");
     page[4..8].copy_from_slice(&sequence.to_le_bytes());
@@ -70,6 +75,12 @@ pub fn record(settings: Settings, sequence: u32) -> [u8; PAGE] {
         .fold(0, |bits, (i, &profile)| bits | (u8::from(profile.enabled()) << i));
     page[81] = settings.audio_agc.iter().enumerate()
         .fold(0, |bits, (i, &profile)| bits | (u8::from(profile == AudioAgc::Fast) << i));
+    page[82] = 0xd1;
+    for (entry, favorite) in page[83..251].chunks_exact_mut(21).zip(favorites) {
+        entry[..4].copy_from_slice(&favorite.hz.to_le_bytes());
+        entry[4] = u8::from(favorite.vhf);
+        entry[5..].copy_from_slice(&favorite.label);
+    }
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -117,6 +128,9 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
         // Preserve the old global step for the mode that was saved; WFM's
         // old stored value was the SSB/narrowband step, since WFM was fixed.
         steps[mode.step_index().unwrap_or(0)] = old_step;
+    }
+    if matches!(steps[1], 10_000 | 100_000) {
+        steps[1] = 1_000;
     }
     for step in &mut steps[2..] {
         if matches!(*step, 10 | 100 | 100_000) {
@@ -208,6 +222,28 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
     Some((settings, u32::from_le_bytes(page[4..8].try_into().ok()?)))
 }
 
+/// Read the extension only after the containing journal record is validated.
+pub fn decode_favorites(page: &[u8; PAGE]) -> Favorites {
+    let mut favorites = EMPTY_FAVORITES;
+    if &page[..4] == b"LNV6" && page[82] == 0xd1 {
+        for (entry, favorite) in page[83..251].chunks_exact(21).zip(&mut favorites) {
+            let hz = u32::from_le_bytes(entry[..4].try_into().unwrap());
+            if !(crate::lionel::MIN_FREQUENCY..=crate::lionel::MAX_FREQUENCY).contains(&hz)
+                || entry[4] > 1
+                || (entry[4] == 1 && hz < 40_000_000)
+            {
+                continue;
+            }
+            *favorite = Favorite {
+                hz,
+                vhf: entry[4] == 1,
+                label: entry[5..].try_into().unwrap(),
+            };
+        }
+    }
+    favorites
+}
+
 /// Import the common fields of an existing valid Astra record.
 pub fn import_astra(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)> {
     let (old, sequence) = crate::persistence::decode(page, commit)?;
@@ -240,7 +276,8 @@ pub fn consider_slot(
         && newest
             .is_none_or(|(_, old_sequence, _, _)| crate::persistence::newer(sequence, old_sequence))
     {
-        Some((settings, sequence, slot, &page[..4] == b"LNV6"))
+        let current = &page[..4] == b"LNV6" && page[36..40] == settings.steps[1].to_le_bytes();
+        Some((settings, sequence, slot, current))
     } else {
         newest
     }
@@ -249,6 +286,22 @@ pub fn consider_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drm_favorites_share_the_journal_and_legacy_records_start_empty() {
+        let settings = Settings::default();
+        let mut favorites = EMPTY_FAVORITES;
+        favorites[0] = Favorite::new(15_400_000, false, "Radio Romania");
+        favorites[7] = Favorite::new(99_100_000, true, "Mode E station");
+        let mut page = record_with_favorites(settings, 25, &favorites);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 25)));
+        assert_eq!(decode_favorites(&page), favorites);
+        page[82..251].fill(0xff);
+        let crc = crc32(&page[..252]);
+        page[252..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode(&page, &commit_page(&page)).unwrap().0, Settings::default());
+        assert_eq!(decode_favorites(&page), EMPTY_FAVORITES);
+    }
 
     #[test]
     fn three_antenna_gain_banks_and_lf_matching_survive_flash() {
@@ -370,6 +423,13 @@ mod tests {
         };
         let page = record(settings, 5);
         assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 5)));
+        for cw_step in [10_000, 100_000] {
+            let previous = Settings { steps: [10_000, cw_step, 10_000, 1_000], ..settings };
+            let page = record(previous, 6);
+            let slot = consider_slot(None, &page, &commit_page(&page), 0).unwrap();
+            assert_eq!(slot.0.steps, [10_000, 1_000, 10_000, 1_000]);
+            assert!(!slot.3);
+        }
         let mut old = page;
         old[..4].copy_from_slice(b"LNV1");
         old[20..24].copy_from_slice(&10_000_u32.to_le_bytes());
@@ -379,7 +439,7 @@ mod tests {
         let commit = commit_page(&old);
         let (migrated, seq) = decode(&old, &commit).unwrap();
         assert_eq!(seq, 5);
-        assert_eq!(migrated.steps, [100, 10_000, 1_000, 1_000]);
+        assert_eq!(migrated.steps, [100, 1_000, 1_000, 1_000]);
         assert!(!consider_slot(None, &old, &commit, 0).unwrap().3);
     }
 

@@ -102,6 +102,17 @@ fn main() {
         .warnings(false)
         .compile("lionel_ft8");
     println!("cargo:rerun-if-changed=vendor/ft8");
+    if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_none() {
+        let mut mbe = cc::Build::new();
+        mbe.include("vendor/mbelib")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections");
+        for name in ["ambe3600x2450", "ecc", "mbelib", "lionel_bridge"] {
+            mbe.file(format!("vendor/mbelib/{name}.c"));
+        }
+        mbe.warnings(false).compile("lionel_mbe");
+        println!("cargo:rerun-if-changed=vendor/mbelib");
+    }
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
         let output = std::process::Command::new("arm-none-eabi-gcc")
             .args([
@@ -249,14 +260,14 @@ fn main() {
             } else {
                 48
             };
-            // The SRAM receiver borrows a 172 × 640 RGB565 frame plus its
-            // orientation and clipping metadata from the decoder arena.
-            let display_minimum = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_none()
-                && env::var_os("CARGO_FEATURE_DRM_HF").is_none()
-            {
-                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 220192, \"Lionel requires room for the shared LCD frame\");\n"
-            } else {
+            let workspace_minimum = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some() {
                 ""
+            } else if env::var_os("CARGO_FEATURE_DRM_HF").is_some() {
+                // The DRM reserve is available to timed decoders when PSRAM
+                // is absent. Leave enough for WSPR and its audio history.
+                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 234K, \"Lionel DRM requires SRAM for timed decoders without PSRAM\");\n"
+            } else {
+                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 220192, \"Lionel requires room for the shared LCD frame\");\n"
             };
             format!(
                 "{layout}\n\
@@ -267,7 +278,7 @@ fn main() {
                  _stack_end = _stack_start - {stack_kib}K;\n\
                  __decoder_workspace_start = ALIGN(__euninit, 8);\n\
                  __decoder_workspace_end = _stack_end;\n\
-                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n{display_minimum}"
+                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n{workspace_minimum}"
             )
         } else {
             layout

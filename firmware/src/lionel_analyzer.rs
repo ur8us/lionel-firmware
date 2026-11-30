@@ -9,24 +9,79 @@ pub struct FmReport {
     pub pilot_hz: u32,
     pub stereo_rms_hz: u32,
     pub residual_38_hz: u32,
-    pub rds_rms_hz: u32,
-    /// Separation in tenths of a dB for a left-only or right-only 1 kHz source.
-    pub tone_separation: Option<[i16; 2]>,
+    /// Equivalent peak deviation for the IEC 62106-1 RDS reference.
+    pub rds_injection_hz: u32,
+    /// Post-de-emphasis audio RMS for each channel in tenths of a dBFS.
+    pub audio_dbfs: [i16; 2],
+    pub stereo: bool,
 }
 
 const FM_RATE: f32 = 160_000.0;
 const FM_SLICE: u32 = 1_600;
 const FM_REPORT_SLICES: u32 = 25;
 pub(crate) const FM_REFERENCE_DEVIATION_HZ: u32 = 75_000;
+pub(crate) const ENVELOPE_COLUMNS: usize = 480;
+pub(crate) const ENVELOPE_SECONDS: usize = 60;
+pub(crate) const ENVELOPE_MAX_PERCENT: u8 = 100;
+pub(crate) const EMPTY_ENVELOPE_COLUMN: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnvelopeTrace {
+    pub(crate) levels: [u8; ENVELOPE_COLUMNS],
+    pub(crate) next: usize,
+}
+
+impl EnvelopeTrace {
+    pub const fn new() -> Self {
+        Self { levels: [EMPTY_ENVELOPE_COLUMN; ENVELOPE_COLUMNS], next: 0 }
+    }
+
+    pub fn push(&mut self, peak: u16) {
+        let percent = (u32::from(peak) * u32::from(ENVELOPE_MAX_PERCENT) + 16_384) / 32_768;
+        self.levels[self.next] = percent.min(u32::from(ENVELOPE_MAX_PERCENT)) as u8;
+        self.next = (self.next + 1) % ENVELOPE_COLUMNS;
+    }
+}
+
+impl Default for EnvelopeTrace {
+    fn default() -> Self { Self::new() }
+}
+
+/// Peak detector for the receiver's 48 ksps L+R audio.
+#[derive(Default)]
+pub struct EnvelopeSampler {
+    filled: usize,
+    peak: u16,
+}
+
+impl EnvelopeSampler {
+    pub fn push(&mut self, mut samples: &[i16], mut emit: impl FnMut(u16)) {
+        const WINDOW: usize = 48_000 * ENVELOPE_SECONDS / ENVELOPE_COLUMNS;
+        while !samples.is_empty() {
+            let (head, tail) = samples.split_at(samples.len().min(WINDOW - self.filled));
+            self.peak = head.iter().fold(self.peak, |peak, &sample| peak.max(sample.unsigned_abs()));
+            self.filled += head.len();
+            if self.filled == WINDOW {
+                emit(core::mem::take(&mut self.peak));
+                self.filled = 0;
+            }
+            samples = tail;
+        }
+    }
+}
+
 const DEVIATION_HZ: f32 = FM_REFERENCE_DEVIATION_HZ as f32;
+// Transfer gains through the 240 ksps discriminator and MPX resampler.
+const PILOT_GAIN: f32 = 0.974_544;
+const STEREO_GAIN: f32 = 0.901_347;
+// RMS gain at the IEC reference's two sidebands through the discriminator,
+// MPX resampler, and RDS bandpass. Each sideband is half the peak injection.
+const RDS_RMS_TO_INJECTION: f32 = 2.0 / 0.743_032;
 const TAU: f32 = core::f32::consts::TAU;
 type Pair = (f32, f32);
 
 fn power((i, q): Pair) -> f32 {
     i * i + q * q
-}
-fn multiply((i, q): Pair, (a, b): Pair) -> Pair {
-    (i * a - q * b, i * b + q * a)
 }
 
 struct Tone {
@@ -105,6 +160,105 @@ impl Band {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Biquad {
+    coefficients: [f32; 5],
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    const fn new(coefficients: [f32; 5]) -> Self {
+        Self { coefficients, z1: 0.0, z2: 0.0 }
+    }
+
+    #[inline]
+    fn push(&mut self, sample: f32) -> f32 {
+        let [b0, b1, b2, a1, a2] = self.coefficients;
+        let out = b0 * sample + self.z1;
+        self.z1 = b1 * sample - a1 * out + self.z2;
+        self.z2 = b2 * sample - a2 * out;
+        out
+    }
+}
+
+// 160 ksps, 0.1 dB ripple and 65 dB stopband. The elliptic response rejects
+// stereo leakage at 37–39 kHz that previously raised the RDS meter's floor.
+const RDS_FILTER: [Biquad; 4] = [
+    Biquad::new([0.000_985_506_4, -0.000_507_131_7, 0.000_985_506_4, 1.099_961_6, 0.881_108_9]),
+    Biquad::new([1.0, 1.875_546_2, 1.0, 1.239_86, 0.888_968_5]),
+    Biquad::new([1.0, 0.504_857_4, 1.0, 1.037_720_8, 0.950_394_3]),
+    Biquad::new([1.0, 1.666_110_9, 1.0, 1.366_239_7, 0.957_874_95]),
+];
+
+// 160 ksps elliptic low-pass. Keep 0–15 kHz within 0.1 dB and suppress
+// MPX components from 19 kHz up by at least 68 dB before decimation.
+const AUDIO_FILTER: [Biquad; 4] = [
+    Biquad::new([0.001_253_881_6, 0.001_046_433_8, 0.001_253_881_6, -1.543_469_2, 0.613_390_8]),
+    Biquad::new([1.0, -0.975_093_5, 1.0, -1.560_133_8, 0.734_810_2]),
+    Biquad::new([1.0, -1.378_356, 1.0, -1.584_122_8, 0.866_931_56]),
+    Biquad::new([1.0, -1.482_478_3, 1.0, -1.618_001_8, 0.961_210_1]),
+];
+pub const FM_STEREO_RATE: u32 = 160_000 / 3;
+
+struct Stereo {
+    reference: Pair,
+    phase: u32,
+    decimation: u8,
+    filter: [[Biquad; AUDIO_FILTER.len()]; 2],
+    alpha: f32,
+    audio: [f32; 2],
+    dc: [f32; 2],
+}
+
+impl Stereo {
+    fn new(alpha: f32) -> Self {
+        Self { reference: (0.0, 0.0), phase: 0, decimation: 0, filter: [AUDIO_FILTER; 2], alpha, audio: [0.0; 2], dc: [0.0; 2] }
+    }
+
+    fn synchronize(&mut self, (i, q): Pair) {
+        let energy = i * i + q * q;
+        self.reference = if energy >= 0.025 * 0.025 {
+            let scale = 2.0 / (energy * STEREO_GAIN);
+            ((q * q - i * i) * scale, -2.0 * i * q * scale)
+        } else {
+            (0.0, 0.0)
+        };
+        // Exactly 380 cycles in a 10 ms pilot correlation window.
+        self.phase = 0;
+    }
+
+    fn locked(&self) -> bool {
+        self.reference != (0.0, 0.0)
+    }
+
+    #[inline]
+    fn push(&mut self, mpx: f32) -> Option<[f32; 2]> {
+        const STEP: u32 = ((38_000u64 << 32) / 160_000) as u32;
+        const TABLE: &[i16; 1024] = &crate::dsp_tables::SINE;
+        let quadrant = self.phase.wrapping_add(1 << 30);
+        let (s, c) = (TABLE[(self.phase >> 22) as usize], TABLE[(quadrant >> 22) as usize]);
+        self.phase = self.phase.wrapping_add(STEP);
+        let (i, q) = self.reference;
+        let carrier = (i * f32::from(s) + q * f32::from(c)) / 32768.0;
+        let [sum, diff] = core::array::from_fn(|i| {
+            self.filter[i].iter_mut().fold([mpx, mpx * carrier][i], |v, stage| stage.push(v))
+        });
+        self.decimation += 1;
+        if self.decimation < 3 { return None; }
+        self.decimation = 0;
+        self.audio[0] += self.alpha * (sum + diff - self.audio[0]);
+        self.audio[1] += self.alpha * (sum - diff - self.audio[1]);
+        // Remove constant carrier offset and leaked 38 kHz carrier from
+        // the audio meter and spectra. This is a 20 Hz DC blocker.
+        Some(core::array::from_fn(|channel| {
+            let delta = self.audio[channel] - self.dc[channel];
+            self.dc[channel] += 0.002_353 * delta;
+            delta
+        }))
+    }
+}
+
 #[derive(Default)]
 struct FmAccum {
     sum: f32,
@@ -115,34 +269,41 @@ struct FmAccum {
     residual: f32,
     stereo: f32,
     rds: f32,
-    left: f32,
-    right: f32,
-    tone_windows: u32,
+    audio_power: [f32; 2],
+    audio_count: u32,
+    stereo_windows: u32,
     windows: u32,
 }
 
 /// Measures MPX samples scaled by 1/2 before encoding as signed 16-bit PCM.
 pub struct FmAnalyzer {
-    tones: [Tone; 5],
+    tones: [Tone; 2],
     stereo_band: Band,
-    rds_band: [Band; 2],
+    rds_band: [Biquad; 4],
+    stereo: Stereo,
+    latest_audio: Option<(i16, i16)>,
     count: u32,
     total: FmAccum,
 }
 
 impl Default for FmAnalyzer {
-    fn default() -> Self {
+    fn default() -> Self { Self::new(50) }
+}
+
+impl FmAnalyzer {
+    pub fn new(deemphasis_us: u8) -> Self {
+        let alpha = 1.0 - libm::expf(-1.0 / (160_000.0 / 3.0 * f32::from(deemphasis_us) * 1e-6));
         Self {
-            tones: [1_000.0, 19_000.0, 37_000.0, 38_000.0, 39_000.0].map(Tone::new),
+            tones: [19_000.0, 38_000.0].map(Tone::new),
             stereo_band: Band::new(38_000.0, 30_000.0),
-            rds_band: [Band::new(57_000.0, 4_800.0); 2],
+            rds_band: RDS_FILTER,
+            stereo: Stereo::new(alpha),
+            latest_audio: None,
             count: 0,
             total: FmAccum::default(),
         }
     }
-}
 
-impl FmAnalyzer {
     pub fn reset(&mut self) {
         self.count = 0;
         self.total = FmAccum::default();
@@ -150,13 +311,13 @@ impl FmAnalyzer {
             tone.z1 = 0.0;
             tone.z2 = 0.0;
         }
-        for band in self.rds_band.iter_mut().chain(core::iter::once(&mut self.stereo_band)) {
-            band.x1 = 0.0;
-            band.x2 = 0.0;
-            band.y1 = 0.0;
-            band.y2 = 0.0;
-        }
+        self.stereo_band = Band::new(38_000.0, 30_000.0);
+        self.rds_band = RDS_FILTER;
+        self.stereo = Stereo::new(self.stereo.alpha);
+        self.latest_audio = None;
     }
+
+    pub fn stereo_sample(&self) -> Option<(i16, i16)> { self.latest_audio }
 
     #[inline(never)]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.ram_func"))]
@@ -172,30 +333,24 @@ impl FmAnalyzer {
         }
         let stereo = self.stereo_band.push(value);
         total.stereo += stereo * stereo;
-        let rds_first = self.rds_band[0].push(value);
-        let rds = self.rds_band[1].push(rds_first);
+        let rds = self.rds_band.iter_mut().fold(value, |v, stage| stage.push(v));
         total.rds += rds * rds;
+        self.latest_audio = self.stereo.push(value).map(|[left, right]| {
+            total.audio_power[0] += left * left;
+            total.audio_power[1] += right * right;
+            total.audio_count += 1;
+            ((left * 32768.0) as i16, (right * 32768.0) as i16)
+        });
         self.count += 1;
         if self.count < FM_SLICE {
             return None;
         }
         self.count = 0;
-        let [main, pilot, lower, residual, upper] = self.tones.each_mut().map(Tone::finish);
-        let pilot_power = power(pilot);
-        total.pilot += pilot_power;
+        let [pilot, residual] = self.tones.each_mut().map(Tone::finish);
+        total.pilot += power(pilot);
         total.residual += power(residual);
-        if pilot_power > 0.025 * 0.025 && power(main) > 0.02 * 0.02 {
-            // For the ITU positive crossing, the phase of the suppressed
-            // carrier is the pilot phase doubled and then advanced by 90°.
-            let (i, q) = multiply(pilot, pilot);
-            let inverse_carrier = (-q / pilot_power, -i / pilot_power);
-            let upper = multiply(upper, inverse_carrier);
-            let lower = multiply(lower, inverse_carrier);
-            let difference = (upper.0 + lower.0, upper.1 - lower.1);
-            total.left += power((main.0 + difference.0, main.1 + difference.1));
-            total.right += power((main.0 - difference.0, main.1 - difference.1));
-            total.tone_windows += 1;
-        }
+        self.stereo.synchronize(pilot);
+        total.stereo_windows += u32::from(self.stereo.locked());
         total.windows += 1;
         if total.windows < FM_REPORT_SLICES {
             return None;
@@ -206,26 +361,58 @@ impl FmAnalyzer {
         let mean = total.sum / samples;
         let hz = |normalized: f32| libm::roundf(normalized.max(0.0) * DEVIATION_HZ) as u32;
         let rms = |sum: f32| hz(libm::sqrtf(sum / samples));
-        let separation = (total.tone_windows >= FM_REPORT_SLICES / 2).then(|| {
-            let floor = total.tone_windows as f32 * 1e-6;
-            let db10 = 100.0 * libm::log10f(total.left.max(floor) / total.right.max(floor));
-            let l_to_r = libm::roundf(db10) as i16;
-            [l_to_r, -l_to_r]
-        });
         Some(FmReport {
             positive_hz: hz(total.maximum - mean),
             negative_hz: hz(mean - total.minimum),
-            rms_hz: hz(libm::sqrtf(
-                (total.sum_squares / samples - mean * mean).max(0.0),
-            )),
+            rms_hz: hz(libm::sqrtf((total.sum_squares / samples - mean * mean).max(0.0))),
             center_hz: libm::roundf(mean * DEVIATION_HZ) as i32,
-            pilot_hz: hz(libm::sqrtf(total.pilot / windows)),
+            pilot_hz: hz(libm::sqrtf(total.pilot / windows) / PILOT_GAIN),
             stereo_rms_hz: rms(total.stereo),
-            residual_38_hz: hz(libm::sqrtf(total.residual / windows)),
-            rds_rms_hz: rms(total.rds),
-            tone_separation: separation,
+            residual_38_hz: hz(libm::sqrtf(total.residual / windows) / STEREO_GAIN),
+            rds_injection_hz: hz(RDS_RMS_TO_INJECTION * libm::sqrtf(total.rds / samples)),
+            audio_dbfs: total.audio_power.map(|power| {
+                libm::roundf(100.0 * libm::log10f((power / total.audio_count as f32).max(1e-9))) as i16
+            }),
+            stereo: total.stereo_windows > FM_REPORT_SLICES / 2,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FmSpectrumView {
+    #[default]
+    Rf = 1,
+    Mpx,
+    Audio,
+}
+
+impl FmSpectrumView {
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Rf),
+            2 => Some(Self::Mpx),
+            3 => Some(Self::Audio),
+            _ => None,
+        }
+    }
+}
+
+pub const FM_SCOPE_COLUMNS: usize = 480;
+pub const FM_AUDIO_COLUMNS: usize = (FM_SCOPE_COLUMNS - 12) / 2;
+pub const FM_RF_RATE: u32 = crate::lionel::Mode::Wfm.profile().iq_rate;
+pub const FM_RF_HALF_SPAN_KHZ: i32 = 100;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FmSpectrum {
+    pub view: FmSpectrumView,
+    pub traces: FmSpectrumTraces,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FmSpectrumTraces {
+    Wide([u8; FM_SCOPE_COLUMNS]),
+    Stereo([[u8; FM_AUDIO_COLUMNS]; 2]),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,12 +513,12 @@ mod tests {
     #[test]
     fn fm_levels_and_left_right_tone_are_measured() {
         let mut analyzer = FmAnalyzer::default();
-        let input = (0..FM_SLICE * FM_REPORT_SLICES)
+        let input = (0..2 * FM_SLICE * FM_REPORT_SLICES)
             .filter_map(|n| {
                 let phase = TAU * (n % 160) as f32 / 160.0;
                 let audio = libm::cosf(phase);
                 let composite = 0.165 * audio
-                    + 0.135 * audio * libm::sinf(38.0 * phase)
+                    + (0.165 * STEREO_GAIN) * audio * libm::sinf(38.0 * phase)
                     + 0.09 * libm::sinf(19.0 * phase)
                     + 0.03 * libm::cosf(58.0 * phase)
                     + 0.04;
@@ -339,11 +526,64 @@ mod tests {
             })
             .last()
             .unwrap();
-        assert!((input.pilot_hz as i32 - 6_750).abs() < 20);
+        assert!((input.pilot_hz as i32 - 6_926).abs() < 20);
         assert!((input.center_hz - 3_000).abs() < 20);
-        assert!(input.rds_rms_hz > 1000);
+        assert!(input.rds_injection_hz > 3_300);
         assert!(input.residual_38_hz < 10);
-        assert_eq!(input.tone_separation, Some([200, -200]));
+        assert!(input.stereo);
+        assert!(input.audio_dbfs[0] - input.audio_dbfs[1] > 150, "{input:?}");
+    }
+
+    #[test]
+    fn stereo_spectra_preserve_15_khz_and_reject_the_pilot() {
+        use crate::lionel_spectrum::FftAnalyzer;
+
+        const FFT: usize = 2048;
+        let mut analyzer = FmAnalyzer::default();
+        let mut spectra = core::array::from_fn::<_, 2, _>(|_| FftAnalyzer::<FFT, { FFT / 2 }>::new());
+        let warmup = 5 * FM_SLICE;
+        for n in 0..warmup + 3 * FFT as u32 {
+            let phase = TAU * (n % 160) as f32 / 160.0;
+            let mpx = 0.2 * libm::cosf(15.0 * phase)
+                + 0.1 * libm::sinf(19.0 * phase)
+                + 0.05 * libm::sinf(57.0 * phase);
+            analyzer.push((mpx * 16_383.5) as i16);
+            if n >= warmup && let Some((left, right)) = analyzer.stereo_sample() {
+                spectra[0].push(left, 0);
+                spectra[1].push(right, 0);
+            }
+        }
+        for spectrum in &mut spectra {
+            let levels = spectrum.measure_band::<FM_AUDIO_COLUMNS>(FM_STEREO_RATE, 0, 25_000, true);
+            let peak_near = |hz| {
+                let column = hz * FM_AUDIO_COLUMNS / 25_000;
+                levels[column - 2..=column + 2].iter().copied().max().unwrap()
+            };
+            let audio = peak_near(15_000);
+            let pilot = peak_near(19_000);
+            assert!(audio >= 70 && pilot <= 8, "audio {} dBFS, pilot {} dBFS",
+                i32::from(audio) - 100, i32::from(pilot) - 100);
+        }
+    }
+
+    #[test]
+    fn envelope_uses_linear_pcm_peaks_and_keeps_old_columns_after_wrap() {
+        let mut trace = EnvelopeTrace::default();
+        let mut sampler = EnvelopeSampler::default();
+        let mut audio = [0; 6000];
+        audio[5250] = -16_384;
+        sampler.push(&audio[..350], |peak| trace.push(peak));
+        assert_eq!(trace.next, 0);
+        sampler.push(&audio[350..], |peak| trace.push(peak));
+        assert_eq!(trace.next, 1);
+        assert_eq!(trace.levels[0], 50);
+        for _ in 1..ENVELOPE_COLUMNS {
+            trace.push(8192);
+        }
+        assert_eq!(trace.next, 0);
+        trace.push(i16::MIN.unsigned_abs());
+        assert_eq!(trace.levels[0], 100);
+        assert_eq!(trace.levels[1..], [25; ENVELOPE_COLUMNS - 1]);
     }
 
     #[cfg(feature = "drm-hf")]

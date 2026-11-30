@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, validate and package the receiver-only Lionel image."""
+"""Build, validate and package a Lionel firmware image."""
 import hashlib
 import json
 import os
@@ -110,31 +110,47 @@ def validate_uf2(data):
             "initial_stack": hex(RECEIVER_STACK_TOP)}
 
 
+def build_variant(environ):
+    requested_drm = environ.get("LIONEL_DRM")
+    basic_requested = environ.get("LIONEL_BASIC_RECEIVER") == "1"
+    drm = requested_drm if requested_drm is not None else "off"
+    drm_features = {"off": (), "receive": ("drm-sd",), "audio": ("drm-hf-audio",)}
+    if drm not in drm_features:
+        raise ValueError("LIONEL_DRM must be off, receive or audio")
+    clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "150")
+    if clock_mhz not in ("150", "180", "240", "252", "288"):
+        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
+    codec2 = bool(environ.get("LIONEL_CODEC2_LIB_DIR"))
+    js8_dictionary = bool(environ.get("LIONEL_JS8_SOURCE"))
+    basic = basic_requested and drm == "off" and not codec2 and not js8_dictionary
+    if basic:
+        directory = "lionel-basic"
+    elif drm == "off" and requested_drm is not None:
+        directory = "lionel-full"
+    elif drm != "off":
+        directory = "drm-" + drm
+    else:
+        directory = ""
+    if codec2 or js8_dictionary:
+        suffix = ("-freedv" if codec2 else "") + ("-js8" if js8_dictionary else "")
+        directory = ("lionel" if drm == "off" else directory) + suffix
+    if clock_mhz != "150":
+        directory = f"{directory or 'lionel'}-{clock_mhz}mhz"
+    features = ["device", "board-lionel", *drm_features[drm]]
+    if basic:
+        features.append("basic-receiver")
+    elif drm == "off":
+        features.append("usb-drive")
+    if codec2:
+        features.append("freedv")
+    return directory, features, drm, clock_mhz, basic, codec2, js8_dictionary
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     vid, pid = usb_identity(os.environ)
-    drm = os.environ.get("LIONEL_DRM", "off")
-    drm_features = {"off": "", "receive": ",drm-hf", "audio": ",drm-hf-audio"}
-    if drm not in drm_features:
-        raise ValueError("LIONEL_DRM must be off, receive or audio")
-    clock_mhz = os.environ.get("LIONEL_CLOCK_MHZ", "150")
-    if clock_mhz not in ("150", "180", "240", "252", "288"):
-        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
-    artifacts = root / "artifacts"
-    if drm != "off":
-        artifacts /= "drm-" + drm
-    codec2 = bool(os.environ.get("LIONEL_CODEC2_LIB_DIR"))
-    js8_dictionary = bool(os.environ.get("LIONEL_JS8_SOURCE"))
-    full_receiver = os.environ.get("LIONEL_BASIC_RECEIVER") == "0"
-    basic = drm == "off" and not codec2 and not js8_dictionary and not full_receiver
-    if codec2 or js8_dictionary:
-        suffix = ("-freedv" if codec2 else "") + ("-js8" if js8_dictionary else "")
-        artifacts = artifacts / ("lionel" + suffix) if drm == "off" else artifacts.with_name(artifacts.name + suffix)
-    elif drm == "off" and full_receiver:
-        artifacts /= "lionel-full"
-    if clock_mhz != "150":
-        artifacts = (artifacts / f"lionel-{clock_mhz}mhz" if artifacts == root / "artifacts"
-                     else artifacts.with_name(artifacts.name + f"-{clock_mhz}mhz"))
+    directory, features, drm, clock_mhz, basic, codec2, js8_dictionary = build_variant(os.environ)
+    artifacts = root / "artifacts" / directory
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "build.json").unlink(missing_ok=True)
     before = source_hash(root)
@@ -146,7 +162,7 @@ def main():
         [
             "cargo", "rustc", "--locked", "--release", "--message-format=json-render-diagnostics", "-p", "astra918-firmware",
             "--bin", "lionel", "--target", "thumbv8m.main-none-eabihf",
-            "--features", "device,board-lionel" + (",basic-receiver" if basic else "") + drm_features[drm] + (",freedv" if codec2 else ""), "--",
+            "--features", ",".join(features), "--",
             "-C", f"link-arg=-Map={linker_map}",
         ],
         cwd=root,
@@ -177,6 +193,7 @@ def main():
         "js8_dictionary": js8_dictionary,
         "target": "thumbv8m.main-none-eabihf",
         "basic_receiver": basic,
+        "features": features,
         "system_clock_hz": int(clock_mhz) * 1_000_000,
         "usb_vid": f"0x{vid:04x}",
         "usb_pid": f"0x{pid:04x}",

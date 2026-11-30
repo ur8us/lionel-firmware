@@ -1,10 +1,18 @@
 //! Streaming 57 kHz RDS receiver for a 160 ksample/s FM multiplex.
 //! Parallel timing hypotheses recover biphase symbols without a stereo pilot.
 //! Block syndromes provide framing and reject corrupted groups.
-pub const PAGE_COUNT: u8 = 7;
+pub const PAGE_COUNT: u8 = 6;
+pub const STATS_PAGE: u8 = 5;
+pub const AF_PAGE: u8 = 2;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Quality {
+    pub age_ms: u32,
+    pub groups_per_second_tenths: u16,
+}
+
+pub const AF_CAPACITY: u8 = 25;
 const RATE: u32 = 160_000;
-const MIX_DECIMATION: u32 = 4;
-const TIMING_RATE: u32 = RATE / MIX_DECIMATION;
+const TIMING_RATE: u32 = 40_000;
 const CHIP_RATE: u32 = 2_375;
 const HYPOTHESES: usize = 16;
 const OFFSET: [u16; 5] = [0x0fc, 0x198, 0x168, 0x350, 0x1b4];
@@ -76,14 +84,13 @@ struct Timing {
     clock: u32,
     i: f32,
     q: f32,
-    first_i: f32,
-    first_q: f32,
-    first: bool,
-    last_i: f32,
-    last_q: f32,
-    have_symbol: bool,
-    framing: Framer,
+    last_chip: (f32, f32),
+    have_chip: bool,
+    parity: usize,
+    symbols: [Option<(f32, f32)>; 2],
+    framing: [Framer; 2],
 }
+
 impl Timing {
     fn process(&mut self, i: f32, q: f32) -> Option<[u16; 4]> {
         self.i += i;
@@ -93,30 +100,25 @@ impl Timing {
             return None;
         }
         self.clock -= TIMING_RATE;
-        let (i, q) = (self.i, self.q);
-        self.i = 0.;
-        self.q = 0.;
-        if !self.first {
-            self.first = true;
-            self.first_i = i;
-            self.first_q = q;
+        let chip = (core::mem::take(&mut self.i), core::mem::take(&mut self.q));
+        let previous = core::mem::replace(&mut self.last_chip, chip);
+        if !self.have_chip {
+            self.have_chip = true;
             return None;
         }
-        self.first = false;
-        let (i, q) = (self.first_i - i, self.first_q - q);
-        let bit = (i * self.last_i + q * self.last_q) < 0.;
-        self.last_i = i;
-        self.last_q = q;
-        if !self.have_symbol {
-            self.have_symbol = true;
-            return None;
-        }
-        self.framing.push(bit)
+        // Arrival can start on either half of a biphase symbol. Keep both
+        // pairings until a complete group validates its block checkwords.
+        let parity = self.parity;
+        self.parity ^= 1;
+        let symbol = (previous.0 - chip.0, previous.1 - chip.1);
+        let old = self.symbols[parity].replace(symbol)?;
+        let bit = (symbol.0 * old.0 + symbol.1 * old.1) < 0.0;
+        self.framing[parity].push(bit)
     }
 }
 
 /// Common RDS fields. Arrays may contain spaces until their segments arrive.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Data {
     pub pi: u16,
     pub pty: u8,
@@ -127,7 +129,11 @@ pub struct Data {
     pub radiotext: [u8; 64],
     pub alternative_frequencies: [u8; 25],
     pub af_len: u8,
+    advertised_af_count: Option<u8>,
+    last_af_codes: Option<[u8; 2]>,
+    af_next_is_lf_mf: bool,
     pub groups: u32,
+    pub group_counts: [u32; 32],
     pub last_group: u8,
     pub last_version_b: bool,
     pub last_words: [u16; 4],
@@ -135,7 +141,10 @@ pub struct Data {
     pub clock_hour: u8,
     pub clock_minute: u8,
     pub clock_offset_half_hours: i8,
-    text_ab: Option<bool>,
+    text_ab: Option<(bool, bool)>,
+    text_mask: u16,
+    saved_text: [u8; 64],
+    saved_text_len: u8,
 }
 impl Default for Data {
     fn default() -> Self {
@@ -149,7 +158,11 @@ impl Default for Data {
             radiotext: [b' '; 64],
             alternative_frequencies: [0; 25],
             af_len: 0,
+            advertised_af_count: None,
+            last_af_codes: None,
+            af_next_is_lf_mf: false,
             groups: 0,
+            group_counts: [0; 32],
             last_group: 0,
             last_version_b: false,
             last_words: [0; 4],
@@ -158,6 +171,9 @@ impl Default for Data {
             clock_minute: 0,
             clock_offset_half_hours: 0,
             text_ab: None,
+            text_mask: 0,
+            saved_text: [b' '; 64],
+            saved_text_len: 0,
         }
     }
 }
@@ -173,6 +189,8 @@ impl Data {
         self.pty = ((b >> 5) & 31) as u8;
         self.tp = b & 0x0400 != 0;
         self.groups = self.groups.saturating_add(1);
+        let count = &mut self.group_counts[usize::from(kind) * 2 + usize::from(version_b)];
+        *count = count.saturating_add(1);
         self.last_group = kind;
         self.last_version_b = version_b;
         self.last_words = w;
@@ -184,7 +202,16 @@ impl Data {
                 self.ps[idx] = (d >> 8) as u8;
                 self.ps[idx + 1] = d as u8;
                 if !version_b {
-                    for code in [(c >> 8) as u8, c as u8] {
+                    let codes = c.to_be_bytes();
+                    self.last_af_codes = Some(codes);
+                    for code in codes {
+                        if core::mem::take(&mut self.af_next_is_lf_mf) {
+                            continue;
+                        }
+                        if (224..=249).contains(&code) {
+                            self.advertised_af_count = Some(code - 224);
+                        }
+                        self.af_next_is_lf_mf = code == 250;
                         if (1..=204).contains(&code)
                             && !self.alternative_frequencies[..usize::from(self.af_len)]
                                 .contains(&code)
@@ -197,20 +224,28 @@ impl Data {
                 }
             }
             (2, version_b) => {
-                let ab = b & 0x10 != 0;
+                let ab = (b & 0x10 != 0, version_b);
                 if self.text_ab != Some(ab) {
                     self.radiotext = [b' '; 64];
+                    self.text_mask = 0;
                     self.text_ab = Some(ab);
                 }
-                let idx = usize::from(b & 15) * if version_b { 2 } else { 4 };
-                if version_b {
-                    self.radiotext[idx] = (d >> 8) as u8;
-                    self.radiotext[idx + 1] = d as u8;
-                } else {
-                    self.radiotext[idx] = (c >> 8) as u8;
-                    self.radiotext[idx + 1] = c as u8;
-                    self.radiotext[idx + 2] = (d >> 8) as u8;
-                    self.radiotext[idx + 3] = d as u8;
+                let segment = b & 15;
+                let idx = usize::from(segment) * if version_b { 2 } else { 4 };
+                if !version_b {
+                    self.radiotext[idx..idx + 2].copy_from_slice(&c.to_be_bytes());
+                }
+                let last = idx + if version_b { 0 } else { 2 };
+                self.radiotext[last..last + 2].copy_from_slice(&d.to_be_bytes());
+                self.text_mask |= 1 << segment;
+                let prefix = self.text_prefix();
+                let end = prefix.iter().position(|&byte| byte == 0x0d);
+                let text = &prefix[..end.unwrap_or(prefix.len())];
+                let complete = prefix.len() == if version_b { 32 } else { 64 } || end.is_some();
+                if complete && text.iter().any(|&byte| byte > b' ') {
+                    let len = text.len() as u8;
+                    self.saved_text = self.radiotext;
+                    self.saved_text_len = len;
                 }
             }
             (4, false) => {
@@ -231,47 +266,143 @@ impl Data {
             _ => {}
         }
     }
+
+    fn text_width(&self) -> usize {
+        if self.text_ab.is_some_and(|(_, version_b)| version_b) { 2 } else { 4 }
+    }
+
+    fn text_prefix(&self) -> &[u8] {
+        &self.radiotext[..self.text_mask.trailing_ones() as usize * self.text_width()]
+    }
+
+    pub fn radio_text(&self) -> &[u8] {
+        let available = if self.saved_text_len != 0 {
+            &self.saved_text[..usize::from(self.saved_text_len)]
+        } else {
+            // When segment zero was missed, show the first received run
+            // while the rest of the message is still being assembled.
+            let width = self.text_width();
+            let first = (0..16).find(|&segment| {
+                self.text_mask & (1 << segment) != 0
+                    && self.radiotext[segment * width..(segment + 1) * width]
+                        .iter().take_while(|&&byte| byte != 0x0d).any(|&byte| byte > b' ')
+            });
+            let Some(first) = first else { return &[]; };
+            let count = (self.text_mask >> first).trailing_ones() as usize;
+            &self.radiotext[first * width..(first + count) * width]
+        };
+        &available[..available.iter().position(|&b| b == 0x0d).unwrap_or(available.len())]
+    }
+
+    pub fn alternate_frequencies(&self) -> AfList {
+        AfList {
+            codes: self.alternative_frequencies,
+            collected: self.af_len,
+            advertised: self.advertised_af_count,
+            last_codes: self.last_af_codes,
+        }
+    }
 }
 
-/// Format one of the receiver's RDS pages. Unsupported group types remain
-/// visible as raw block words on the final page.
-pub fn format_page(data: &Data, page: u8) -> heapless::String<96> {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AfList {
+    codes: [u8; 25],
+    pub collected: u8,
+    pub advertised: Option<u8>,
+    pub last_codes: Option<[u8; 2]>,
+}
+
+impl AfList {
+    pub fn frequency(&self, slot: u8) -> Option<u32> {
+        (slot < self.collected)
+            .then(|| 87_500_000 + u32::from(self.codes[usize::from(slot)]) * 100_000)
+    }
+}
+
+// IEC 62106-4:2018, table 4. PS and ordinary RadioText use these bytes.
+pub fn decode_character(code: u8) -> char {
+    const HIGH: [[char; 16]; 8] = [
+        ['á', 'à', 'é', 'è', 'í', 'ì', 'ó', 'ò', 'ú', 'ù', 'Ñ', 'Ç', 'Ş', 'ß', '¡', 'Ĳ'],
+        ['â', 'ä', 'ê', 'ë', 'î', 'ï', 'ô', 'ö', 'û', 'ü', 'ñ', 'ç', 'ş', 'ğ', 'ı', 'ĳ'],
+        ['ª', 'α', '©', '‰', 'Ğ', 'ě', 'ň', 'ő', 'π', '€', '£', '$', '←', '↑', '→', '↓'],
+        ['º', '¹', '²', '³', '±', 'İ', 'ń', 'ű', 'µ', '¿', '÷', '°', '¼', '½', '¾', '§'],
+        ['Á', 'À', 'É', 'È', 'Í', 'Ì', 'Ó', 'Ò', 'Ú', 'Ù', 'Ř', 'Č', 'Š', 'Ž', 'Đ', 'Ŀ'],
+        ['Â', 'Ä', 'Ê', 'Ë', 'Î', 'Ï', 'Ô', 'Ö', 'Û', 'Ü', 'ř', 'č', 'š', 'ž', 'đ', 'ŀ'],
+        ['Ã', 'Å', 'Æ', 'Œ', 'ŷ', 'Ý', 'Õ', 'Ø', 'Þ', 'Ŋ', 'Ŕ', 'Ć', 'Ś', 'Ź', 'Ŧ', 'ð'],
+        ['ã', 'å', 'æ', 'œ', 'ŵ', 'ý', 'õ', 'ø', 'þ', 'ŋ', 'ŕ', 'ć', 'ś', 'ź', 'ŧ', ' '],
+    ];
+    match code {
+        0x0a => '\n',
+        0x00..=0x1f => ' ',
+        0x24 => '¤',
+        0x5e => '―',
+        0x60 => '║',
+        0x7e => '¯',
+        0x7f => ' ',
+        0x20..=0x7d => char::from(code),
+        _ => HIGH[usize::from((code - 0x80) / 16)][usize::from(code % 16)],
+    }
+}
+
+const PTY_EU: [&str; 32] = [
+    "None", "News", "Current Affairs", "Information", "Sport", "Education", "Drama",
+    "Culture", "Science", "Varied", "Pop Music", "Rock Music", "Easy Listening",
+    "Light Classical", "Serious Classical", "Other Music", "Weather", "Finance",
+    "Children's Programmes", "Social Affairs", "Religion", "Phone In", "Travel",
+    "Leisure", "Jazz", "Country", "National Music", "Oldies", "Folk", "Documentary",
+    "Alarm Test", "Alarm",
+];
+
+// North American RBDS, IEC 62106-9.
+const PTY_US: [&str; 32] = [
+    "None", "News", "Information", "Sports", "Talk", "Rock", "Classic Rock", "Adult Hits",
+    "Soft Rock", "Top 40", "Country", "Oldies", "Soft", "Nostalgia", "Jazz", "Classical",
+    "R&B", "Soft R&B", "Foreign Language", "Religious Music", "Religious Talk",
+    "Personality", "Public", "College", "Spanish Talk", "Spanish Music", "Hip-Hop",
+    "Unassigned", "Unassigned", "Weather", "Emergency Test", "Emergency",
+];
+
+pub fn format_page(data: &Data, page: u8) -> heapless::String<208> {
     use core::fmt::Write;
     let mut out = heapless::String::new();
-    let clean = |b: u8| {
-        if (32..=126).contains(&b) {
-            b as char
-        } else {
-            ' '
-        }
-    };
+    if data.groups == 0 {
+        let _ = out.push_str("SEARCHING RDS");
+        return out;
+    }
     match page % PAGE_COUNT {
         0 => {
-            let _ = write!(out, "PI {:04X} PTY {}\nPS ", data.pi, data.pty);
-            for &b in &data.ps {
-                let _ = out.push(clean(b));
+            let pty = usize::from(data.pty & 31);
+            let _ = write!(out, "PI {:04X} PTY {}", data.pi, pty);
+            let _ = out.push_str("\nPS ");
+            for &byte in &data.ps {
+                let _ = out.push(if byte == 0x0a { ' ' } else { decode_character(byte) });
             }
-            let _ = write!(out, "\nGROUPS {}", data.groups);
+            let _ = write!(out, "\nEU {}\nUS {}\nGROUPS {}", PTY_EU[pty], PTY_US[pty], data.groups);
         }
         1 => {
             let _ = out.push_str("RADIOTEXT\n");
-            for &b in &data.radiotext {
-                if b == 13 {
-                    break;
+            let text = data.radio_text();
+            if text.iter().all(|&byte| byte <= b' ') {
+                let status = if data.group_counts[4] != 0 || data.group_counts[5] != 0 {
+                    "BLANK TEXT RECEIVED"
+                } else {
+                    "WAITING FOR TEXT"
+                };
+                let _ = out.push_str(status);
+            } else {
+                for &byte in text {
+                    let _ = out.push(decode_character(byte));
                 }
-                let _ = out.push(clean(b));
+            }
+            out.truncate(out.trim_end().len());
+        }
+        AF_PAGE => {
+            for slot in 0..data.af_len {
+                let tenths = 875 + u16::from(data.alternative_frequencies[usize::from(slot)]);
+                let _ = write!(out, "{}.{} ", tenths / 10, tenths % 10);
             }
         }
-        2..=4 => {
-            let _ = out.push_str("ALTERNATE FREQ MHz\n");
-            let start = usize::from(page - 2) * 9;
-            let end = (start + 9).min(usize::from(data.af_len));
-            for &code in &data.alternative_frequencies[start.min(end)..end] {
-                let tenths = 875 + u16::from(code);
-                let _ = write!(out, "{}.{:01} ", tenths / 10, tenths % 10);
-            }
-        }
-        5 => {
+        3 => {
             let _ = write!(
                 out,
                 "TP {} TA {} MUSIC {}\n",
@@ -288,6 +419,11 @@ pub fn format_page(data: &Data, page: u8) -> heapless::String<96> {
             } else {
                 let _ = out.push_str("CLOCK NOT RECEIVED");
             }
+        }
+        STATS_PAGE => {
+            let [g0a, g0b, g1a, g1b, g2a, g2b, _, _, g4a, ..] = data.group_counts;
+            let _ = write!(out, "0A {g0a}  0B {g0b}\n2A {g2a}  2B {g2b}\n1A {g1a}  1B {g1b}\n4A {g4a}  OTHER {}",
+                data.groups.saturating_sub([g0a, g0b, g1a, g1b, g2a, g2b, g4a].into_iter().fold(0, u32::saturating_add)));
         }
         _ => {
             let [a, b, c, d] = data.last_words;
@@ -309,14 +445,26 @@ pub fn format_page(data: &Data, page: u8) -> heapless::String<96> {
 pub struct Decoder {
     phase: u32,
     baseband: (f32, f32),
+    remainder: (f32, f32),
+    tail: (f32, f32),
     integrated: u32,
     timings: [Timing; HYPOTHESES],
-    locked: Option<usize>,
-    lost: u32,
+    input_rate: u32,
+    decimation: u32,
+    phase_step: u32,
+    since_group: u32,
     pub data: Data,
 }
 impl Default for Decoder {
     fn default() -> Self {
+        Self::at_rate(RATE)
+    }
+}
+
+impl Decoder {
+    /// Decode either the reference 160 ksps MPX or the live 240 ksps discriminator.
+    pub fn at_rate(rate: u32) -> Self {
+        assert!(matches!(rate, 160_000 | 240_000));
         let mut timings = [Timing::default(); HYPOTHESES];
         for (i, t) in timings.iter_mut().enumerate() {
             t.clock = (i as u32 * TIMING_RATE) / (HYPOTHESES as u32);
@@ -324,47 +472,60 @@ impl Default for Decoder {
         Self {
             phase: 0,
             baseband: (0.0, 0.0),
+            remainder: (0.0, 0.0),
+            tail: (0.0, 0.0),
             integrated: 0,
             timings,
-            locked: None,
-            lost: 0,
+            input_rate: rate,
+            decimation: rate / TIMING_RATE,
+            phase_step: ((57_000u64 << 32) / u64::from(rate)) as u32,
+            since_group: rate,
             data: Data::default(),
         }
     }
-}
-impl Decoder {
+
+    pub fn reset_stream(&mut self) {
+        let data = core::mem::take(&mut self.data);
+        let since_group = self.since_group;
+        *self = Self::at_rate(self.input_rate);
+        self.data = data;
+        self.since_group = since_group;
+    }
+
+    pub fn age_ms(&self) -> u32 {
+        self.since_group / (self.input_rate / 1000)
+    }
+
     pub fn push(&mut self, sample: i16) -> bool {
         let v = f32::from(sample) / 32768.;
         let i = v * sin(self.phase.wrapping_add(1 << 30));
         let q = v * sin(self.phase);
-        self.phase = self
-            .phase
-            .wrapping_add(((57_000u64 << 32) / u64::from(RATE)) as u32);
-        self.lost = self.lost.saturating_add(1);
-        if self.lost > RATE * 5 {
-            self.locked = None;
-        }
-        // After mixing 57 kHz down, integrate four input samples once for all
-        // timing hypotheses. At 40 ksps each RDS chip still spans 16.8 samples.
-        self.baseband.0 += i;
-        self.baseband.1 += q;
+        self.phase = self.phase.wrapping_add(self.phase_step);
+        self.since_group = self.since_group.saturating_add(1);
+        // Two cascaded boxcars reject aliases before dropping to 40 ksps.
+        let rise = (self.integrated + 1) as f32;
+        let fall = (self.decimation - 1 - self.integrated) as f32;
+        self.baseband.0 += i * rise;
+        self.baseband.1 += q * rise;
+        self.remainder.0 += i * fall;
+        self.remainder.1 += q * fall;
         self.integrated += 1;
-        if self.integrated < MIX_DECIMATION {
+        if self.integrated < self.decimation {
             return false;
         }
         self.integrated = 0;
-        let (i, q) = core::mem::take(&mut self.baseband);
+        let baseband = core::mem::take(&mut self.baseband);
+        let tail = core::mem::replace(&mut self.tail, core::mem::take(&mut self.remainder));
+        let (i, q) = (baseband.0 + tail.0, baseband.1 + tail.1);
         let mut decoded = None;
-        for (n, t) in self.timings.iter_mut().enumerate() {
-            if let Some(group) = t.process(i, q) {
-                if self.locked.is_none() || self.locked == Some(n) {
-                    decoded = Some((n, group));
-                }
-            }
+        for timing in &mut self.timings {
+            decoded = timing.process(i, q).or(decoded);
         }
-        if let Some((n, group)) = decoded {
-            self.locked = Some(n);
-            self.lost = 0;
+        // All four checkwords qualify a candidate. Adjacent timing phases
+        // can report that same group within a chip, so suppress duplicates
+        // briefly while still accepting later groups from any phase.
+        if let Some(group) = decoded && self.since_group >= self.input_rate / 250 {
+            self.since_group = 0;
             self.data.group(group);
             true
         } else {
@@ -407,16 +568,96 @@ mod tests {
         ]);
         assert_eq!(&d.radiotext[..4], b"HELO");
     }
+
     #[test]
-    fn alternate_frequencies_fit_across_all_three_pages() {
-        let mut d = Data::default();
-        for i in 0..25 {
-            d.alternative_frequencies[i] = i as u8 + 1;
+    fn radio_text_shows_a_received_fragment_even_if_segment_zero_is_missing() {
+        let mut data = Data::default();
+        data.group([0x9357, 0x2002, u16::from_be_bytes(*b"HI"), u16::from_be_bytes(*b"T ")]);
+        assert_eq!(data.radio_text(), b"HIT ");
+        assert_eq!(format_page(&data, 1), "RADIOTEXT\nHIT");
+    }
+
+    #[test]
+    fn radio_text_stays_visible_while_the_next_message_assembles() {
+        let mut data = Data::default();
+        let push = |data: &mut Data, header, text: &[u8; 4]| {
+            data.group([0x9357, header, u16::from_be_bytes([text[0], text[1]]),
+                u16::from_be_bytes([text[2], text[3]])]);
+        };
+        push(&mut data, 0x2000, b"TEST");
+        push(&mut data, 0x2001, b" FM\r");
+        assert_eq!(data.radio_text(), b"TEST FM");
+        push(&mut data, 0x2011, b"TXT\r");
+        assert_eq!(data.radio_text(), b"TEST FM");
+        push(&mut data, 0x2010, b"NEW ");
+        assert_eq!(data.radio_text(), b"NEW TXT");
+        assert_eq!(data.group_counts[4], 4);
+        push(&mut data, 0x2000, b" \r  ");
+        assert_eq!(data.radio_text(), b"NEW TXT");
+    }
+
+    #[test]
+    fn rds_blank_text_is_distinct_from_missing_groups() {
+        let mut data = Data::default();
+        data.group([0x9357, 0, 0, 0]);
+        assert!(format_page(&data, 1).contains("WAITING FOR TEXT"));
+        data.group([0x9357, 0x2000, u16::from_be_bytes(*b"  "), u16::from_be_bytes(*b"\r ")]);
+        assert!(format_page(&data, 1).contains("BLANK TEXT RECEIVED"));
+    }
+
+    #[test]
+    fn traffic_and_clock_groups_render_on_their_page() {
+        let mut data = Data::default();
+        data.group([0x9201, 0x0418, 0, u16::from_be_bytes(*b"PR")]);
+        let mjd = 61_373u16;
+        let hour = 13;
+        let minute = 42;
+        data.group([
+            0x9201,
+            0x4400 | (mjd >> 15),
+            (mjd << 1) | (hour >> 4),
+            ((hour & 15) << 12) | (minute << 6) | 2,
+        ]);
+        let page = format_page(&data, 3);
+        assert!(page.contains("TP 1 TA 1 MUSIC 1"));
+        assert!(page.contains("UTC 13:42 MJD 61373"));
+        assert!(page.contains("OFFSET 2 x 30 MIN"));
+    }
+    #[test]
+    fn alternative_frequencies_preserve_packet_count_and_all_25_entries() {
+        let mut data = Data::default();
+        data.group([0x9201, 0, u16::from_be_bytes([249, 1]), 0]);
+        for code in (2..=25).step_by(2) {
+            data.group([0x9201, 0, u16::from_be_bytes([code, code + 1]), 0]);
         }
-        d.af_len = 25;
-        assert!(format_page(&d, 2).contains("87.6"));
-        assert!(format_page(&d, 3).contains("88.5"));
-        assert!(format_page(&d, 4).contains("90.0"));
+        data.group([0x9201, 0, u16::from_be_bytes([250, 26]), 0]);
+        let af = data.alternate_frequencies();
+        assert_eq!(af.advertised, Some(25));
+        assert_eq!(af.last_codes, Some([250, 26]));
+        assert_eq!(af.collected, 25);
+        assert_eq!(af.frequency(0), Some(87_600_000));
+        assert_eq!(af.frequency(24), Some(90_000_000));
+        assert_eq!(af.frequency(25), None);
+    }
+
+    #[test]
+    fn rds_text_retains_european_accents_and_uses_both_pty_tables() {
+        let mut data = Data::default();
+        data.group([0x9201, 9 << 5, 0, u16::from_be_bytes(*b"\xcb\xdc")]);
+        for (index, chunk) in b"SIMFONI\xcbNI ORKESTER\r\x82 ".chunks_exact(4).enumerate() {
+            data.group([0x9201, 0x2000 | 9 << 5 | index as u16,
+                u16::from_be_bytes([chunk[0], chunk[1]]),
+                u16::from_be_bytes([chunk[2], chunk[3]])]);
+        }
+        assert_eq!(format_page(&data, 1), "RADIOTEXT\nSIMFONIČNI ORKESTER");
+        let overview = format_page(&data, 0);
+        assert!(overview.contains("PS Čš"));
+        assert!(overview.contains("EU Varied\nUS Top 40"));
+        assert_eq!(decode_character(0x24), '¤');
+        assert_eq!(decode_character(0xa9), '€');
+        assert_eq!(decode_character(0xab), '$');
+        assert_eq!(decode_character(0xce), 'Đ');
+        assert_eq!(decode_character(0xe8), 'Þ');
     }
     #[test]
     fn recovers_biphase_rds_multiplex() {
@@ -434,12 +675,12 @@ mod tests {
                 }
             }
         }
-        let mut d = Decoder::default();
+        let mut decoders = [Decoder::default(), Decoder::default()];
         let mut symbol = false;
         let mut chip_clock = 0u32;
         let mut chip = 0usize;
         let mut phase = 0u32;
-        let mut polarity = false;
+        let mut pilot_phase = 0u32;
         for sample_index in 0..((bits.len() as u32 + 1) * RATE / 1187) {
             if chip_clock >= RATE {
                 chip_clock -= RATE;
@@ -455,12 +696,17 @@ mod tests {
             let sign = if (chip % 2 == 0) ^ symbol { 1.0 } else { -1.0 };
             let carrier = sin(phase);
             phase = phase.wrapping_add(((57_000u64 << 32) / u64::from(RATE)) as u32);
-            let _ = sample_index;
-            let _ = &mut polarity;
-            d.push((sign * carrier * 12000.) as i16);
+            let multiplex = (sign * carrier * 4500. + sin(pilot_phase) * 8000.) as i16;
+            pilot_phase = pilot_phase.wrapping_add(((19_000u64 << 32) / u64::from(RATE)) as u32);
+            decoders[0].push(multiplex);
+            if sample_index >= RATE.div_ceil(CHIP_RATE) {
+                decoders[1].push(multiplex);
+            }
         }
-        assert!(d.data.groups > 0, "no group decoded");
-        assert_eq!(d.data.pi, 0x1234);
+        for decoder in decoders {
+            assert!(decoder.data.groups >= 3, "only {} valid groups", decoder.data.groups);
+            assert_eq!(decoder.data.pi, 0x1234);
+        }
     }
     #[test]
     fn fm_discriminator_preserves_rds_and_pilot() {

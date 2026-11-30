@@ -9,6 +9,26 @@ pub struct Time {
     pub second: u8,
     pub valid: bool,
 }
+
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub time: Time,
+    pub weekday: Option<u8>, // Monday = 1
+}
+
+impl Time {
+    /// Keep the display ticking from the last valid RTC observation while
+    /// the bus owner is busy with radio control.
+    pub fn from_utc_anchor(second_of_day: u32, elapsed_us: u64) -> Self {
+        let seconds = (u64::from(second_of_day) + elapsed_us / 1_000_000) % 86_400;
+        Self {
+            hour: (seconds / 3600) as u8,
+            minute: (seconds / 60 % 60) as u8,
+            second: (seconds % 60) as u8,
+            valid: true,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     HourDown,
@@ -35,10 +55,34 @@ pub fn decode(raw: [u8; 3]) -> Option<Time> {
         valid: raw[0] & 0x80 == 0,
     })
 }
-pub async fn read<I: I2c>(bus: &mut I) -> Result<Option<Time>, I::Error> {
-    let mut raw = [0; 3];
+fn decode_reading([second, minute, hour, day, weekday, month, year]: [u8; 7]) -> Option<Reading> {
+    let time = decode([second, minute, hour])?;
+    let calendar_weekday = || {
+        let year = decimal(year, 99)?;
+        // An oscillator-starting manual time edit leaves the reset year in place.
+        if !time.valid || year == 0 {
+            return None;
+        }
+        let date = crate::lionel_dcf77::DateTime {
+            year: 2000 + u16::from(year),
+            month: decimal(month & 0x1f, 12)?,
+            day: decimal(day & 0x3f, 31)?,
+            weekday: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        let days = date.minute_number()? / 1440;
+        let expected = ((days + 5) % 7 + 1) as u8; // 2000-01-01 was Saturday.
+        (weekday & 7 == expected % 7).then_some(expected)
+    };
+    Some(Reading { time, weekday: calendar_weekday() })
+}
+
+pub async fn read<I: I2c>(bus: &mut I) -> Result<Option<Reading>, I::Error> {
+    let mut raw = [0; 7];
     bus.write_read(ADDRESS, &[4], &mut raw).await?;
-    Ok(decode(raw))
+    Ok(decode_reading(raw))
 }
 pub async fn initialize<I: I2c>(bus: &mut I) -> Result<(), I::Error> {
     let mut control = [0];
@@ -105,6 +149,14 @@ mod tests {
     use core::convert::Infallible;
     use embedded_hal::i2c::{ErrorType, Operation};
     use futures::executor::block_on;
+
+    #[test]
+    fn display_clock_advances_between_rtc_reads_and_wraps_at_midnight() {
+        let before = Time { hour: 23, minute: 59, second: 58, valid: true };
+        assert_eq!(Time::from_utc_anchor(86_398, 999_999), before);
+        let after = Time { hour: 0, minute: 0, second: 2, valid: true };
+        assert_eq!(Time::from_utc_anchor(86_398, 4_120_000), after);
+    }
     struct Bus {
         regs: [u8; 16],
         pointer: u8,
@@ -178,6 +230,19 @@ mod tests {
         assert_eq!(decode([0, 0, 0x24]), None);
     }
     #[test]
+    fn validates_calendar_independently_of_manual_time() {
+        let raw = [0x30, 0x20, 0x19, 0x28, 6, 0x11, 0x26];
+        assert_eq!(decode_reading(raw).unwrap().weekday, Some(6));
+        let mut wrong_weekday = raw;
+        wrong_weekday[4] = 5;
+        assert_eq!(decode_reading(wrong_weekday).unwrap().weekday, None);
+        let mut manual_clock = raw;
+        manual_clock[6] = 0;
+        let reading = decode_reading(manual_clock).unwrap();
+        assert!(reading.time.valid);
+        assert_eq!(reading.weekday, None);
+    }
+    #[test]
     fn adjusts_one_field_at_a_time_and_wraps() {
         let mut bus = Bus {
             regs: [0; 16],
@@ -195,7 +260,7 @@ mod tests {
         assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0x59, 0, 0));
         assert!(block_on(adjust(&mut bus, Action::ZeroSeconds)).unwrap());
         assert_eq!(bus.regs[4], 0);
-        assert!(block_on(read(&mut bus)).unwrap().unwrap().valid);
+        assert!(block_on(read(&mut bus)).unwrap().unwrap().time.valid);
         assert!(block_on(adjust(&mut bus, Action::HourDown)).unwrap());
         assert!(block_on(adjust(&mut bus, Action::MinuteDown)).unwrap());
         assert_eq!((bus.regs[5], bus.regs[6]), (0x59, 0x23));
@@ -214,8 +279,8 @@ mod tests {
             assert!(block_on(read(&mut bus)).unwrap().is_none());
             block_on(adjust(&mut bus, action)).unwrap();
             assert_eq!(
-                block_on(read(&mut bus)).unwrap(),
-                Some(Time { hour, minute, second: 0, valid: true })
+                block_on(read(&mut bus)).unwrap().map(|reading| (reading.time, reading.weekday)),
+                Some((Time { hour, minute, second: 0, valid: true }, None))
             );
             assert_eq!(&bus.regs[7..11], &[0xff; 4]);
         }

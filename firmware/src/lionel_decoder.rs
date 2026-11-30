@@ -4,6 +4,16 @@
 //! those dropped when the bounded queue is full.
 use heapless::String;
 
+pub const TIMED_HISTORY_SAMPLES: usize = 12_000;
+pub const TIMED_HISTORY_WORDS: usize = TIMED_HISTORY_SAMPLES * size_of::<i16>() / size_of::<u64>();
+pub const MAX_HISTORY_LINE_BYTES: usize = 51;
+
+// Keep the linker reserve for SRAM-only decoder sessions in sync with WSPR.
+const _: () = assert!(
+    (TIMED_HISTORY_WORDS + crate::lionel_wspr::Decoder::WORKSPACE_WORDS) * size_of::<u64>()
+        <= 234 * 1024
+);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum DecoderKind {
@@ -22,10 +32,6 @@ pub enum DecoderKind {
     FreeDv700d = 13,
     FreeDv1600 = 14,
     FmAnalysis = 15,
-    DrmSpectrumB = 16,
-    DrmSpectrumE = 17,
-    DrmInfoB = 18,
-    DrmInfoE = 19,
     Dcf49 = 20,
     Hga22 = 21,
     Ddh47 = 22,
@@ -36,6 +42,8 @@ pub enum DecoderKind {
     Ddh8 = 27,
     Als162 = 28,
     Eczas225 = 29,
+    Dmr = 30,
+    Spectrum = 31,
 }
 
 pub const DCF_STATIONS: [DecoderKind; 6] = [
@@ -66,10 +74,6 @@ impl DecoderKind {
             13 => Some(Self::FreeDv700d),
             14 => Some(Self::FreeDv1600),
             15 => Some(Self::FmAnalysis),
-            16 => Some(Self::DrmSpectrumB),
-            17 => Some(Self::DrmSpectrumE),
-            18 => Some(Self::DrmInfoB),
-            19 => Some(Self::DrmInfoE),
             20 => Some(Self::Dcf49),
             21 => Some(Self::Hga22),
             22 => Some(Self::Ddh47),
@@ -80,6 +84,8 @@ impl DecoderKind {
             27 => Some(Self::Ddh8),
             28 => Some(Self::Als162),
             29 => Some(Self::Eczas225),
+            30 => Some(Self::Dmr),
+            31 => Some(Self::Spectrum),
             _ => None,
         }
     }
@@ -110,10 +116,8 @@ impl DecoderKind {
             Self::FreeDv700d => "FREEDV 700D",
             Self::FreeDv1600 => "FREEDV 1600",
             Self::FmAnalysis => "FM ANALYSIS",
-            Self::DrmSpectrumB => "DRM B SPECTRUM",
-            Self::DrmSpectrumE => "DRM E SPECTRUM",
-            Self::DrmInfoB => "DRM B STATION INFO",
-            Self::DrmInfoE => "DRM E STATION INFO",
+            Self::Dmr => "DMR",
+            Self::Spectrum => "SPECTRUM",
         }
     }
 
@@ -171,19 +175,25 @@ impl DecoderKind {
 
     pub const fn drm_capture_mode(self) -> Option<Self> {
         match self {
-            Self::DrmHf | Self::DrmSpectrumB | Self::DrmInfoB => Some(Self::DrmHf),
-            Self::DrmVhf | Self::DrmSpectrumE | Self::DrmInfoE => Some(Self::DrmVhf),
             _ => None,
         }
     }
 
-    pub const fn drm_spectrum_profile(self) -> Option<crate::lionel_analyzer::SpectrumProfile> {
-        use crate::lionel_analyzer::SpectrumProfile;
-        match self {
-            Self::DrmSpectrumB => Some(SpectrumProfile::B),
-            Self::DrmSpectrumE => Some(SpectrumProfile::E),
-            _ => None,
-        }
+    pub fn timed_state_words(self) -> Option<usize> {
+        Some(match self {
+            Self::Ft8 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::workspace_words(),
+            Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
+            Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
+            _ => return None,
+        })
+    }
+
+    pub const fn uses_message_history(self) -> bool {
+        matches!(self, Self::Ft8 | Self::Ft4 | Self::Wspr)
+    }
+
+    pub const fn timed_audio_allows_lsb(self) -> bool {
+        matches!(self, Self::Ft8 | Self::Ft4)
     }
 
     pub fn slot_period_us(self) -> Option<u64> {
@@ -198,10 +208,29 @@ impl DecoderKind {
     /// Slot of the sample block, relative to an observed RTC second edge.
     /// Capture can precede that edge when an audio block is queued.
     pub fn utc_slot(self, utc_second: u32, edge_us: u64, sample_us: u64) -> Option<u64> {
-        let period = self.slot_period_us()? as i64;
+        self.utc_slot_position(utc_second, edge_us, sample_us).map(|(slot, _)| slot)
+    }
+
+    /// Slot number and elapsed microseconds at the first available audio block.
+    pub fn utc_slot_position(self, utc_second: u32, edge_us: u64, sample_us: u64) -> Option<(u64, u32)> {
+        let period = self.slot_period_us()?;
+        let utc = Self::utc_time_us(utc_second, edge_us, sample_us);
+        Some((utc / period, (utc % period) as u32))
+    }
+
+    /// Elapsed percentage of the current UTC slot. Update about once per
+    /// second while keeping the slot boundaries used by capture.
+    pub fn cycle_percent(self, utc_second: u32, edge_us: u64, now_us: u64) -> Option<u8> {
+        let period = self.slot_period_us()?;
+        let phase = Self::utc_time_us(utc_second, edge_us, now_us) % period;
+        let steps = (period / 1_000_000).min(100);
+        Some((phase * steps / period * 100 / steps) as u8)
+    }
+
+    fn utc_time_us(utc_second: u32, edge_us: u64, sample_us: u64) -> u64 {
         let relative = sample_us as i64 - edge_us as i64;
         let timestamp = i64::from(utc_second) * 1_000_000 + relative;
-        Some((timestamp.rem_euclid(86_400_000_000) / period) as u64)
+        timestamp.rem_euclid(86_400_000_000) as u64
     }
 }
 
@@ -211,6 +240,14 @@ pub fn station_receiver_settings(
     kind: DecoderKind,
 ) -> Option<crate::lionel::Settings> {
     use crate::lionel::Mode;
+    if kind == DecoderKind::Dmr {
+        settings.mode = Mode::Nfm;
+        return Some(settings);
+    }
+    if kind == DecoderKind::FmAnalysis && settings.mode != Mode::Wfm {
+        settings.mode = Mode::Wfm;
+        return Some(settings);
+    }
     let carrier = kind.station_frequency()?;
     if kind.rtty_shift().is_none() {
         // Keep the physical input unchanged while receiving time signals.
@@ -292,6 +329,25 @@ pub struct DecoderResult {
     pub text: String<96>,
 }
 impl DecoderResult {
+    pub fn received_message(
+        generation: u32,
+        kind: DecoderKind,
+        message: &crate::lionel_ft8::Message,
+    ) -> Self {
+        use core::fmt::Write;
+        let mut text = String::new();
+        let _ = text.push_str(&message.text);
+        if let Some(snr) = message.snr_db {
+            let _ = write!(text, " {snr:+} dB");
+        }
+        // A received line belongs in the history rather than a replaceable page.
+        Self { generation, kind, page: 0, page_count: 0, text }
+    }
+
+    pub fn history_text(&self) -> Option<&str> {
+        (self.kind.uses_message_history() && self.page_count == 0).then_some(self.text.as_str())
+    }
+
     pub fn placeholder(generation: u32, kind: DecoderKind) -> Self {
         let mut text = String::new();
         let _ = text.push_str(match kind {
@@ -303,17 +359,16 @@ impl DecoderResult {
             DecoderKind::Eczas225 => "AM MONITOR\nTUNE ONLY",
             DecoderKind::Ddh47 | DecoderKind::Ddk2 | DecoderKind::Ddh7
             | DecoderKind::Ddk9 | DecoderKind::Ddh9 | DecoderKind::Ddh8 => "LISTENING FOR RTTY",
-            DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr | DecoderKind::Fst4w => {
-                "WAITING FOR UTC SLOT"
-            }
+            DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr => "STARTING AUDIO",
+            DecoderKind::Fst4w => "WAITING FOR UTC SLOT",
             DecoderKind::Cw => "LISTENING FOR CW",
             DecoderKind::DrmHf => "SEARCHING DRM",
             DecoderKind::DrmVhf => "SEARCHING MODE E",
             DecoderKind::Sitor => "SEARCHING SITOR-B",
             DecoderKind::Js8 => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
-            DecoderKind::FmAnalysis | DecoderKind::DrmSpectrumB | DecoderKind::DrmSpectrumE
-            | DecoderKind::DrmInfoB | DecoderKind::DrmInfoE => "MEASURING",
+            DecoderKind::FmAnalysis | DecoderKind::Spectrum => "MEASURING",
+            DecoderKind::Dmr => "SEARCHING DMR",
         });
         Self {
             generation,
@@ -331,6 +386,8 @@ impl DecoderResult {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     #[test]
     fn stream_boundaries_and_queue_loss_are_detected() {
@@ -420,6 +477,33 @@ mod tests {
         }
     }
     #[test]
+    fn timed_decoder_states_and_history_fit_the_sram_reserve() {
+        use core::mem::MaybeUninit;
+
+        let mut arena = std::vec![MaybeUninit::uninit(); 234 * 1024 / size_of::<u64>()];
+        for kind in [
+            DecoderKind::Ft8,
+            DecoderKind::Ft4,
+            DecoderKind::Wspr,
+            DecoderKind::Fst4w,
+            DecoderKind::Js8,
+        ] {
+            let words = kind.timed_state_words().unwrap();
+            let backend = &mut arena[TIMED_HISTORY_WORDS..][..words];
+            let initialized = match kind {
+                DecoderKind::Ft8 | DecoderKind::Ft4 => {
+                    crate::lionel_ft8::Decoder::new(backend, kind == DecoderKind::Ft4).is_some()
+                }
+                DecoderKind::Wspr => crate::lionel_wspr::Decoder::new(backend).is_some(),
+                DecoderKind::Fst4w => crate::lionel_fst4w::Decoder::new(backend).is_some(),
+                DecoderKind::Js8 => crate::lionel_js8::Decoder::new(backend).is_some(),
+                _ => unreachable!(),
+            };
+            assert!(initialized, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn timed_modes_follow_utc_edges_with_queued_samples() {
         let edge = 42_000_000;
         assert_eq!(DecoderKind::Ft4.utc_slot(7, edge, edge + 499_999), Some(0));
@@ -429,6 +513,25 @@ mod tests {
         assert_eq!(DecoderKind::Wspr.utc_slot(60, edge, edge), Some(0));
         assert_eq!(DecoderKind::Wspr.utc_slot(120, edge, edge), Some(1));
         assert_eq!(DecoderKind::Wspr.utc_slot(0, edge, edge - 1), Some(719));
+        assert_eq!(DecoderKind::Ft4.utc_slot_position(7, edge, edge + 875_000), Some((1, 375_000)));
+        assert_eq!(DecoderKind::Wspr.utc_slot_position(0, edge, edge - 1), Some((719, 119_999_999)));
+    }
+
+    #[test]
+    fn cycle_progress_follows_the_same_utc_boundaries_as_capture() {
+        let edge = 42_000_000;
+        for (kind, half_slot_us, halfway) in [
+            (DecoderKind::Ft8, 7_500_000, 46),
+            (DecoderKind::Ft4, 3_750_000, 42),
+            (DecoderKind::Wspr, 60_000_000, 50),
+        ] {
+            assert_eq!(kind.cycle_percent(0, edge, edge), Some(0));
+            assert_eq!(kind.cycle_percent(0, edge, edge + 999_999), Some(0));
+            assert_eq!(kind.cycle_percent(0, edge, edge + half_slot_us), Some(halfway));
+            assert!(kind.cycle_percent(0, edge, edge - 1).unwrap() >= 85);
+            assert_eq!(kind.cycle_percent(0, edge, edge + 2 * half_slot_us), Some(0));
+        }
+        assert_eq!(DecoderKind::Ft4.cycle_percent(7, edge, edge + 500_000), Some(0));
     }
 
     #[test]

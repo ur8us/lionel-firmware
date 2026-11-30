@@ -226,15 +226,30 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
         &mut self, previous: Config, next: Config, controls: Controls,
         lo_below: bool, if_hz: u32,
     ) -> Result<(), Error> {
+        self.retune_receive_with_polls(previous, next, controls, lo_below, if_hz, 100).await
+    }
+
+    /// Keep an unlocked slice from holding up a wide RF sweep.
+    pub async fn retune_spectrum(
+        &mut self, previous: Config, next: Config, controls: Controls,
+        lo_below: bool, if_hz: u32,
+    ) -> Result<(), Error> {
+        self.retune_receive_with_polls(previous, next, controls, lo_below, if_hz, 6).await
+    }
+
+    async fn retune_receive_with_polls(
+        &mut self, previous: Config, next: Config, controls: Controls,
+        lo_below: bool, if_hz: u32, lock_polls: usize,
+    ) -> Result<(), Error> {
         let previous = previous.validate()?;
         let next = next.validate()?;
         let controls = controls.validate(next)?;
         if previous.rate != next.rate || previous.bandwidth != next.bandwidth
-            || previous.flags != next.flags
+            || (previous.flags ^ next.flags) & !crate::LIONEL_EXTENDED_RF != 0
             || controls.input.actual(previous.frequency) != controls.input.actual(next.frequency)
         { return Err(Error::Profile); }
-        let old = crate::rx_pll::plan(previous.frequency, lo_below, if_hz)?;
-        let new = crate::rx_pll::plan(next.frequency, lo_below, if_hz)?;
+        let old = crate::rx_pll::plan_receive(previous, lo_below, if_hz)?;
+        let new = crate::rx_pll::plan_receive(next, lo_below, if_hz)?;
         for (reg, before, after) in [
             (0x2b, (old.n >> 8) as u8, (new.n >> 8) as u8),
             (0x2c, old.n as u8, new.n as u8),
@@ -257,13 +272,21 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
             // standby, output mute, FIR reload or PLL auto-calculation.
             self.write(0x29, 2).await?;
         }
-        for _ in 0..100 {
+        for _ in 0..lock_polls {
             if self.read(0x29).await? & 3 == 0 && self.read(0x06).await? & 8 != 0 {
                 return Ok(());
             }
             self.delay.delay_ms(1).await;
         }
-        Err(Error::Timeout)
+        Err(self.receive_lock_error(next).await?)
+    }
+
+    async fn receive_lock_error(&mut self, config: Config) -> Result<Error, Error> {
+        if config.lionel_extended_rf() && self.read(0x06).await? & 8 == 0 {
+            Ok(Error::PllUnlocked)
+        } else {
+            Ok(Error::Timeout)
+        }
     }
 
     pub async fn read(&mut self, register: u8) -> Result<u8, Error> {
@@ -369,7 +392,7 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
     ) -> Result<(), Error> {
         let config = config.validate()?;
         let controls = controls.validate(config)?;
-        let plan = crate::rx_pll::plan(config.frequency, lo_below, if_hz)?;
+        let plan = crate::rx_pll::plan_receive(config, lo_below, if_hz)?;
         let pll_registers = [
             (0x2a, 1), // internal VCO, manual L, fractional DSM
             (0x2b, (plan.n >> 8) as u8),
@@ -449,7 +472,7 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
                 break;
             }
             if attempt == 199 {
-                return Err(Error::Timeout);
+                return Err(self.receive_lock_error(config).await?);
             }
             self.delay.delay_ms(5).await;
         }
@@ -463,7 +486,7 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
             self.delay.delay_ms(5).await;
         }
         if !locked {
-            return Err(Error::Timeout);
+            return Err(self.receive_lock_error(config).await?);
         }
         // Check programmed N/F/R/L and active L after SAS, not only lock.
         for &(register, expected) in &pll_registers {
@@ -578,7 +601,7 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
         for (index, value) in config.carrier_with(lo_below, if_hz).into_iter().enumerate() {
             self.write(8 + index as u8, value).await?;
         }
-        let plan = crate::rx_pll::plan(config.frequency, lo_below, if_hz)?;
+        let plan = crate::rx_pll::plan_receive(config, lo_below, if_hz)?;
         for (reg, value) in [
             (0x2a, 1),
             (0x2b, (plan.n >> 8) as u8),
@@ -1487,6 +1510,27 @@ mod tests {
                 (u64::from(high.frequency - 96_000) * 8 * (1 << 24) + 19_200_000) / 38_400_000;
             assert_eq!(chip.bus.regs[0x2c], (scaled >> 24) as u8);
             assert_eq!(chip.bus.regs[0x2f], scaled as u8);
+        });
+    }
+
+    #[test]
+    fn lionel_extended_live_retune_distinguishes_pll_unlock() {
+        futures::executor::block_on(async {
+            let settings = crate::lionel::Settings { frequency: 130_000_000, ..Default::default() };
+            let config = settings.radio_config().unwrap();
+            let upper = crate::lionel::Settings { frequency: 525_000_000, ..settings }
+                .radio_config().unwrap();
+            let mut chip = Chip::new(Bus::new(), Delay);
+            chip.retune_receive(config, upper, settings.controls(), true, 120_000)
+                .await.unwrap();
+            assert_eq!(chip.bus.regs[0x32], 1);
+            assert_eq!(&chip.bus.regs[8..=10], &[0xdf, 0xff, 0xff]);
+            chip.bus.regs[6] = 0;
+            assert_eq!(
+                chip.configure(upper).await,
+                Err(Error::PllUnlocked)
+            );
+            assert_eq!(chip.configure(config).await, Err(Error::Timeout));
         });
     }
 
