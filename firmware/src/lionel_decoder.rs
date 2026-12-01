@@ -6,7 +6,7 @@ use heapless::String;
 
 pub const TIMED_HISTORY_SAMPLES: usize = 12_000;
 pub const TIMED_HISTORY_WORDS: usize = TIMED_HISTORY_SAMPLES * size_of::<i16>() / size_of::<u64>();
-pub const MAX_HISTORY_LINE_BYTES: usize = 51;
+pub const MAX_HISTORY_LINE_BYTES: usize = 60;
 
 // Keep the linker reserve for SRAM-only decoder sessions in sync with WSPR.
 const _: () = assert!(
@@ -365,10 +365,15 @@ impl DecoderResult {
     pub fn received_message(
         generation: u32,
         kind: DecoderKind,
+        slot: u64,
         message: &crate::lionel_ft8::Message,
     ) -> Self {
         use core::fmt::Write;
         let mut text = String::new();
+        if let Some(period) = kind.slot_period_us() {
+            let sec = slot * period / 1_000_000;
+            let _ = write!(text, "{:02}:{:02}:{:02}\t", sec / 3600, sec / 60 % 60, sec % 60);
+        }
         let _ = text.push_str(&message.text);
         if let Some(snr) = message.snr_db {
             let _ = write!(text, "\t{snr:+} dB");

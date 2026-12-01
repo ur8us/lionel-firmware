@@ -383,6 +383,41 @@ static bool ft8_try(const ftx_waterfall_t *wf, const float llr[], int iterations
     return !status->ldpc_errors && check_message(wf, bits, message, status);
 }
 
+// A transmitter can lie between the half-symbol / half-tone search cells.
+// Combine soft decisions from the winning cell and its best Costas neighbor.
+// Retry only after the normal decode failed and only on a strong sync peak.
+static bool ft8_try_neighbor(const ftx_waterfall_t *wf, const ftx_candidate_t *peak,
+                             const float primary[], int iterations,
+                             ftx_message_t *message, ftx_decode_status_t *status)
+{
+    ftx_candidate_t neighbor = *peak;
+    int best_score = -1000;
+    for (int dt = -1; dt <= 1; ++dt) {
+        for (int df = -1; df <= 1; ++df) {
+            if (dt == 0 && df == 0) continue;
+            ftx_candidate_t trial = *peak;
+            int time_phase = peak->time_sub + dt;
+            // Keep the subdivision non-negative even before the slot boundary.
+            trial.time_offset += (time_phase + 2) / 2 - 1;
+            trial.time_sub = (time_phase + 2) % 2;
+            int bin = 2 * peak->freq_offset + peak->freq_sub + df;
+            if (bin < 0 || bin / 2 + 8 > wf->num_bins) continue;
+            trial.freq_offset = bin / 2;
+            trial.freq_sub = bin % 2;
+            int score = ft8_costas_score(wf, &trial);
+            if (score > best_score) {
+                best_score = score;
+                neighbor = trial;
+            }
+        }
+    }
+    float combined[FTX_LDPC_N];
+    ft8_extract_likelihood(wf, &neighbor, combined);
+    if (!ftx_normalize_logl(combined)) return false;
+    for (int i = 0; i < FTX_LDPC_N; ++i) combined[i] += primary[i];
+    return ft8_try(wf, combined, iterations, true, message, status);
+}
+
 bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status)
 {
     float llr[FTX_LDPC_N];
@@ -400,6 +435,9 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     bool strong_sync = cand->score >= 18;
     if (ft8_try(wf, llr, max_iterations, strong_sync, message, status)) return true;
     if (!strong_sync) return false;
+
+    if (wf->protocol == FTX_PROTOCOL_FT8 &&
+        ft8_try_neighbor(wf, cand, llr, max_iterations, message, status)) return true;
 
     // A standard CQ fixes the 28-bit token to 2, its suffix flag to 0
     // and the message type to 1. Only try this hypothesis when the received

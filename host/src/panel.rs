@@ -556,11 +556,11 @@ fn render_ft8_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
     panel.decoder_cycle_percent = 52;
     panel.last_slot_decodes = 6;
     panel.add_received_messages(concat!(
-        "CQ K1ABC FN42\t-12 dB\nG4ABC ON5ABC -11\t-8 dB\nON5ABC G4ABC R-09\t-14 dB\n",
-        "CQ EA3ABC JN11\t-17 dB\nCQ DX DL1ABC JO62\t+3 dB\nDL1ABC K3ABC -06\t-2 dB\n",
-        "K3ABC DL1ABC R-10\t-7 dB\nCQ F4ABC JN18\t-21 dB\nCQ S51ABC JN76\t-16 dB\n",
-        "CQ PA3ABC JO22\t-14 dB\nS51ABC EI2ABC -05\t-2 dB\nEI2ABC S51ABC RR73\t+1 dB\n",
-        "CQ HB9ABC JN47\t-9 dB\nCQ VK2ABC QF56\t-20 dB\nCQ I2ABC JN45\t-16 dB\n"
+        "17:14:15\tCQ K1ABC FN42\t-12 dB\n17:14:15\tG4ABC ON5ABC -11\t-8 dB\n17:14:15\tON5ABC G4ABC R-09\t-14 dB\n",
+        "17:14:15\tCQ EA3ABC JN11\t-17 dB\n17:14:15\tCQ DX DL1ABC JO62\t+3 dB\n17:14:15\tDL1ABC K3ABC -06\t-2 dB\n",
+        "17:14:15\tK3ABC DL1ABC R-10\t-7 dB\n17:14:15\tCQ F4ABC JN18\t-21 dB\n17:14:15\tCQ S51ABC JN76\t-16 dB\n",
+        "17:14:30\tCQ PA3ABC JO22\t-14 dB\n17:14:30\tS51ABC EI2ABC -05\t-2 dB\n17:14:30\tEI2ABC S51ABC RR73\t+1 dB\n",
+        "17:14:30\tCQ HB9ABC JN47\t-9 dB\n17:14:30\tCQ VK2ABC QF56\t-20 dB\n17:14:30\tCQ I2ABC JN45\t-16 dB\n"
     ));
     draw(&mut display, &panel, &ft8_settings)?;
     display.to_rgb_output_image(&output).save_png(directory.join("ft8-history-landscape.png"))?;

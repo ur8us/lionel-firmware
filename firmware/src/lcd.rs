@@ -454,32 +454,36 @@ impl Display {
             defmt::warn!("LCD vertical sync unavailable");
         }
         let started = Instant::now();
-        let result = with_timeout(Duration::from_millis(80), async {
-            self.begin_pixels(end).await;
+        // A busy receiver can take longer than one deadline to copy and
+        // transmit a whole frame. Watch for lack of progress on each DMA
+        // strip, so a healthy transfer never triggers a dark panel reset.
+        let deadline = Duration::from_millis(80);
+        let result: Result<(), ()> = async {
+            with_timeout(deadline, self.begin_pixels(end)).await.map_err(|_| ())?;
             // Overlap the PSRAM copy with the previous strip's transfer.
             // The DMA reads internal SRAM exclusively, with CS held low.
             for source in strips {
                 DMA_ERROR.store(false, Ordering::Release);
                 let dma = self.sm.tx().dma_push(&mut self.dma, &sending[..length], false);
                 next[..source.len()].copy_from_slice(source);
-                dma.await;
+                with_timeout(deadline, dma).await.map_err(|_| ())?;
                 if DMA_ERROR.swap(false, Ordering::AcqRel) || pac::DMA.ch(1).ctrl_trig().read().ahb_error() {
                     return Err(());
                 }
                 length = source.len();
                 core::mem::swap(&mut sending, &mut next);
             }
-            self.send_strip(&sending[..length]).await?;
-            self.drain().await;
+            with_timeout(deadline, self.send_strip(&sending[..length])).await.map_err(|_| ())??;
+            with_timeout(deadline, self.drain()).await.map_err(|_| ())?;
             self.cs.set_high();
             Ok(())
-        }).await;
-        if matches!(result, Ok(Ok(()))) {
+        }.await;
+        if result.is_ok() {
             defmt::trace!("LCD DRM frame rows={} synchronized={} transfer_us={=u64}",
                 end, self.te_active, started.elapsed().as_micros());
             true
         } else {
-            defmt::warn!("LCD DRM frame transfer failed timeout={}", result.is_err());
+            defmt::warn!("LCD staged frame transfer stalled or DMA failed");
             crate::LCD_FAULTS.fetch_add(1, Ordering::Relaxed);
             self.recover();
             false

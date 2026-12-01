@@ -2628,7 +2628,7 @@ const HISTORY_DOWN: u8 = 5;
 const HISTORY_PORTRAIT_BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 62));
 
 const fn history_rows(portrait: bool) -> usize {
-    if portrait { 13 } else { 6 }
+    if portrait { 10 } else { 6 }
 }
 
 fn history_controls(portrait: bool) -> [(u8, Rectangle); 4] {
@@ -2683,8 +2683,8 @@ pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, portrait: bool,
 ) -> Result<(), D::Error> {
     if panel.last_slot_decodes == 0 { return Ok(()) }
-    let mut label = String::<10>::new();
-    let _ = write!(label, "{}", panel.last_slot_decodes);
+    let mut label = String::<11>::new();
+    let _ = write!(label, "+{}", panel.last_slot_decodes);
     let at = if portrait { Point::new(162, 95) }
         else if panel.screen == Screen::DecoderHistory { Point::new(568, 22) }
         else { Point::new(458, 22) };
@@ -2795,28 +2795,38 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
         draw_decoder_text(target, &panel.decoder_text, list.x, list.y, if portrait { 15 } else { 43 }, 3)?;
     }
     for (row, line) in panel.message_history.visible(rows).enumerate() {
-        let origin = list + Point::new(0, row as i32 * if portrait { 30 } else { 23 });
-        let (message, snr) = line.split_once('\t').unwrap_or((&line, ""));
+        let origin = list + Point::new(0, row as i32 * if portrait { 39 } else { 23 });
+        let (utc, data) = line.split_once('\t').unwrap_or(("", &line));
+        let (message, snr) = data.split_once('\t').unwrap_or((data, ""));
         let length = message.chars().count();
         let color = history_color(message, settings.theme);
-        // Keep 42 px for the portrait SNR column, even on a two-line message.
+        // Keep UTC above the message in the narrow layout. Both layouts
+        // preserve the full message and a fixed right-aligned signal column.
+        let (text_at, time_font) = if portrait {
+            (origin + Point::new(0, 12), &FONT_6X12)
+        } else {
+            (origin + Point::new(64, 0), &FONT_7X13)
+        };
+        Text::new(utc, origin, MonoTextStyle::new(time_font, Rgb565::WHITE)).draw(target)?;
         let (font, columns) = if portrait {
             if length <= 32 { (&FONT_7X13, 16) }
             else if length <= 38 { (&FONT_6X12, 19) }
             else { (&FONT_5X8, 23) }
-        } else if length <= 35 {
-            (&FONT_10X20, 35)
+        } else if length <= 29 {
+            (&FONT_10X20, 29)
+        } else if length <= 37 {
+            (&FONT_8X13, 37)
         } else {
-            (&FONT_8X13, 44)
+            (&FONT_6X12, 49)
         };
         let style = MonoTextStyle::new(font, color);
         let (first, second) = wrap_history_message(message, columns);
-        Text::new(first, origin, style).draw(target)?;
+        Text::new(first, text_at, style).draw(target)?;
         if !second.is_empty() {
-            Text::new(second, origin + Point::new(0, 14), style).draw(target)?;
+            Text::new(second, text_at + Point::new(0, 13), style).draw(target)?;
         }
         let (edge, font) = if portrait { (166, &FONT_6X12) } else { (568, &FONT_10X20) };
-        Text::with_alignment(snr, Point::new(edge, origin.y), MonoTextStyle::new(font, color),
+        Text::with_alignment(snr, Point::new(edge, text_at.y), MonoTextStyle::new(font, color),
                              Alignment::Right).draw(target)?;
     }
     Ok(())
@@ -3880,7 +3890,7 @@ mod tests {
                     tracker.update(panel, Contact::Released, settings);
                 };
                 let add = |panel: &mut Panel, text| {
-                    let result = DecoderResult::received_message(32, kind, &Message {
+                    let result = DecoderResult::received_message(32, kind, 0, &Message {
                         text: String::try_from(text).unwrap(), audio_hz: 1500, snr_db: None,
                     });
                     panel.add_received_messages(result.history_text().unwrap());
@@ -3890,23 +3900,23 @@ mod tests {
                 }
                 add(&mut panel, "LAST FROM FIRST CYCLE");
                 add(&mut panel, "FIRST FROM NEXT CYCLE");
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "FIRST FROM NEXT CYCLE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tFIRST FROM NEXT CYCLE");
                 tap(&mut panel, HISTORY_UP);
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tLAST FROM FIRST CYCLE");
                 add(&mut panel, "ANOTHER NEW MESSAGE");
                 panel.decoder_text = String::try_from("NO MESSAGES").unwrap();
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tLAST FROM FIRST CYCLE");
                 tap(&mut panel, HISTORY_SETTINGS);
                 assert_eq!(panel.screen, Screen::DecoderPresets);
                 panel.down(60, 130);
                 panel.up(60, 130, settings);
                 assert_eq!(panel.screen, Screen::DecoderHistory);
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "LAST FROM FIRST CYCLE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tLAST FROM FIRST CYCLE");
                 tap(&mut panel, HISTORY_DOWN);
                 tap(&mut panel, HISTORY_DOWN);
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "ANOTHER NEW MESSAGE");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tANOTHER NEW MESSAGE");
                 add(&mut panel, "FOLLOW NEWEST AGAIN");
-                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "FOLLOW NEWEST AGAIN");
+                assert_eq!(panel.message_history.visible(rows).last().unwrap(), "00:00:00\tFOLLOW NEWEST AGAIN");
                 tap(&mut panel, 0);
                 assert_eq!(panel.message_history.count, 0);
             }
@@ -3941,10 +3951,10 @@ mod tests {
             audio_hz: 1500,
             snr_db: Some(-17),
         };
-        let result = DecoderResult::received_message(32, kind, &message);
+        let result = DecoderResult::received_message(32, kind, 5759, &message);
         panel.add_received_messages(result.history_text().unwrap());
         let line = panel.message_history.visible(1).next().unwrap();
-        assert_eq!(line, "0123456789012345678901234567890123456789012\t-17 dB");
+        assert_eq!(line, "23:59:45\t0123456789012345678901234567890123456789012\t-17 dB");
     }
 
     #[test]

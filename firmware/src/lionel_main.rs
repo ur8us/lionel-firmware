@@ -864,6 +864,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_result_ready = false;
     let mut ft8_pending = false;
     let mut completed_slot = None;
+    let mut history_slot = 0;
     let mut timed_wrong_mode = false;
     let scrolling_history = kind.uses_message_history();
     let join_current_slot = kind.uses_message_history();
@@ -889,6 +890,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             }
             if let Some(slot) = completed_slot.take() {
+                history_slot = slot;
                 TIMED_LAST_COUNT.lock(|state| {
                     if DECODER_COMMAND.load(Ordering::Acquire) == command {
                         state.borrow_mut().completed(kind, timed.messages.len());
@@ -911,7 +913,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         text: lionel_ft8::format_page(messages, 0),
                     }
                 } else {
-                    DecoderResult::received_message(command, kind, &messages[next_history_message])
+                    DecoderResult::received_message(command, kind, history_slot, &messages[next_history_message])
                 };
                 if DECODER_RESULTS.try_send(result).is_err() {
                     break;
