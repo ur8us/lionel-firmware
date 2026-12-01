@@ -429,8 +429,8 @@ static DECODER_CLOCK: Channel<
 static DECODER_DROPPED: AtomicU32 = AtomicU32::new(0);
 // A decode is counted once when its slot finishes, independent of history
 // eviction, paging, queue retries and the antenna or band in use.
-use astra918_firmware::lionel_decoder::SessionCount;
-static TIMED_TOTAL: Shared<SessionCount> = Mutex::new(RefCell::new(SessionCount::new()));
+use astra918_firmware::lionel_decoder::LastSlotCount;
+static TIMED_LAST_COUNT: Shared<LastSlotCount> = Mutex::new(RefCell::new(LastSlotCount::new()));
 static DECODER_PAGE: AtomicU32 = AtomicU32::new(0);
 // 0 = waiting, 1 = RTC updated, 2 = update rejected/failed.
 static DECODER_CLOCK_STATE: AtomicU32 = AtomicU32::new(0);
@@ -559,7 +559,7 @@ impl Drop for Workspace {
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
     history: &'a mut [i16],
-    messages: heapless::Vec<lionel_ft8::Message, 16>,
+    messages: heapless::Vec<lionel_ft8::Message, 32>,
 }
 
 impl<'a> TimedSession<'a> {
@@ -661,28 +661,24 @@ impl TimedDecoder<'_> {
         }
     }
 
-    fn messages(
+    fn collect_messages(
         &mut self,
         slot: u64,
         active: impl Fn() -> bool,
-    ) -> heapless::Vec<lionel_ft8::Message, 16> {
+        messages: &mut heapless::Vec<lionel_ft8::Message, 32>,
+    ) {
+        messages.clear();
         match self {
             Self::Ft(decoder) => {
                 decoder.prepare();
-                let mut messages = heapless::Vec::new();
-                while active() {
-                    let Some(message) = decoder.next_message() else {
-                        break;
-                    };
-                    if messages.push(message).is_err() {
-                        break;
-                    }
+                while active() && !messages.is_full() {
+                    let Some(message) = decoder.next_message() else { break };
+                    let _ = messages.push(message);
                 }
-                messages
             }
-            Self::Wspr(decoder) => decoder.decode(active),
-            Self::Fst4w(decoder) => decoder.decode(active),
-            Self::Js8(decoder) => decoder.messages(slot, active),
+            Self::Wspr(decoder) => messages.extend(decoder.decode(active)),
+            Self::Fst4w(decoder) => messages.extend(decoder.decode(active)),
+            Self::Js8(decoder) => messages.extend(decoder.messages(slot, active)),
         }
     }
 }
@@ -866,6 +862,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_slot: Option<u64> = None;
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
+    let mut ft8_pending = false;
+    let mut completed_slot = None;
     let mut timed_wrong_mode = false;
     let scrolling_history = kind.uses_message_history();
     let join_current_slot = kind.uses_message_history();
@@ -878,6 +876,29 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             announcement_pending = DECODER_RESULTS
                 .try_send(DecoderResult::placeholder(command, kind))
                 .is_err();
+        }
+        if let DecoderSession::Timed(timed) = &mut session {
+            if ft8_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
+                match decoder.poll_message() {
+                    core::task::Poll::Ready(Some(message)) => { let _ = timed.messages.push(message); }
+                    core::task::Poll::Ready(None) => {
+                        ft8_pending = false;
+                        completed_slot = timed_slot;
+                    }
+                    core::task::Poll::Pending => {}
+                }
+            }
+            if let Some(slot) = completed_slot.take() {
+                TIMED_LAST_COUNT.lock(|state| {
+                    if DECODER_COMMAND.load(Ordering::Acquire) == command {
+                        state.borrow_mut().completed(kind, timed.messages.len());
+                    }
+                });
+                defmt::debug!("timed {} slot={} decoded={}", kind.name(), slot, timed.messages.len());
+                timed_result_ready = true;
+                next_history_message = 0;
+                last_page = u32::MAX;
+            }
         }
         if scrolling_history && timed_result_ready
             && let DecoderSession::Timed(TimedSession { messages, .. }) = &session
@@ -1145,6 +1166,12 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // An RTC phase update may briefly put a queued sample back
                     // in the preceding slot near an edge. Keep the active slot.
                     if timed_slot != Some(slot) && timed_slot != Some(next_slot(slot)) {
+                        // Give the new slot priority if a very late UTC correction
+                        // shortens the time left for processing the previous one.
+                        if ft8_pending {
+                            completed_slot = timed_slot;
+                            ft8_pending = false;
+                        }
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
                         timed_collecting = if was_tracking && timed_len == timed_history.len() {
@@ -1188,18 +1215,18 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     timed_len = (timed_len + 1).min(timed_history.len());
                     if timed_collecting && decoder.push(*sample) {
                         timed_collecting = false;
-                        *timed_messages = decoder.messages(timed_slot.unwrap_or(0), || {
-                            DECODER_COMMAND.load(Ordering::Acquire) == command
-                        });
-                        TIMED_TOTAL.lock(|state| {
-                            if DECODER_COMMAND.load(Ordering::Acquire) == command {
-                                state.borrow_mut().completed(kind, timed_messages.len());
-                            }
-                        });
-                        timed_result_ready = true;
-                        defmt::debug!("timed {} slot={} decoded={}", kind.name(), timed_slot.unwrap_or(0), timed_messages.len());
-                        next_history_message = 0;
-                        last_page = u32::MAX;
+                        if kind == DecoderKind::Ft8 {
+                            timed_messages.clear();
+                            timed_result_ready = false;
+                            ft8_pending = true;
+                        } else {
+                            decoder.collect_messages(
+                                timed_slot.unwrap_or(0),
+                                || DECODER_COMMAND.load(Ordering::Acquire) == command,
+                                timed_messages,
+                            );
+                            completed_slot = timed_slot;
+                        }
                     }
                 }
             } else if let DecoderSession::Cw(cw) = &mut session {
@@ -1303,7 +1330,9 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             }
         }
-        cortex_m::asm::wfe();
+        if !ft8_pending && completed_slot.is_none() {
+            cortex_m::asm::wfe();
+        }
     }
 }
 
@@ -2036,10 +2065,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         let desired_decoder = panel.active_decoder();
         let counting = desired_decoder.filter(|k| k.slot_period_us().is_some());
         if counting.is_some() || counting != counted_decoder {
-            let total = TIMED_TOTAL.lock(|state| state.borrow_mut().select(counting));
+            let count = TIMED_LAST_COUNT.lock(|state| state.borrow_mut().select(counting));
             counted_decoder = counting;
-            if panel.session_decodes != total {
-                panel.session_decodes = total;
+            if panel.last_slot_decodes != count {
+                panel.last_slot_decodes = count;
                 dirty |= panel.shows_decoder_cycle();
             }
         }

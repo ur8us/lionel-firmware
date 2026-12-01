@@ -4,13 +4,14 @@ use heapless::String;
 
 unsafe extern "C" {
     fn lionel_ft8_workspace_bytes() -> usize;
+    fn lionel_ftx_other_workspace_bytes() -> usize;
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
-    fn lionel_ft8_next(decoder: *mut c_void, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
+    fn lionel_ft8_step(decoder: *mut c_void, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
 }
 
 #[derive(Debug)]
@@ -29,6 +30,10 @@ impl<'a> Decoder<'a> {
     pub fn workspace_words() -> usize {
         // The C layout can differ between the host and the receiver.
         unsafe { lionel_ft8_workspace_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn other_workspace_words() -> usize {
+        unsafe { lionel_ftx_other_workspace_bytes() }.div_ceil(size_of::<u64>())
     }
 
     pub fn new(memory: &'a mut [MaybeUninit<u64>], ft4: bool) -> Option<Self> {
@@ -86,19 +91,32 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn next_message(&mut self) -> Option<Message> {
+        loop {
+            if let core::task::Poll::Ready(result) = self.poll_message() {
+                return result;
+            }
+        }
+    }
+
+    /// Run one bounded search or FEC step before servicing incoming PCM again.
+    pub fn poll_message(&mut self) -> core::task::Poll<Option<Message>> {
+        use core::task::Poll;
         let mut text = [0u8; 44];
         let mut hz = 0i32;
         let mut snr_db = 0i32;
-        if unsafe { lionel_ft8_next(self.state.as_ptr(), text.as_mut_ptr(), &mut hz, &mut snr_db) } == 0 {
-            return None;
+        match unsafe { lionel_ft8_step(self.state.as_ptr(), text.as_mut_ptr(), &mut hz, &mut snr_db) } {
+            -1 => return Poll::Pending,
+            1 => {}
+            _ => return Poll::Ready(None),
         }
         let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
-        let message = core::str::from_utf8(&text[..len]).ok()?;
-        Some(Message {
+        let Ok(message) = core::str::from_utf8(&text[..len]) else { return Poll::Pending };
+        let Ok(text) = String::try_from(message) else { return Poll::Pending };
+        Poll::Ready(Some(Message {
             audio_hz: hz.clamp(0, u16::MAX as i32) as u16,
             snr_db: i8::try_from(snr_db).ok(),
-            text: String::try_from(message).ok()?,
-        })
+            text,
+        }))
     }
 }
 
@@ -175,6 +193,27 @@ mod tests {
             workspace.fill(MaybeUninit::new(u64::MAX));
         }
     }
+    #[test]
+    fn recovers_weaker_station_with_receiver_preroll() {
+        let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
+        // This fixture has extra RIFF metadata. Locate its PCM chunk.
+        let mut header = 12;
+        while &wav[header..header + 4] != b"data" {
+            let len = u32::from_le_bytes(wav[header + 4..header + 8].try_into().unwrap()) as usize;
+            header += 8 + len.next_multiple_of(2);
+        }
+        let mut memory = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        let mut decoder = Decoder::new(&mut memory, false).unwrap();
+        assert!(decoder.start_after_silence(12_000));
+        for sample in wav[header + 8..].chunks_exact(2) {
+            decoder.push(i16::from_le_bytes([sample[0], sample[1]]));
+        }
+        decoder.prepare();
+        // Confirmed independently by WSJT-X at 989 Hz and -16 dB.
+        assert!(core::iter::from_fn(|| decoder.next_message()).any(|message|
+            message.text == "OH3NIV ZS6S -03" && message.audio_hz.abs_diff(989) <= 5));
+    }
+
     #[test]
     fn decodes_ft4_reference_with_slot_preroll() {
         // This Astra reference fixture independently decodes in WSJT-X as

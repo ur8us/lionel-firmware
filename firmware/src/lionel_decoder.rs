@@ -191,7 +191,8 @@ impl DecoderKind {
 
     pub fn timed_state_words(self) -> Option<usize> {
         Some(match self {
-            Self::Ft8 | Self::Ft2 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::workspace_words(),
+            Self::Ft8 => crate::lionel_ft8::Decoder::workspace_words(),
+            Self::Ft2 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
             Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
             Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
             _ => return None,
@@ -245,28 +246,28 @@ impl DecoderKind {
     }
 }
 
-/// Counts completed transmissions throughout one visit to a timed decoder.
-pub struct SessionCount {
+/// Last nonempty completed slot in the current decoder visit. Zero hides the field.
+pub struct LastSlotCount {
     kind: Option<DecoderKind>,
-    total: u32,
+    last: u32,
 }
 
-impl SessionCount {
+impl LastSlotCount {
     pub const fn new() -> Self {
-        Self { kind: None, total: 0 }
+        Self { kind: None, last: 0 }
     }
 
     pub fn select(&mut self, kind: Option<DecoderKind>) -> u32 {
         if self.kind != kind {
             self.kind = kind;
-            self.total = 0;
+            self.last = 0;
         }
-        self.total
+        self.last
     }
 
     pub fn completed(&mut self, kind: DecoderKind, messages: usize) {
-        if self.kind == Some(kind) {
-            self.total = self.total.saturating_add(messages as u32);
+        if self.kind == Some(kind) && messages != 0 {
+            self.last = messages as u32;
         }
     }
 }
@@ -370,7 +371,7 @@ impl DecoderResult {
         let mut text = String::new();
         let _ = text.push_str(&message.text);
         if let Some(snr) = message.snr_db {
-            let _ = write!(text, " {snr:+} dB");
+            let _ = write!(text, "\t{snr:+} dB");
         }
         // A received line belongs in the history rather than a replaceable page.
         Self { generation, kind, page: 0, page_count: 0, text }
@@ -423,12 +424,14 @@ mod tests {
 
     use super::*;
     #[test]
-    fn total_counts_transmissions_in_each_decoder_visit() {
-        let mut count = SessionCount::new();
+    fn last_slot_count_keeps_the_last_nonempty_run_until_exit() {
+        let mut count = LastSlotCount::new();
         for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
             assert_eq!(count.select(Some(kind)), 0);
-            for n in [2, 0, 3] { count.completed(kind, n); }
-            assert_eq!(count.select(Some(kind)), 5);
+            for (n, expected) in [(2, 2), (0, 2), (2, 2), (3, 3), (0, 3)] {
+                count.completed(kind, n);
+                assert_eq!(count.select(Some(kind)), expected);
+            }
             assert_eq!(count.select(None), 0);
             count.completed(kind, 1);
             assert_eq!(count.select(Some(kind)), 0);

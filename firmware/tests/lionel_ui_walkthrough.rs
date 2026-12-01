@@ -932,7 +932,7 @@ fn mt63_settings_persist_and_band_picker_keeps_the_antenna() {
 }
 
 #[test]
-fn timed_decoder_headers_show_the_session_total_in_both_orientations() {
+fn timed_decoder_headers_show_the_slot_count_in_both_orientations() {
     use astra918_firmware::{lionel_decoder::DecoderKind, lionel_display::Frame, lionel_ui::draw};
     let mut panel = Panel::default();
     let mut frame = Frame::new();
@@ -942,10 +942,10 @@ fn timed_decoder_headers_show_the_session_total_in_both_orientations() {
         for orientation in [0, 1] {
             panel.orientation = orientation;
             frame.set_orientation(orientation);
-            panel.session_decodes = 0;
+            panel.last_slot_decodes = 0;
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             let zero = frame.pixels().to_vec();
-            panel.session_decodes = 45;
+            panel.last_slot_decodes = 45;
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             assert_ne!(frame.pixels().as_slice(), zero.as_slice(), "{kind:?} orientation {orientation}");
         }

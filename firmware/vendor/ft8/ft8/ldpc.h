@@ -14,6 +14,9 @@ extern "C"
 // ok == 87 means success.
 void ldpc_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
+int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], float belief[]);
+int ft8_osd(const float channel[], const float belief[], uint8_t bits[]);
+
 void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
 #ifdef __cplusplus

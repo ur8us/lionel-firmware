@@ -500,7 +500,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             let timed = panel.shows_decoder_cycle();
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
             if timed {
-                crate::lionel_ui::draw_decoder_total(target, panel, true)?;
+                crate::lionel_ui::draw_slot_count(target, panel, true)?;
                 crate::lionel_ui::draw_decoder_cycle(target, panel, true)?;
             }
             if kind == crate::lionel_decoder::DecoderKind::Dmr {

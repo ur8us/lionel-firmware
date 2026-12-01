@@ -249,3 +249,140 @@ static float fast_atanh(float x)
     float b = (945.0f + x2 * (-1050.0f + x2 * 225.0f));
     return a / b;
 }
+
+// Layered normalized min-sum updates each parity row in place. The channel
+// and beliefs here use positive values for bit zero.
+int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], float belief[])
+{
+    float previous[FTX_LDPC_M][7] = {{0}};
+    for (int i = 0; i < FTX_LDPC_N; ++i) belief[i] = -channel[i];
+    int errors = FTX_LDPC_M;
+    for (int it = 0; it < iterations; ++it) {
+        for (int row = 0; row < FTX_LDPC_M; ++row) {
+            const uint8_t *indices = kFTX_LDPC_Nm[row];
+            int len = kFTX_LDPC_Num_rows[row], neg = 0, smallest = -1;
+            float first = 1e9f, second = 1e9f, extrinsic[7];
+            for (int j = 0; j < len; ++j) {
+                float v = belief[indices[j]-1] - previous[row][j];
+                extrinsic[j] = v;
+                neg ^= v < 0;
+                float a = fabsf(v);
+                if (a < first) { second = first; first = a; smallest = j; }
+                else if (a < second) second = a;
+            }
+            for (int j = 0; j < len; ++j) {
+                float v = 0.8f * (j == smallest ? second : first);
+                if (neg ^ (extrinsic[j] < 0)) v = -v;
+                previous[row][j] = v;
+                belief[indices[j]-1] = extrinsic[j] + v;
+            }
+        }
+        int ones = 0;
+        for (int i = 0; i < FTX_LDPC_N; ++i) ones += bits[i] = belief[i] < 0;
+        if (!ones) return FTX_LDPC_M;
+        errors = 0;
+        for (int row = 0; row < FTX_LDPC_M; ++row) {
+            unsigned parity = 0;
+            for (int j = 0; j < kFTX_LDPC_Num_rows[row]; ++j)
+                parity ^= bits[kFTX_LDPC_Nm[row][j]-1];
+            errors += parity;
+        }
+        if (!errors) break;
+    }
+    return errors;
+}
+
+// Reprocess the most reliable independent bits after iterative decoding.
+// The 83 least reliable independent columns of H are solved from parity;
+// the other 91 form an information set. Score trials against the received
+// channel and let the normal CRC test only the single best codeword.
+int ft8_osd(const float channel[], const float belief[], uint8_t bits[])
+{
+    enum { WORDS = (FTX_LDPC_N + 31) / 32, FLIPS = 12 };
+    uint32_t rows[FTX_LDPC_M][WORDS] = {{0}};
+    uint8_t order[FTX_LDPC_N], dependent[FTX_LDPC_M], free_cols[FLIPS];
+    unsigned free_count = 0, rank = 0;
+    for (int i = 0; i < FTX_LDPC_N; ++i) {
+        float magnitude = fabsf(belief[i]);
+        int j = i;
+        while (j > 0 && fabsf(belief[order[j-1]]) > magnitude) {
+            order[j] = order[j-1];
+            --j;
+        }
+        order[j] = i;
+    }
+    for (int r = 0; r < FTX_LDPC_M; ++r)
+        for (int j = 0; j < kFTX_LDPC_Num_rows[r]; ++j) {
+            unsigned c = kFTX_LDPC_Nm[r][j] - 1;
+            rows[r][c / 32] |= 1u << (c % 32);
+        }
+    for (unsigned j = 0; j < FTX_LDPC_N; ++j) {
+        unsigned c = order[j], w = c / 32;
+        uint32_t mask = 1u << (c % 32);
+        unsigned r = rank;
+        while (r < FTX_LDPC_M && !(rows[r][w] & mask)) ++r;
+        if (r == FTX_LDPC_M) {
+            if (free_count < FLIPS) free_cols[free_count++] = c;
+            continue;
+        }
+        if (r != rank) {
+            for (unsigned k = 0; k < WORDS; ++k) {
+                uint32_t tmp = rows[r][k]; rows[r][k] = rows[rank][k]; rows[rank][k] = tmp;
+            }
+        }
+        for (unsigned other = 0; other < FTX_LDPC_M; ++other) {
+            if (other != rank && (rows[other][w] & mask))
+                for (unsigned k = 0; k < WORDS; ++k) rows[other][k] ^= rows[rank][k];
+        }
+        dependent[rank++] = c;
+    }
+    if (rank != FTX_LDPC_M) return 1;
+    uint32_t base[WORDS] = {0}, changes[FLIPS][WORDS] = {{0}}, hard[WORDS] = {0};
+    for (unsigned i = 0; i < FTX_LDPC_N; ++i) {
+        if (channel[i] > 0) hard[i / 32] |= 1u << (i % 32);
+        if (belief[i] < 0) base[i / 32] |= 1u << (i % 32);
+    }
+    for (unsigned r = 0; r < rank; ++r) {
+        unsigned c = dependent[r];
+        base[c / 32] &= ~(1u << (c % 32));
+    }
+    for (unsigned j = 0; j < free_count; ++j) {
+        unsigned c = free_cols[j];
+        changes[j][c / 32] = 1u << (c % 32);
+    }
+    for (unsigned r = 0; r < rank; ++r) {
+        unsigned c = dependent[r], w = c / 32;
+        uint32_t mask = 1u << (c % 32), parity = 0;
+        for (unsigned k = 0; k < WORDS; ++k) parity ^= rows[r][k] & base[k];
+        if (__builtin_parity(parity)) base[w] |= mask;
+        for (unsigned j = 0; j < free_count; ++j) {
+            unsigned fc = free_cols[j];
+            if (rows[r][fc / 32] & (1u << (fc % 32))) changes[j][w] |= mask;
+        }
+    }
+    float best_cost = 1e9f;
+    for (int a = -1; a < (int)free_count; ++a) {
+        for (int b = a; b < (int)free_count; ++b) {
+            // (-1,-1) is order 0, (-1,b) order 1, (a,b) order 2.
+            if (a >= 0 && a == b) continue;
+            uint32_t trial[WORDS];
+            float cost = 0;
+            for (unsigned k = 0; k < WORDS; ++k) {
+                trial[k] = base[k] ^ (a < 0 ? 0 : changes[a][k]) ^ (b < 0 ? 0 : changes[b][k]);
+                uint32_t delta = trial[k] ^ hard[k];
+                while (delta) {
+                    cost += fabsf(channel[k*32 + __builtin_ctz(delta)]);
+                    delta &= delta - 1;
+                }
+                if (cost >= best_cost) break;
+            }
+            if (cost < best_cost) {
+                best_cost = cost;
+                for (unsigned i = 0; i < FTX_LDPC_N; ++i) bits[i] = (trial[i / 32] >> (i % 32)) & 1;
+            }
+        }
+    }
+    unsigned ones = 0;
+    for (unsigned i = 0; i < FTX_LDPC_K; ++i) ones += bits[i];
+    return ones == 0;
+}

@@ -44,6 +44,7 @@ typedef struct
     int time_osr;            ///< number of time subdivisions
     int freq_osr;            ///< number of frequency subdivisions
     WF_ELEM_T* mag;          ///< FFT magnitudes stored as uint8_t[blocks][time_osr][freq_osr][num_bins]
+    const float *amplitude;  ///< FT8 half-dB magnitude-to-voltage table
     int block_stride;        ///< Helper value = time_osr * freq_osr * num_bins
     ftx_protocol_t protocol; ///< Indicate if using FT4 or FT8
 } ftx_waterfall_t;
@@ -70,15 +71,9 @@ typedef struct
     // int unpack_status;       ///< Return value of the unpack routine
 } ftx_decode_status_t;
 
-/// Localize top N candidates in frequency and time according to their sync strength (looking at Costas symbols)
-/// We treat and organize the candidate list as a min-heap (empty initially).
-/// @param[in] power Waterfall data collected during message slot
-/// @param[in] sync_pattern Synchronization pattern
-/// @param[in] num_candidates Number of maximum candidates (size of heap array)
-/// @param[in,out] heap Array of ftx_candidate_t type entries (with num_candidates allocated entries)
-/// @param[in] min_score Minimal score allowed for pruning unlikely candidates (can be zero for no effect)
-/// @return Number of candidates filled in the heap
-int ftx_find_candidates(const ftx_waterfall_t* power, int num_candidates, ftx_candidate_t heap[], int min_score);
+bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t heap[],
+                      int min_score, int slice, int *size);
+void ftx_sort_peaks(ftx_candidate_t heap[], int heap_size);
 
 /// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.
 /// @param[in] power Waterfall data collected during message slot

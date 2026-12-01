@@ -302,7 +302,7 @@ pub struct Panel {
     pub screen: Screen,
     pub decoder: Option<crate::lionel_decoder::DecoderKind>,
     pub decoder_text: String<96>,
-    pub session_decodes: u32,
+    pub last_slot_decodes: u32,
     pub decoder_page: u8,
     pub decoder_page_count: u8,
     pub decoder_cycle_percent: u8,
@@ -2679,16 +2679,17 @@ fn decoder_cycle_bounds(panel: &Panel, portrait: bool) -> Rectangle {
     }
 }
 
-pub(crate) fn draw_decoder_total<D: DrawTarget<Color = Rgb565>>(
+pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, portrait: bool,
 ) -> Result<(), D::Error> {
-    use embedded_graphics::mono_font::ascii::FONT_7X13;
-    let mut label = String::<20>::new();
-    let _ = write!(label, "RX {}", panel.session_decodes);
-    let at = if portrait { Point::new(162, if panel.screen == Screen::DecoderHistory { 77 } else { 65 }) }
-        else if panel.screen == Screen::DecoderHistory { Point::new(565, 20) }
-        else { Point::new(120, 21) };
-    Text::with_alignment(&label, at, MonoTextStyle::new(&FONT_7X13, ACCENT), Alignment::Right).draw(target)?;
+    if panel.last_slot_decodes == 0 { return Ok(()) }
+    let mut label = String::<10>::new();
+    let _ = write!(label, "{}", panel.last_slot_decodes);
+    let at = if portrait { Point::new(162, 95) }
+        else if panel.screen == Screen::DecoderHistory { Point::new(568, 22) }
+        else { Point::new(458, 22) };
+    Text::with_alignment(&label, at, MonoTextStyle::new(&FONT_10X20, ACCENT), Alignment::Right)
+        .draw(target)?;
     Ok(())
 }
 
@@ -2717,13 +2718,39 @@ pub fn decoder_cycle_damage(panel: &Panel) -> core::ops::Range<usize> {
     end - bounds.size.width as usize..end
 }
 
+fn history_color(message: &str, theme: u8) -> Rgb565 {
+    if message.split_ascii_whitespace().any(|token| token.trim_end_matches(';') == "RR73") {
+        // A separate sign-off color that stays readable on the selected background.
+        match theme {
+            1 => Rgb565::new(16, 50, 31),
+            2 => Rgb565::new(31, 48, 10),
+            3 => Rgb565::new(15, 54, 18),
+            4 => Rgb565::new(19, 10, 4),
+            _ => Rgb565::new(31, 46, 8),
+        }
+    } else if message.split_ascii_whitespace().next() == Some("CQ") {
+        ACCENT
+    } else {
+        Rgb565::WHITE
+    }
+}
+
+fn wrap_history_message(message: &str, columns: usize) -> (&str, &str) {
+    let Some((limit, _)) = message.char_indices().nth(columns) else { return (message, "") };
+    let split = message[..limit].rfind(' ')
+        .filter(|&at| message[at + 1..].chars().count() <= columns)
+        .unwrap_or(limit);
+    let (first, second) = message.split_at(split);
+    (first, second.trim_start())
+}
+
 pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
     settings: &Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    use embedded_graphics::{mono_font::ascii::{FONT_6X12, FONT_7X13, FONT_8X13}, primitives::Triangle};
+    use embedded_graphics::{mono_font::ascii::{FONT_5X8, FONT_6X12, FONT_7X13, FONT_8X13}, primitives::Triangle};
 
     let rows = history_rows(portrait);
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
@@ -2762,39 +2789,35 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
     };
     Text::new(kind.name(), heading, title).draw(target)?;
     draw_decoder_frequency(target, settings.frequency, frequency, title)?;
-    draw_decoder_total(target, panel, portrait)?;
+    draw_slot_count(target, panel, portrait)?;
     draw_decoder_cycle(target, panel, portrait)?;
     if panel.message_history.count == 0 {
         draw_decoder_text(target, &panel.decoder_text, list.x, list.y, if portrait { 15 } else { 43 }, 3)?;
     }
     for (row, line) in panel.message_history.visible(rows).enumerate() {
         let origin = list + Point::new(0, row as i32 * if portrait { 30 } else { 23 });
-        let length = line.chars().count();
+        let (message, snr) = line.split_once('\t').unwrap_or((&line, ""));
+        let length = message.chars().count();
+        let color = history_color(message, settings.theme);
+        // Keep 42 px for the portrait SNR column, even on a two-line message.
         let (font, columns) = if portrait {
-            if (23..=26).contains(&length) || length > 44 {
-                (&FONT_6X12, 26)
-            } else {
-                (&FONT_7X13, 22)
-            }
-        } else if length <= 43 {
-            (&FONT_10X20, 43)
+            if length <= 32 { (&FONT_7X13, 16) }
+            else if length <= 38 { (&FONT_6X12, 19) }
+            else { (&FONT_5X8, 23) }
+        } else if length <= 35 {
+            (&FONT_10X20, 35)
         } else {
-            (&FONT_8X13, 53)
+            (&FONT_8X13, 44)
         };
-        let style = MonoTextStyle::new(font, Rgb565::WHITE);
-        if portrait && let Some((limit, _)) = line.char_indices().nth(columns) {
-            // Prefer a word boundary that still leaves room for the second line.
-            let fits = |&at: &usize| at <= limit && line[at + 1..].chars().count() <= columns;
-            let split = line.strip_suffix(" dB").and_then(|report| report.rfind(' '))
-                .filter(fits)
-                .or_else(|| line[..limit].rfind(' ').filter(fits))
-                .unwrap_or(limit);
-            let (first, second) = line.split_at(split);
-            Text::new(first, origin, style).draw(target)?;
-            Text::new(second.trim_start(), origin + Point::new(0, 14), style).draw(target)?;
-        } else {
-            Text::new(&line, origin, style).draw(target)?;
+        let style = MonoTextStyle::new(font, color);
+        let (first, second) = wrap_history_message(message, columns);
+        Text::new(first, origin, style).draw(target)?;
+        if !second.is_empty() {
+            Text::new(second, origin + Point::new(0, 14), style).draw(target)?;
         }
+        let (edge, font) = if portrait { (166, &FONT_6X12) } else { (568, &FONT_10X20) };
+        Text::with_alignment(snr, Point::new(edge, origin.y), MonoTextStyle::new(font, color),
+                             Alignment::Right).draw(target)?;
     }
     Ok(())
 }
@@ -2938,7 +2961,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             let heading_y = if timed { 22 } else { 40 };
             Text::new(kind.name(), Point::new(145, heading_y), text).draw(target)?;
             if timed {
-                draw_decoder_total(target, panel, false)?;
+                draw_slot_count(target, panel, false)?;
                 draw_decoder_cycle(target, panel, false)?;
             }
             if kind == crate::lionel_decoder::DecoderKind::Dmr {
@@ -3921,7 +3944,22 @@ mod tests {
         let result = DecoderResult::received_message(32, kind, &message);
         panel.add_received_messages(result.history_text().unwrap());
         let line = panel.message_history.visible(1).next().unwrap();
-        assert_eq!(line, "0123456789012345678901234567890123456789012 -17 dB");
+        assert_eq!(line, "0123456789012345678901234567890123456789012\t-17 dB");
+    }
+
+    #[test]
+    fn ft8_history_uses_distinct_colors_and_keeps_signal_reports_in_message_text() {
+        for theme in 0..5 {
+            let cq = history_color("CQ DX S51ABC JN76", theme);
+            let final_ack = history_color("S51ABC F4ABC RR73", theme);
+            let reply = history_color("S51ABC F4ABC R-17", theme);
+            assert!(cq != final_ack && cq != reply && final_ack != reply);
+            assert_eq!(history_color("CQ7XYZ F4ABC -12", theme), reply);
+        }
+        let message = "A123456789012345678901234567890123456789012";
+        let (first, second) = wrap_history_message(message, 23);
+        assert!(first.len() <= 23 && second.len() <= 23);
+        assert_eq!(first.len() + second.len(), message.len());
     }
 
     #[test]

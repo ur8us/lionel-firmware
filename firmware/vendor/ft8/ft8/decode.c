@@ -44,14 +44,14 @@ static float max4(float a, float b, float c, float d);
 static void heapify_down(ftx_candidate_t heap[], int heap_size);
 static void heapify_up(ftx_candidate_t heap[], int heap_size);
 
-static void ftx_normalize_logl(float* log174);
+static bool ftx_normalize_logl(float* log174);
 static void ft4_extract_symbol(const WF_ELEM_T* wf, float* logl);
-static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl);
+static void ft8_extract_symbol(const WF_ELEM_T* wf, const float* amplitude, float* logl);
 static void ft8_decode_multi_symbols(const WF_ELEM_T* wf, int num_bins, int n_syms, int bit_idx, float* log174);
 
-static const WF_ELEM_T* get_cand_mag(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate)
+static const WF_ELEM_T* get_row_mag(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate, int block)
 {
-    int offset = candidate->time_offset;
+    int offset = block;
     offset = (offset * wf->time_osr) + candidate->time_sub;
     offset = (offset * wf->freq_osr) + candidate->freq_sub;
     offset = (offset * wf->num_bins) + candidate->freq_offset;
@@ -63,8 +63,6 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     int score = 0;
     int num_average = 0;
 
-    // Get the pointer to symbol 0 of the candidate
-    const WF_ELEM_T* mag_cand = get_cand_mag(wf, candidate);
 
     static const uint8_t js8_pattern[7] = {4, 2, 5, 6, 1, 3, 0};
     const uint8_t *pattern = wf->protocol == FTX_PROTOCOL_JS8 ? js8_pattern : kFT8_Costas_pattern;
@@ -82,7 +80,7 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
                 break;
 
             // Get the pointer to symbol 'block' of the candidate
-            const WF_ELEM_T* p8 = mag_cand + (block * wf->block_stride);
+            const WF_ELEM_T* p8 = get_row_mag(wf, candidate, block_abs);
 
             // Weighted difference between the expected and all other symbols
             // Does not work as well as the alternative score below
@@ -126,13 +124,31 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     return score;
 }
 
+// Rank by mean excess of each known tone over the other tones of the
+// same symbol. Limit outliers so a single impulse cannot win the search.
+static int ft8_costas_score(const ftx_waterfall_t *wf, const ftx_candidate_t *c)
+{
+    int sum = 0, count = 0;
+    for (int group = 0; group < FT8_NUM_SYNC; ++group) {
+        for (int k = 0; k < FT8_LENGTH_SYNC; ++k) {
+            int block = c->time_offset + group * FT8_SYNC_OFFSET + k;
+            if (block < 0 || block >= wf->num_blocks) continue;
+            const uint8_t *p = wf->mag + block * wf->block_stride +
+                (c->time_sub * wf->freq_osr + c->freq_sub) * wf->num_bins + c->freq_offset;
+            int total = p[0]+p[1]+p[2]+p[3]+p[4]+p[5]+p[6]+p[7];
+            int delta = 8 * p[kFT8_Costas_pattern[k]] - total;
+            sum += delta < -224 ? -224 : delta > 224 ? 224 : delta;
+            ++count;
+        }
+    }
+    return count ? sum / (count * 4) : 0;
+}
+
 static int ft4_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate)
 {
     int score = 0;
     int num_average = 0;
 
-    // Get the pointer to symbol 0 of the candidate
-    const WF_ELEM_T* mag_cand = get_cand_mag(wf, candidate);
 
     // Compute average score over sync symbols (block = 1-4, 34-37, 67-70, 100-103)
     for (int m = 0; m < FT4_NUM_SYNC; ++m)
@@ -148,7 +164,7 @@ static int ft4_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
                 break;
 
             // Get the pointer to symbol 'block' of the candidate
-            const WF_ELEM_T* p4 = mag_cand + (block * wf->block_stride);
+            const WF_ELEM_T* p4 = get_row_mag(wf, candidate, block_abs);
 
             int sm = kFT4_Costas_pattern[m][k]; // Index of the expected bin
 
@@ -189,54 +205,39 @@ static int ft4_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     return score;
 }
 
-int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candidate_t heap[], int min_score)
+// One time/frequency phase at one symbol offset. Lionel drains incoming
+// PCM between slices, including while searching a completely empty band.
+bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t heap[],
+                      int min_score, int slice, int *size)
 {
-    int (*sync_fun)(const ftx_waterfall_t*, const ftx_candidate_t*) = (wf->protocol == FTX_PROTOCOL_FT4) ? ft4_sync_score : ft8_sync_score;
-    // Scale the search with the available waterfall (150 symbols for FT4,
-    // 188 for the faster FT2 waveform with receiver pre-roll).
-    int last_offset = wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20;
-    int num_tones = (wf->protocol == FTX_PROTOCOL_FT4) ? 4 : 8;
-
-    int heap_size = 0;
-    ftx_candidate_t candidate;
-
-    // Here we allow time offsets that exceed signal boundaries, as long as we still have all data bits.
-    // I.e. we can afford to skip the first 7 or the last 7 Costas symbols, as long as we track how many
-    // sync symbols we included in the score, so the score is averaged.
-    for (candidate.time_sub = 0; candidate.time_sub < wf->time_osr; ++candidate.time_sub)
-    {
-        for (candidate.freq_sub = 0; candidate.freq_sub < wf->freq_osr; ++candidate.freq_sub)
-        {
-            for (candidate.time_offset = -10; candidate.time_offset < last_offset; ++candidate.time_offset)
-            {
-                for (candidate.freq_offset = 0; (candidate.freq_offset + num_tones - 1) < wf->num_bins; ++candidate.freq_offset)
-                {
-                    candidate.score = sync_fun(wf, &candidate);
-
-                    if (candidate.score < min_score)
-                        continue;
-
-                    // If the heap is full AND the current candidate is better than
-                    // the worst in the heap, we remove the worst and make space
-                    if ((heap_size == num_candidates) && (candidate.score > heap[0].score))
-                    {
-                        --heap_size;
-                        heap[0] = heap[heap_size];
-                        heapify_down(heap, heap_size);
-                    }
-
-                    // If there's free space in the heap, we add the current candidate
-                    if (heap_size < num_candidates)
-                    {
-                        heap[heap_size] = candidate;
-                        ++heap_size;
-                        heapify_up(heap, heap_size);
-                    }
-                }
-            }
+    int offsets = (wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20) + 10;
+    int phase = slice / offsets;
+    ftx_candidate_t candidate = {
+        .time_offset = slice % offsets - 10,
+        .time_sub = phase / wf->freq_osr,
+        .freq_sub = phase % wf->freq_osr,
+    };
+    int tones = wf->protocol == FTX_PROTOCOL_FT4 ? 4 : 8;
+    int (*score)(const ftx_waterfall_t*, const ftx_candidate_t*) = ft8_costas_score;
+    if (wf->protocol == FTX_PROTOCOL_FT4) score = ft4_sync_score;
+    if (wf->protocol == FTX_PROTOCOL_JS8) score = ft8_sync_score;
+    for (candidate.freq_offset = 0; candidate.freq_offset + tones <= wf->num_bins; ++candidate.freq_offset) {
+        candidate.score = score(wf, &candidate);
+        if (candidate.score < min_score) continue;
+        if (*size < capacity) {
+            heap[*size] = candidate;
+            ++*size;
+            heapify_up(heap, *size);
+        } else if (candidate.score > heap[0].score) {
+            heap[0] = candidate;
+            heapify_down(heap, *size);
         }
     }
+    return slice + 1 == offsets * wf->time_osr * wf->freq_osr;
+}
 
+void ftx_sort_peaks(ftx_candidate_t heap[], int heap_size)
+{
     // Sort the candidates by sync strength - here we benefit from the heap structure
     int len_unsorted = heap_size;
     while (len_unsorted > 1)
@@ -252,12 +253,10 @@ int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candi
         heapify_down(heap, len_unsorted);
     }
 
-    return heap_size;
 }
 
 static void ft4_extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174)
 {
-    const WF_ELEM_T* mag = get_cand_mag(wf, cand); // Pointer to 4 magnitude bins of the first symbol
 
     // Go over FSK tones and skip Costas sync symbols
     for (int k = 0; k < FT4_ND; ++k)
@@ -276,14 +275,13 @@ static void ft4_extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidat
         }
         else
         {
-            ft4_extract_symbol(mag + (sym_idx * wf->block_stride), log174 + bit_idx);
+            ft4_extract_symbol(get_row_mag(wf, cand, block), log174 + bit_idx);
         }
     }
 }
 
 static void ft8_extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174)
 {
-    const WF_ELEM_T* mag = get_cand_mag(wf, cand); // Pointer to 8 magnitude bins of the first symbol
 
     // Go over FSK tones and skip Costas sync symbols
     for (int k = 0; k < FT8_ND; ++k)
@@ -303,12 +301,12 @@ static void ft8_extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidat
         }
         else
         {
-            ft8_extract_symbol(mag + (sym_idx * wf->block_stride), log174 + bit_idx);
+            ft8_extract_symbol(get_row_mag(wf, cand, block), wf->amplitude, log174 + bit_idx);
         }
     }
 }
 
-static void ftx_normalize_logl(float* log174)
+static bool ftx_normalize_logl(float* log174)
 {
     // Compute the variance of log174
     float sum = 0;
@@ -322,36 +320,17 @@ static void ftx_normalize_logl(float* log174)
     float variance = (sum2 - (sum * sum * inv_n)) * inv_n;
 
     // Normalize log174 distribution and scale it with experimentally found coefficient
+    if (!(variance > 0.0f)) return false;
     float norm_factor = sqrtf(24.0f / variance);
     for (int i = 0; i < FTX_LDPC_N; ++i)
     {
         log174[i] *= norm_factor;
     }
+    return true;
 }
 
-bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status)
+static bool check_message(const ftx_waterfall_t *wf, const uint8_t plain174[], ftx_message_t *message, ftx_decode_status_t *status)
 {
-    float log174[FTX_LDPC_N]; // message bits encoded as likelihood
-    if (wf->protocol == FTX_PROTOCOL_FT4)
-    {
-        ft4_extract_likelihood(wf, cand, log174);
-    }
-    else
-    {
-        ft8_extract_likelihood(wf, cand, log174);
-    }
-
-    ftx_normalize_logl(log174);
-
-    uint8_t plain174[FTX_LDPC_N]; // message bits (0/1)
-    bp_decode(log174, max_iterations, plain174, &status->ldpc_errors);
-    // ldpc_decode(log174, max_iterations, plain174, &status->ldpc_errors);
-
-    if (status->ldpc_errors > 0)
-    {
-        return false;
-    }
-
     // Extract payload + CRC (first FTX_LDPC_K bits) packed into a byte array
     uint8_t a91[FTX_LDPC_K_BYTES];
     pack_bits(plain174, FTX_LDPC_K, a91);
@@ -390,6 +369,67 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
 
     // LOG(LOG_DEBUG, "Decoded message (CRC %04x), trying to unpack...\n", status->crc_extracted);
     return true;
+}
+
+static bool ft8_try(const ftx_waterfall_t *wf, const float llr[], int iterations, bool osd,
+                    ftx_message_t *message, ftx_decode_status_t *status)
+{
+    uint8_t bits[FTX_LDPC_N];
+    float belief[FTX_LDPC_N];
+    status->ldpc_errors = ft8_layered_decode(llr, iterations, bits, belief);
+    if (!status->ldpc_errors && check_message(wf, bits, message, status)) return true;
+    if (!osd) return false;
+    status->ldpc_errors = ft8_osd(llr, belief, bits);
+    return !status->ldpc_errors && check_message(wf, bits, message, status);
+}
+
+bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status)
+{
+    float llr[FTX_LDPC_N];
+    if (wf->protocol == FTX_PROTOCOL_FT4) {
+        uint8_t bits[FTX_LDPC_N];
+        ft4_extract_likelihood(wf, cand, llr);
+        if (!ftx_normalize_logl(llr)) return false;
+        bp_decode(llr, max_iterations, bits, &status->ldpc_errors);
+        return !status->ldpc_errors && check_message(wf, bits, message, status);
+    }
+    ft8_extract_likelihood(wf, cand, llr);
+    if (!ftx_normalize_logl(llr)) return false;
+    // Reprocessing can construct parity-valid words even on noise. Reserve
+    // it for peaks with clear Costas contrast before the independent CRC.
+    bool strong_sync = cand->score >= 18;
+    if (ft8_try(wf, llr, max_iterations, strong_sync, message, status)) return true;
+    if (!strong_sync) return false;
+
+    // A standard CQ fixes the 28-bit token to 2, its suffix flag to 0
+    // and the message type to 1. Only try this hypothesis when the received
+    // soft bits support it. All callsign and locator bits remain unknown.
+    float support = 0, magnitude = 0;
+    for (int i = 0; i < 29; ++i) {
+        support += i == 26 ? llr[i] : -llr[i];
+        magnitude += fabsf(llr[i]);
+    }
+    if (support <= 0.30f * magnitude) return false;
+    // Eight consecutive zero tones encode the start of CQ. Check their
+    // energy against the seven other tones before imposing any known bits.
+    // Random candidate peaks can have a positive soft-bit vote by chance.
+    float expected = 0.0f, others = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        int block = cand->time_offset + FT8_LENGTH_SYNC + k;
+        if (block < 0 || block >= wf->num_blocks) continue;
+        const uint8_t *row = get_row_mag(wf, cand, block);
+        float a = wf->amplitude[row[0]];
+        expected += a * a;
+        for (int tone = 1; tone < 8; ++tone) {
+            a = wf->amplitude[row[tone]];
+            others += a * a;
+        }
+    }
+    if (7.0f * expected <= 2.0f * others) return false;
+    for (int i = 0; i < 29; ++i) llr[i] = i == 26 ? 12.0f : -12.0f;
+    llr[74] = llr[75] = -12.0f;
+    llr[76] = 12.0f;
+    return ft8_try(wf, llr, max_iterations, true, message, status);
 }
 
 static float max2(float a, float b)
@@ -471,7 +511,7 @@ static void ft4_extract_symbol(const WF_ELEM_T* wf, float* logl)
 }
 
 // Compute unnormalized log likelihood log(p(1) / p(0)) of 3 message bits (1 FSK symbol)
-static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl)
+static void ft8_extract_symbol(const WF_ELEM_T* wf, const float* amplitude, float* logl)
 {
     // Cleaned up code for the simple case of n_syms==1
 #if 1
@@ -479,7 +519,7 @@ static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl)
 
     for (int j = 0; j < 8; ++j)
     {
-        s2[j] = WF_ELEM_MAG(wf[kFT8_Gray_map[j]]);
+        s2[j] = amplitude[wf[kFT8_Gray_map[j]]];
     }
 
     logl[0] = max4(s2[4], s2[5], s2[6], s2[7]) - max4(s2[0], s2[1], s2[2], s2[3]);

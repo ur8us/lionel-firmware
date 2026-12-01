@@ -18,6 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("--screens requires an output directory")?;
             return render_walkthrough(std::path::Path::new(&directory));
         }
+        if path == "--ft8-screens" {
+            let directory = args.next().ok_or("--ft8-screens requires an output directory")?;
+            return render_ft8_screens(std::path::Path::new(&directory));
+        }
         if path == "--drm-screens" {
             let directory = args
                 .next()
@@ -307,21 +311,7 @@ fn render_walkthrough(directory: &std::path::Path) -> Result<(), Box<dyn std::er
         &receiver,
         &mut display,
     )?;
-    let ft8_settings = Settings { mode: Mode::Usb, frequency: 3_573_000, ..receiver.applied() };
-    panel.decoder_cycle_percent = 52;
-    panel.add_received_messages(concat!(
-        "CQ K1ABC FN42 -12 dB\nG4ABC ON5ABC -11 -8 dB\nON5ABC G4ABC R-09 -14 dB\n",
-        "CQ EA3ABC JN11 -17 dB\nCQ DX DL1ABC JO62 +3 dB\nDL1ABC K3ABC -06 -2 dB\n",
-        "K3ABC DL1ABC R-10 -7 dB\nCQ F4ABC JN18 -21 dB\nCQ S51ABC JN76 -16 dB\n",
-        "CQ PA3ABC JO22 -14 dB\nS51ABC EI2ABC -05 -2 dB\nEI2ABC S51ABC R-03 +1 dB\n",
-        "CQ HB9ABC JN47 -9 dB\nCQ VK2ABC QF56 -20 dB\nCQ I2ABC JN45 -16 dB\n"
-    ));
-    draw(&mut display, &panel, &ft8_settings)?;
-    display.to_rgb_output_image(&output).save_png(directory.join("ft8-history-landscape.png"))?;
-    panel.orientation = 1;
-    let mut history_portrait = SimulatorDisplay::<Rgb565>::new(Size::new(172, 640));
-    draw(&mut history_portrait, &panel, &ft8_settings)?;
-    history_portrait.to_rgb_output_image(&output).save_png(directory.join("ft8-history-portrait.png"))?;
+    render_ft8_screens(directory)?;
     panel.orientation = 0;
     panel.clear_received_messages();
     panel.screen = Screen::Decoder;
@@ -551,5 +541,32 @@ fn render_drm_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
                 .save_png(directory.join(format!("{filename}-{suffix}.png")))?;
         }
     }
+    Ok(())
+}
+
+
+fn render_ft8_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(directory)?;
+    let mut panel = Panel::default();
+    panel.screen = Screen::DecoderHistory;
+    panel.decoder = Some(astra918_firmware::lionel_decoder::DecoderKind::Ft8);
+    let mut display = SimulatorDisplay::<Rgb565>::new(Size::new(640, 172));
+    let output = OutputSettingsBuilder::new().scale(1).build();
+    let ft8_settings = Settings { mode: Mode::Usb, frequency: 3_573_000, ..Settings::default() };
+    panel.decoder_cycle_percent = 52;
+    panel.last_slot_decodes = 6;
+    panel.add_received_messages(concat!(
+        "CQ K1ABC FN42\t-12 dB\nG4ABC ON5ABC -11\t-8 dB\nON5ABC G4ABC R-09\t-14 dB\n",
+        "CQ EA3ABC JN11\t-17 dB\nCQ DX DL1ABC JO62\t+3 dB\nDL1ABC K3ABC -06\t-2 dB\n",
+        "K3ABC DL1ABC R-10\t-7 dB\nCQ F4ABC JN18\t-21 dB\nCQ S51ABC JN76\t-16 dB\n",
+        "CQ PA3ABC JO22\t-14 dB\nS51ABC EI2ABC -05\t-2 dB\nEI2ABC S51ABC RR73\t+1 dB\n",
+        "CQ HB9ABC JN47\t-9 dB\nCQ VK2ABC QF56\t-20 dB\nCQ I2ABC JN45\t-16 dB\n"
+    ));
+    draw(&mut display, &panel, &ft8_settings)?;
+    display.to_rgb_output_image(&output).save_png(directory.join("ft8-history-landscape.png"))?;
+    panel.orientation = 1;
+    let mut history_portrait = SimulatorDisplay::<Rgb565>::new(Size::new(172, 640));
+    draw(&mut history_portrait, &panel, &ft8_settings)?;
+    history_portrait.to_rgb_output_image(&output).save_png(directory.join("ft8-history-portrait.png"))?;
     Ok(())
 }
