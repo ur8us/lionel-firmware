@@ -2781,6 +2781,11 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
         }
     }
     let Some(kind) = panel.decoder else { return Ok(()) };
+    use crate::lionel_decoder::DecoderKind;
+    let match_message_font = matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2);
+    // Eight 10-pixel time glyphs plus a gap on landscape FT screens.
+    let time_column = if match_message_font { 88 } else { 64 };
+    let message_width = 499 - (141 + time_column) as usize;
     let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
     let (heading, frequency, list) = if portrait {
         (Point::new(9, 95), Point::new(9, 115), Point::new(9, 144))
@@ -2802,30 +2807,42 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
         let color = history_color(message, settings.theme);
         // Keep UTC above the message in the narrow layout. Both layouts
         // preserve the full message and a fixed right-aligned signal column.
-        let (text_at, time_font) = if portrait {
-            (origin + Point::new(0, 12), &FONT_6X12)
-        } else {
-            (origin + Point::new(64, 0), &FONT_7X13)
-        };
-        Text::new(utc, origin, MonoTextStyle::new(time_font, Rgb565::WHITE)).draw(target)?;
-        let (font, columns) = if portrait {
+        let (font, columns) = if portrait && match_message_font {
+            // Reserve the rendered SNR width plus a gap. Each history entry
+            // has room for two message lines below its UTC timestamp.
+            let cells = |width: usize| (158 / width).saturating_sub(snr.len() + 1);
+            if length <= 2 * cells(7) { (&FONT_7X13, cells(7)) }
+            else if length <= 2 * cells(6) { (&FONT_6X12, cells(6)) }
+            else { (&FONT_5X8, cells(5)) }
+        } else if portrait {
             if length <= 32 { (&FONT_7X13, 16) }
             else if length <= 38 { (&FONT_6X12, 19) }
             else { (&FONT_5X8, 23) }
-        } else if length <= 29 {
-            (&FONT_10X20, 29)
-        } else if length <= 37 {
-            (&FONT_8X13, 37)
+        } else if length <= message_width / 10 {
+            (&FONT_10X20, message_width / 10)
+        } else if length <= message_width / 8 {
+            (&FONT_8X13, message_width / 8)
         } else {
-            (&FONT_6X12, 49)
+            (&FONT_6X12, message_width / 6)
         };
+        let time_font = if match_message_font { font } else if portrait { &FONT_6X12 } else { &FONT_7X13 };
+        let text_at = origin + if portrait {
+            Point::new(0, time_font.character_size.height as i32)
+        } else {
+            Point::new(time_column, 0)
+        };
+        Text::new(utc, origin, MonoTextStyle::new(time_font, Rgb565::WHITE)).draw(target)?;
         let style = MonoTextStyle::new(font, color);
         let (first, second) = wrap_history_message(message, columns);
         Text::new(first, text_at, style).draw(target)?;
         if !second.is_empty() {
             Text::new(second, text_at + Point::new(0, 13), style).draw(target)?;
         }
-        let (edge, font) = if portrait { (166, &FONT_6X12) } else { (568, &FONT_10X20) };
+        let (edge, font) = if portrait {
+            (166, if match_message_font { font } else { &FONT_6X12 })
+        } else {
+            (568, &FONT_10X20)
+        };
         Text::with_alignment(snr, Point::new(edge, text_at.y), MonoTextStyle::new(font, color),
                              Alignment::Right).draw(target)?;
     }
