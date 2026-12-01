@@ -10,9 +10,11 @@
 #define NBINS 480
 #define MAX_BLOCKS 150
 #define FT8_BLOCKS 91
+#define FT2_BLOCKS 188
+#define FT2_CANDIDATES 32
 #define FT8_WATERFALL_BYTES (FT8_BLOCKS * NBINS * 4)
 #define OTHER_WATERFALL_BYTES (MAX_BLOCKS * 144 * 4)
-#define FT8_SYNC_PEAKS 192
+#define FTX_SYNC_PEAKS 192
 #define DECODE_CANDIDATES 64
 #define FT8_MESSAGES 32
 
@@ -28,7 +30,7 @@ typedef struct {
     int fft_size, symbol_samples;
     int search_slice;
     bool ft4, js8, prepared;
-    ftx_candidate_t candidates[FT8_SYNC_PEAKS];
+    ftx_candidate_t candidates[FTX_SYNC_PEAKS];
     ftx_message_t decoded[FT8_MESSAGES];
     ftx_waterfall_t wf;
     float amplitude[256];
@@ -51,6 +53,12 @@ size_t lionel_ftx_other_workspace_bytes(void)
     return sizeof(lionel_ft8_t) + OTHER_WATERFALL_BYTES;
 }
 
+size_t lionel_ft2_workspace_bytes(void)
+{
+    // At 288 samples per symbol, FT2 covers 3 kHz in 72 tone bins.
+    return sizeof(lionel_ft8_t) + FT2_BLOCKS * 72 * 4;
+}
+
 void lionel_ft8_reset(lionel_ft8_t *decoder)
 {
     int frequency_osr = decoder->js8 ? 1 : 2;
@@ -58,7 +66,7 @@ void lionel_ft8_reset(lionel_ft8_t *decoder)
     int bins = decoder->ft4 ? decoder->symbol_samples / 4 : decoder->js8 ? 432 : NBINS;
     // FT2 includes the receiver's one-second pre-roll plus up to
     // 3.5 seconds of the slot, in the same workspace used by FT4.
-    int blocks = decoder->symbol_samples == 288 ? 188 : decoder->ft4 ? MAX_BLOCKS : decoder->js8 ? 93 : FT8_BLOCKS;
+    int blocks = decoder->symbol_samples == 288 ? FT2_BLOCKS : decoder->ft4 ? MAX_BLOCKS : decoder->js8 ? 93 : FT8_BLOCKS;
     decoder->wf = (ftx_waterfall_t){
         .max_blocks = blocks,
         .num_blocks = 0, .num_bins = bins,
@@ -76,7 +84,9 @@ void lionel_ft8_reset(lionel_ft8_t *decoder)
 
 lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
 {
-    if (bytes < (mode == 0 ? lionel_ft8_workspace_bytes() : lionel_ftx_other_workspace_bytes()) || (uintptr_t)memory % _Alignof(lionel_ft8_t) != 0) {
+    size_t required = mode == 0 ? lionel_ft8_workspace_bytes() :
+                      mode == 3 ? lionel_ft2_workspace_bytes() : lionel_ftx_other_workspace_bytes();
+    if (bytes < required || (uintptr_t)memory % _Alignof(lionel_ft8_t) != 0) {
         return NULL;
     }
 
@@ -90,7 +100,7 @@ lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
     if (!decoder->fft) {
         return NULL;
     }
-    if (mode == 0) {
+    if (!decoder->js8) {
         // Each stored half dB is a voltage ratio of 10^(1/40).
         decoder->amplitude[0] = 1.0f;
         for (int i = 1; i < 256; ++i)
@@ -98,7 +108,7 @@ lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
     }
     for (int i = 0; i <= decoder->symbol_samples / 2; i++) {
         float s = sinf(3.14159265358979323846f * i / decoder->symbol_samples);
-        decoder->window[i] = (decoder->js8 || decoder->ft4 ? s * s * 2.0f : (0.8f + 0.4f * s * s) * 4.0f) / (32768.f * decoder->symbol_samples);
+        decoder->window[i] = (decoder->js8 ? s * s * 2.0f : (0.8f + 0.4f * s * s) * 4.0f) / (32768.f * decoder->symbol_samples);
     }
     lionel_ft8_reset(decoder);
     return decoder;
@@ -184,16 +194,17 @@ int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
 
 static bool prepare_slice(lionel_ft8_t *decoder)
 {
-    bool ft8 = decoder->wf.protocol == FTX_PROTOCOL_FT8;
-    int capacity = ft8 ? FT8_SYNC_PEAKS : decoder->js8 ? 30 : DECODE_CANDIDATES;
-    if (!ftx_search_slice(&decoder->wf, capacity, decoder->candidates, ft8 ? 4 : 10,
+    bool refine_peaks = !decoder->js8;
+    int capacity = refine_peaks ? FTX_SYNC_PEAKS : 30;
+    if (!ftx_search_slice(&decoder->wf, capacity, decoder->candidates, refine_peaks ? 4 : 10,
                           decoder->search_slice++, &decoder->candidates_count)) return false;
     ftx_sort_peaks(decoder->candidates, decoder->candidates_count);
     // A strong station often wins several neighboring time/frequency cells.
     // Spend the bounded LDPC budget on distinct peaks across the passband.
-    if (decoder->wf.protocol == FTX_PROTOCOL_FT8) {
+    if (refine_peaks) {
         int kept = 0;
-        for (int i = 0; i < decoder->candidates_count && kept < DECODE_CANDIDATES; ++i) {
+        int limit = decoder->symbol_samples == 288 ? FT2_CANDIDATES : DECODE_CANDIDATES;
+        for (int i = 0; i < decoder->candidates_count && kept < limit; ++i) {
             ftx_candidate_t c = decoder->candidates[i];
             int t = 2 * c.time_offset + c.time_sub;
             int f = 2 * c.freq_offset + c.freq_sub;
@@ -259,9 +270,8 @@ static int estimate_snr(const ftx_waterfall_t *wf, const ftx_candidate_t *candid
     if (off == 0.0f) {
         return INT32_MIN;
     }
-    // Equivalent noise bandwidth in tone bins: Hann for FT4, and
-    // w(n) = 1 - 0.2 cos(2 pi n/N) for FT8 (1 + 0.2^2 / 2).
-    float enbw = ft4 ? 1.5f : 1.02f;
+    // The analysis window is 1 - 0.2 cos(2 pi n/N) in these modes.
+    float enbw = 1.02f;
     float ratio = (on / off - 1.0f) * (enbw * spacing / 2500.0f);
     if (!(ratio > 0.0f)) return INT32_MIN;
     float db = 10.0f * log10f(ratio);
@@ -278,7 +288,7 @@ int lionel_ft8_step(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int
         ftx_candidate_t *candidate = &decoder->candidates[decoder->next_candidate++];
         ftx_message_t message;
         ftx_decode_status_t status;
-        if (!ftx_decode_candidate(&decoder->wf, candidate, decoder->ft4 ? 10 : 20, &message, &status)) {
+        if (!ftx_decode_candidate(&decoder->wf, candidate, 20, &message, &status)) {
             return -1;
         }
 

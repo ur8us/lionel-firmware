@@ -4,6 +4,7 @@ use heapless::String;
 
 unsafe extern "C" {
     fn lionel_ft8_workspace_bytes() -> usize;
+    fn lionel_ft2_workspace_bytes() -> usize;
     fn lionel_ftx_other_workspace_bytes() -> usize;
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
@@ -30,6 +31,10 @@ impl<'a> Decoder<'a> {
     pub fn workspace_words() -> usize {
         // The C layout can differ between the host and the receiver.
         unsafe { lionel_ft8_workspace_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn ft2_workspace_words() -> usize {
+        unsafe { lionel_ft2_workspace_bytes() }.div_ceil(size_of::<u64>())
     }
 
     pub fn other_workspace_words() -> usize {
@@ -238,10 +243,40 @@ mod tests {
         }
     }
     #[test]
+    fn four_tone_modes_recover_weak_references_with_half_symbol_offset() {
+        let cases = [
+            (false, &include_bytes!("../tests/data/ft4-k1abc.wav")[..], 288, 13, "CQ K1ABC FN42", 1500),
+            (true, &include_bytes!("../tests/data/ft2-roundup.wav")[..], 144, 15, "KB0VHA KA1YQC R 539 MA", 1320),
+        ];
+        for (ft2, wav, half_symbol, attenuation, expected, hz) in cases {
+            let mode = if ft2 { 3 } else { 1 };
+            let words = if ft2 { Decoder::ft2_workspace_words() } else { Decoder::other_workspace_words() };
+            let mut workspace = vec![MaybeUninit::uninit(); words];
+            let mut decoder = Decoder::with_mode(&mut workspace, mode).unwrap();
+            let mut rng = 1u32;
+            // Keep the receiver's pre-roll and add noise even during silence.
+            for n in 0..102_000usize {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (((rng >> 16) as i32 - 32768) >> 3) as i16;
+                let signal = n.checked_sub(12_000 + half_symbol)
+                    .and_then(|i| wav.get(44 + 2 * i..46 + 2 * i))
+                    .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) / attenuation);
+                if decoder.push(signal + noise) { break; }
+            }
+            let message = decoder.next_message().expect("weak station");
+            assert_eq!(message.text, expected);
+            assert!(message.audio_hz.abs_diff(hz) <= 11);
+            assert!(decoder.next_message().is_none());
+        }
+    }
+
+    #[test]
     fn ft2_decodes_reference_gfsk_at_the_on_air_symbol_rate() {
         // Decodium gen_ft2wave, NSPS=288, known FT4/FT2 shared channel symbols.
         let wav = include_bytes!("../tests/data/ft2-roundup.wav");
-        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        let words = Decoder::ft2_workspace_words();
+        let mut workspace = vec![MaybeUninit::uninit(); words];
+        assert!(Decoder::ft2(&mut workspace[..words - 1]).is_none());
         for (preroll, missing) in [(12_000, 0), (16_800, 1_003)] {
             let mut decoder = Decoder::ft2(&mut workspace).unwrap();
             assert!(decoder.start_after_silence(preroll + missing));

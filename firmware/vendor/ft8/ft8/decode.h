@@ -44,7 +44,7 @@ typedef struct
     int time_osr;            ///< number of time subdivisions
     int freq_osr;            ///< number of frequency subdivisions
     WF_ELEM_T* mag;          ///< FFT magnitudes stored as uint8_t[blocks][time_osr][freq_osr][num_bins]
-    const float *amplitude;  ///< FT8 half-dB magnitude-to-voltage table
+    const float *amplitude;  ///< FT2/FT4/FT8 half-dB magnitude-to-voltage table
     int block_stride;        ///< Helper value = time_osr * freq_osr * num_bins
     ftx_protocol_t protocol; ///< Indicate if using FT4 or FT8
 } ftx_waterfall_t;

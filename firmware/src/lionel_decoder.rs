@@ -8,6 +8,14 @@ pub const TIMED_HISTORY_SAMPLES: usize = 12_000;
 pub const TIMED_HISTORY_WORDS: usize = TIMED_HISTORY_SAMPLES * size_of::<i16>() / size_of::<u64>();
 pub const MAX_HISTORY_LINE_BYTES: usize = 60;
 
+/// Recover the one-second pre-roll plus audio already received in a UTC slot.
+/// A short history at startup or after a stream gap is padded on the left.
+pub fn timed_replay_samples(phase_us: u32, retained: usize) -> (usize, usize) {
+    let wanted = TIMED_HISTORY_SAMPLES + (u64::from(phase_us) * 12_000 / 1_000_000) as usize;
+    let replay = wanted.min(retained);
+    (wanted - replay, replay)
+}
+
 // Keep the linker reserve for SRAM-only decoder sessions in sync with WSPR.
 const _: () = assert!(
     (TIMED_HISTORY_WORDS + crate::lionel_wspr::Decoder::WORKSPACE_WORDS) * size_of::<u64>()
@@ -189,10 +197,15 @@ impl DecoderKind {
         }
     }
 
+    pub fn timed_history_words(self) -> usize {
+        if self == Self::Ft2 { 2 * TIMED_HISTORY_WORDS } else { TIMED_HISTORY_WORDS }
+    }
+
     pub fn timed_state_words(self) -> Option<usize> {
         Some(match self {
             Self::Ft8 => crate::lionel_ft8::Decoder::workspace_words(),
-            Self::Ft2 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
+            Self::Ft2 => crate::lionel_ft8::Decoder::ft2_workspace_words(),
+            Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
             Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
             Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
             _ => return None,
@@ -429,6 +442,15 @@ mod tests {
 
     use super::*;
     #[test]
+    fn ft2_replays_previous_second_and_new_slot_while_finishing_fec() {
+        let retained = 2 * TIMED_HISTORY_SAMPLES;
+        assert_eq!(timed_replay_samples(0, retained), (0, 12_000));
+        assert_eq!(timed_replay_samples(650_000, retained), (0, 19_800));
+        assert_eq!(timed_replay_samples(650_000, 6_000), (13_800, 6_000));
+        assert_eq!(timed_replay_samples(1_100_000, retained), (1_200, retained));
+    }
+
+    #[test]
     fn last_slot_count_keeps_the_last_nonempty_run_until_exit() {
         let mut count = LastSlotCount::new();
         for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
@@ -544,7 +566,7 @@ mod tests {
             DecoderKind::Js8,
         ] {
             let words = kind.timed_state_words().unwrap();
-            let backend = &mut arena[TIMED_HISTORY_WORDS..][..words];
+            let backend = &mut arena[kind.timed_history_words()..][..words];
             let initialized = match kind {
                 DecoderKind::Ft8 | DecoderKind::Ft4 => {
                     crate::lionel_ft8::Decoder::new(backend, kind == DecoderKind::Ft4).is_some()

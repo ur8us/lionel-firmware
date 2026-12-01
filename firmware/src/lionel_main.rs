@@ -45,7 +45,7 @@ use astra918_firmware::{
     lionel_dcf39, lionel_dcf77,
     lionel_decoder::{
         AudioBlock, BLOCK_SAMPLES, DecoderKind, DecoderResult, StreamTracker,
-        TIMED_HISTORY_SAMPLES, TIMED_HISTORY_WORDS,
+        TIMED_HISTORY_SAMPLES, timed_replay_samples,
     },
     lionel_dsp::{NarrowSpeakerGain, ReceiveDsp},
     lionel_fst4w, lionel_ft8,
@@ -568,7 +568,7 @@ impl<'a> TimedSession<'a> {
         kind: DecoderKind,
         external_state: Option<&'a mut [MaybeUninit<u64>]>,
     ) -> Option<Self> {
-        let (history, state) = memory.split_at_mut_checked(TIMED_HISTORY_WORDS)?;
+        let (history, state) = memory.split_at_mut_checked(kind.timed_history_words())?;
         let state = external_state.unwrap_or(state);
         let decoder = match kind {
             DecoderKind::Wspr => TimedDecoder::Wspr(lionel_wspr::Decoder::new(state)?),
@@ -583,7 +583,7 @@ impl<'a> TimedSession<'a> {
         // SAFETY: The words above were initialized. Every i16 bit pattern is valid
         // and the word alignment also satisfies i16.
         let history = unsafe {
-            core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), TIMED_HISTORY_SAMPLES)
+            core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), size_of_val(history) / size_of::<i16>())
         };
         Some(Self { decoder, history, messages: heapless::Vec::new() })
     }
@@ -669,13 +669,7 @@ impl TimedDecoder<'_> {
     ) {
         messages.clear();
         match self {
-            Self::Ft(decoder) => {
-                decoder.prepare();
-                while active() && !messages.is_full() {
-                    let Some(message) = decoder.next_message() else { break };
-                    let _ = messages.push(message);
-                }
-            }
+            Self::Ft(_) => unreachable!("FT decoders publish incrementally"),
             Self::Wspr(decoder) => messages.extend(decoder.decode(active)),
             Self::Fst4w(decoder) => messages.extend(decoder.decode(active)),
             Self::Js8(decoder) => messages.extend(decoder.messages(slot, active)),
@@ -842,7 +836,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut last_page = u32::MAX;
     #[cfg(feature = "drm-hf")]
     let mut external = kind.timed_state_words()
-        .filter(|&words| words + TIMED_HISTORY_WORDS > workspace.len())
+        .filter(|&words| words + kind.timed_history_words() > workspace.len())
         .and_then(lionel_drm_runtime::allocate_timed_workspace);
     #[cfg(feature = "drm-hf")]
     let external_state = external.as_deref_mut();
@@ -862,7 +856,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_slot: Option<u64> = None;
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
-    let mut ft8_pending = false;
+    let mut ft_pending = false;
     let mut completed_slot = None;
     let mut history_slot = 0;
     let mut timed_wrong_mode = false;
@@ -879,11 +873,11 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 .is_err();
         }
         if let DecoderSession::Timed(timed) = &mut session {
-            if ft8_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
+            if ft_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
                 match decoder.poll_message() {
                     core::task::Poll::Ready(Some(message)) => { let _ = timed.messages.push(message); }
                     core::task::Poll::Ready(None) => {
-                        ft8_pending = false;
+                        ft_pending = false;
                         completed_slot = timed_slot;
                     }
                     core::task::Poll::Pending => {}
@@ -1167,22 +1161,25 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     let next_slot = |old| (old + 1) % slots_per_day;
                     // An RTC phase update may briefly put a queued sample back
                     // in the preceding slot near an edge. Keep the active slot.
-                    if timed_slot != Some(slot) && timed_slot != Some(next_slot(slot)) {
+                    // FT2 has two seconds of PCM retention. While the previous
+                    // FEC finishes, keep collecting the new slot in that ring.
+                    let finishing_previous = kind == DecoderKind::Ft2 && ft_pending
+                        && timed_slot.map(next_slot) == Some(slot) && phase_us < 1_000_000;
+                    if timed_slot != Some(slot) && timed_slot != Some(next_slot(slot)) && !finishing_previous {
                         // Give the new slot priority if a very late UTC correction
                         // shortens the time left for processing the previous one.
-                        if ft8_pending {
+                        if ft_pending {
                             completed_slot = timed_slot;
-                            ft8_pending = false;
+                            ft_pending = false;
                         }
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
-                        timed_collecting = if was_tracking && timed_len == timed_history.len() {
+                        let (missing, replay) = timed_replay_samples(phase_us, timed_len);
+                        timed_collecting = if was_tracking && kind != DecoderKind::Ft2 && timed_len == TIMED_HISTORY_SAMPLES {
                             decoder.reset();
                             true
                         } else if join_current_slot {
-                            let elapsed_samples = (u64::from(phase_us) * 12_000 / 1_000_000) as u32;
-                            let missing = timed_history.len() as u32 + elapsed_samples - timed_len as u32;
-                            let started = decoder.start_after_silence(missing);
+                            let started = decoder.start_after_silence(missing as u32);
                             defmt::info!("timed {} slot={} padding_samples={} receiving={}",
                                 kind.name(), slot, missing, started);
                             started
@@ -1192,8 +1189,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         if timed_collecting {
                             // RTC reads are not aligned to the second. The prior
                             // second covers the possible observation delay.
-                            let oldest = (timed_head + timed_history.len() - timed_len) % timed_history.len();
-                            for k in 0..timed_len {
+                            let oldest = (timed_head + timed_history.len() - replay) % timed_history.len();
+                            for k in 0..replay {
                                 let sample = timed_history[(oldest + k) % timed_history.len()];
                                 decoder.push(sample);
                             }
@@ -1217,10 +1214,10 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     timed_len = (timed_len + 1).min(timed_history.len());
                     if timed_collecting && decoder.push(*sample) {
                         timed_collecting = false;
-                        if kind == DecoderKind::Ft8 {
+                        if matches!(decoder, TimedDecoder::Ft(_)) {
                             timed_messages.clear();
                             timed_result_ready = false;
-                            ft8_pending = true;
+                            ft_pending = true;
                         } else {
                             decoder.collect_messages(
                                 timed_slot.unwrap_or(0),
@@ -1332,7 +1329,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             }
         }
-        if !ft8_pending && completed_slot.is_none() {
+        if !ft_pending && completed_slot.is_none() {
             cortex_m::asm::wfe();
         }
     }

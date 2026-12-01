@@ -1028,6 +1028,11 @@ static int unpack28(uint32_t n28, uint8_t ip, uint8_t i3, const ftx_callsign_has
         trim_copy(result, callsign);
     }
 
+    // A standard base call may have padding at the ends. Embedded spaces
+    // are unused source-code combinations and cannot be a station call.
+    if (strchr(result, ' ') != NULL)
+        return -1;
+
     int length = strlen(result);
     if (length < 3)
         return -1; // Callsign too short
