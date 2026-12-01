@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "decode.h"
+#include "coherent.h"
 #include "message.h"
 #include "kiss_fftr.h"
 
@@ -17,46 +18,65 @@
 #define FTX_SYNC_PEAKS 192
 #define DECODE_CANDIDATES 64
 #define FT8_MESSAGES 32
-#define DEEP_CANDIDATES 12
+#define DEEP_CANDIDATES 40
 
 typedef struct {
-    // Collection and post-capture search never use this storage together.
+    // FT8 decimates to 6 kHz and needs only half the longest FFT window.
+    // The other half holds FT8's capture scales and accepted codewords.
     union {
-        int16_t samples[NFFT];
+        int16_t full_window[NFFT];
         struct {
+            int16_t window[NFFT / 2];
+            uint16_t pcm_scale[2 * FT8_BLOCKS];
             ftx_candidate_t peaks[FT8_MESSAGES];
             uint8_t words[FT8_MESSAGES][FTX_LDPC_N_BYTES];
-            uint8_t active_bins[NBINS];
-        } residual;
-    };
+        } ft8;
+    } capture;
+    int16_t *samples;
     float window[NFFT / 2 + 1];
     int16_t fir[32];
     unsigned fir_pos, input_phase;
-    kiss_fft_cpx freqbuf[NFFT / 2 + 1];
+    // Collection and residual reconstruction use the FFT. Candidate
+    // analysis reuses its output space for the 125 Hz complex baseband.
+    union {
+        kiss_fft_cpx freqbuf[NFFT / 2 + 1];
+        ft8_baseband_t baseband[FT8_BLOCKS * FT8_BASEBAND_SPS];
+    };
     union { double align; uint8_t bytes[20000]; } workspace;
     kiss_fftr_cfg fft;
     int used, blocks, phase, candidates_count, next_candidate, decoded_count;
     int fft_size, symbol_samples;
     int search_slice;
-    bool ft4, js8, prepared, deep_pass;
-    int suppressed;
+    bool ft4, js8, prepared, deep_pass, capture_deep;
+    int unpacked, suppressed, rebuilt;
     unsigned deep_messages;
     ftx_candidate_t candidates[FTX_SYNC_PEAKS];
     ftx_message_t decoded[FT8_MESSAGES];
     ftx_waterfall_t wf;
     float amplitude[256];
-    uint8_t waterfall[];
+    uint8_t *waterfall, *pcm_nibbles;
+    uint8_t storage[];
 } lionel_ft8_t;
 
 _Static_assert(_Alignof(lionel_ft8_t) <= 8, "FT8 workspace requires more than 8-byte alignment");
 
-// One second of 12 kHz PCM and this backend share the 234 KiB SRAM arena.
+// The FT8 backend and its 24,000-byte pre-roll share the 234 KiB SRAM arena.
 _Static_assert(sizeof(lionel_ft8_t) + FT8_WATERFALL_BYTES + 24000 <= 234 * 1024,
                "FT8 no longer fits Lionel without PSRAM");
 
 size_t lionel_ft8_workspace_bytes(void)
 {
     return sizeof(lionel_ft8_t) + FT8_WATERFALL_BYTES;
+}
+
+size_t lionel_ft8_hot_bytes(void)
+{
+    return sizeof(lionel_ft8_t) + FT8_WATERFALL_BYTES / 4;
+}
+
+size_t lionel_ft8_grid_bytes(void)
+{
+    return FT8_WATERFALL_BYTES;
 }
 
 size_t lionel_ftx_other_workspace_bytes(void)
@@ -83,30 +103,37 @@ void lionel_ft8_reset(lionel_ft8_t *decoder)
         .num_blocks = 0, .num_bins = bins,
         .time_osr = time_osr, .freq_osr = frequency_osr, .mag = decoder->waterfall,
         .block_stride = bins * time_osr * frequency_osr,
-        .amplitude = decoder->amplitude,
+        .amplitude = decoder->amplitude, .pcm_nibbles = decoder->pcm_nibbles,
         .protocol = decoder->ft4 ? FTX_PROTOCOL_FT4 : decoder->js8 ? FTX_PROTOCOL_JS8 : FTX_PROTOCOL_FT8,
     };
+    if (decoder->wf.protocol == FTX_PROTOCOL_FT8)
+        memset(decoder->capture.ft8.pcm_scale, 0, sizeof(decoder->capture.ft8.pcm_scale));
     memset(decoder->fir, 0, sizeof(decoder->fir));
     decoder->fir_pos = decoder->input_phase = 0;
     decoder->used = decoder->blocks = decoder->phase = decoder->candidates_count = 0;
     decoder->next_candidate = decoder->decoded_count = decoder->search_slice = 0;
     decoder->prepared = false;
     decoder->deep_pass = false;
-    decoder->suppressed = 0;
+    decoder->unpacked = decoder->suppressed = decoder->rebuilt = 0;
     decoder->deep_messages = 0;
 }
 
-lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
+static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t *grid)
 {
     size_t required = mode == 0 ? lionel_ft8_workspace_bytes() :
                       mode == 3 ? lionel_ft2_workspace_bytes() : lionel_ftx_other_workspace_bytes();
+    if (grid) required = lionel_ft8_hot_bytes();
     if (bytes < required || (uintptr_t)memory % _Alignof(lionel_ft8_t) != 0) {
         return NULL;
     }
 
     lionel_ft8_t *decoder = memory;
+    decoder->waterfall = grid ? grid : decoder->storage;
+    decoder->pcm_nibbles = grid ? decoder->storage : NULL;
     decoder->ft4 = mode == 1 || mode == 3;
     decoder->js8 = mode == 2;
+    decoder->capture_deep = mode == 0;
+    decoder->samples = mode == 0 ? decoder->capture.ft8.window : decoder->capture.full_window;
     decoder->symbol_samples = mode == 3 ? 288 : decoder->ft4 ? 576 : decoder->js8 ? NFFT : NFFT / 2;
     decoder->fft_size = decoder->ft4 ? 2 * decoder->symbol_samples : NFFT;
     size_t fft_bytes = sizeof(decoder->workspace.bytes);
@@ -126,6 +153,73 @@ lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
     }
     lionel_ft8_reset(decoder);
     return decoder;
+}
+
+lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
+{
+    return init_decoder(memory, bytes, mode, NULL);
+}
+
+// On PSRAM-equipped boards DRM reserves part of the linker arena. Keep the
+// FFT, hypotheses and packed audio in the remaining SRAM. Only the large
+// spectrogram is allocated externally and only for this FT8 session.
+lionel_ft8_t *lionel_ft8_init_split(void *memory, size_t bytes, void *grid, size_t grid_bytes)
+{
+    if (!grid || grid_bytes < FT8_WATERFALL_BYTES) return NULL;
+    return init_decoder(memory, bytes, 0, grid);
+}
+
+static void ft8_store_row(lionel_ft8_t *decoder, uint8_t *destination, unsigned hop)
+{
+    // PSRAM writes go over the flash bus. Build both interleaved frequency
+    // phases locally and publish one contiguous row.
+    uint8_t staged[2 * NBINS];
+    uint8_t *row = decoder->pcm_nibbles ? staged : destination;
+    int symbol = decoder->symbol_samples;
+    float timebuf[NFFT];
+    for (int i = 0; i < symbol; i++) {
+        timebuf[i] = decoder->samples[i] * decoder->window[i <= symbol / 2 ? i : symbol - i];
+    }
+    memset(timebuf + symbol, 0, (decoder->fft_size - symbol) * sizeof(float));
+    kiss_fftr(decoder->fft, timebuf, decoder->freqbuf);
+    int bins = decoder->wf.num_bins;
+    int osr = decoder->wf.freq_osr;
+
+    for (int bin = 0; bin < bins; bin++) {
+        for (int sub = 0; sub < osr; sub++) {
+            kiss_fft_cpx z = decoder->freqbuf[bin * osr + sub];
+            float db = 10.f * log10f(1.e-12f + z.r * z.r + z.i * z.i);
+            int value = (int)(2.f * db + 240.f);
+            row[sub * bins + bin] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
+        }
+    }
+    if (decoder->capture_deep) {
+        // Each half symbol has 480 real samples and 960 magnitude cells.
+        // A block-floating four-bit recording shares the two low bits of
+        // each cell. The remaining six bits cover 126 dB in 2 dB steps.
+        int peak = 1;
+        for (int i = 0; i < symbol / 2; ++i) {
+            int x = decoder->samples[i];
+            if (x > peak)
+                peak = x;
+            if (-x > peak)
+                peak = -x;
+        }
+
+        decoder->capture.ft8.pcm_scale[hop] = peak;
+        uint8_t *packed = decoder->pcm_nibbles ? decoder->pcm_nibbles + hop * (NBINS / 2) : NULL;
+        int gain = (7 << 16) / peak;
+        for (int i = 0; i < symbol / 2; ++i) {
+            unsigned q = 8 + ((decoder->samples[i] * gain + 32768) >> 16);
+            row[2 * i] = (row[2 * i] & ~3) | (q & 3);
+            row[2 * i + 1] = (row[2 * i + 1] & ~3) | (q >> 2);
+            if (packed) {
+                if (i & 1) packed[i / 2] |= q << 4;
+                else packed[i / 2] = q;
+            }
+        }
+    }
+    if (row != destination) memcpy(destination, row, sizeof(staged));
 }
 
 int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
@@ -151,24 +245,9 @@ int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
     }
     decoder->samples[decoder->used++] = sample;
     if (decoder->used == symbol) {
-        float timebuf[NFFT];
-        for (int i = 0; i < symbol; i++) {
-            timebuf[i] = decoder->samples[i] * decoder->window[i <= symbol / 2 ? i : symbol - i];
-        }
-        memset(timebuf + symbol, 0, (decoder->fft_size - symbol) * sizeof(float));
-        kiss_fftr(decoder->fft, timebuf, decoder->freqbuf);
-        int bins = decoder->wf.num_bins;
-        int osr = decoder->wf.freq_osr;
-        uint8_t *row = decoder->waterfall + decoder->blocks * decoder->wf.block_stride
-            + decoder->phase * osr * bins;
-        for (int bin = 0; bin < bins; bin++) {
-            for (int sub = 0; sub < osr; sub++) {
-                kiss_fft_cpx z = decoder->freqbuf[bin * osr + sub];
-                float db = 10.f * log10f(1.e-12f + z.r * z.r + z.i * z.i);
-                int value = (int)(2.f * db + 240.f);
-                row[sub * bins + bin] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
-            }
-        }
+        unsigned hop = decoder->wf.time_osr*decoder->blocks + decoder->phase;
+        uint8_t *row = decoder->waterfall + hop*decoder->wf.freq_osr*decoder->wf.num_bins;
+        ft8_store_row(decoder, row, hop);
         decoder->used = decoder->wf.time_osr == 2 ? symbol / 2 : 0;
         if (decoder->used) {
             memmove(decoder->samples, decoder->samples + decoder->used, decoder->used * sizeof(decoder->samples[0]));
@@ -179,6 +258,11 @@ int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
         }
     }
     return decoder->blocks >= decoder->wf.max_blocks;
+}
+
+void lionel_ft8_set_capture_depth(lionel_ft8_t *decoder, bool deep)
+{
+    decoder->capture_deep = deep && decoder->wf.protocol == FTX_PROTOCOL_FT8;
 }
 
 int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
@@ -202,6 +286,7 @@ int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
     decoder->phase = rows % decoder->wf.time_osr;
     decoder->used = samples - rows * hop;
     memset(decoder->waterfall, 0, rows * decoder->wf.num_bins * decoder->wf.freq_osr);
+    if (decoder->pcm_nibbles) memset(decoder->pcm_nibbles, 0x88, rows * (NBINS / 2));
     memset(decoder->samples, 0, decoder->used * sizeof(decoder->samples[0]));
     return 1;
 }
@@ -212,7 +297,7 @@ static bool prepare_slice(lionel_ft8_t *decoder)
     int capacity = refine_peaks ? FTX_SYNC_PEAKS : 30;
     if (!ftx_search_slice(&decoder->wf, capacity, decoder->candidates, refine_peaks ? 4 : 10,
                           decoder->search_slice++, &decoder->candidates_count,
-                          decoder->deep_pass ? decoder->residual.active_bins : NULL)) return false;
+                          NULL)) return false;
     ftx_sort_peaks(decoder->candidates, decoder->candidates_count);
     // A strong station often wins several neighboring time/frequency cells.
     // Spend the bounded LDPC budget on distinct peaks across the passband.
@@ -294,57 +379,52 @@ static int estimate_snr(const ftx_waterfall_t *wf, const ftx_candidate_t *candid
     return (int)roundf(fminf(db, 49.0f));
 }
 
-// Remove a verified transmission's tone peaks from the stored magnitude
-// spectrum. At a half-symbol boundary the FFT sees two successive tones.
-static void suppress_ft8(lionel_ft8_t *decoder, int index)
+static void unpack_ft8_hop(lionel_ft8_t *decoder, int hop)
 {
-    const ftx_candidate_t *peak = &decoder->residual.peaks[index];
-    const uint8_t *word = decoder->residual.words[index];
-    int bit = 0;
-    for (int symbol = 0; symbol < FT8_NN; ++symbol) {
-        int k = symbol % FT8_SYNC_OFFSET;
-        int tone;
-        if (k < FT8_LENGTH_SYNC) {
-            tone = kFT8_Costas_pattern[k];
-        } else {
-            unsigned value = 0;
-            for (int j = 0; j < 3; ++j, ++bit)
-                value = 2 * value + ((word[bit / 8] >> (7 - bit % 8)) & 1);
-            tone = kFT8_Gray_map[value];
-        }
-        int center = 2 * (peak->freq_offset + tone) + peak->freq_sub;
-        int time = 2 * (peak->time_offset + symbol) + peak->time_sub;
-        for (int t = time - 1; t <= time + 1; ++t) {
-            if (t < 0 || t >= 2 * decoder->wf.num_blocks) continue;
-            uint8_t *row = decoder->waterfall + t * 2 * NBINS;
-            // Estimate the nearby background on both sides of the tone.
-            int sum = 0, count = 0;
-            for (int d = -7; d <= 7; ++d) {
-                if (d > -4 && d < 4) continue;
-                int f = center + d;
-                if (f < 0 || f >= 2 * NBINS) continue;
-                sum += row[(f % 2) * NBINS + f / 2];
-                ++count;
-            }
-            int floor = sum / count;
-            for (int d = -2; d <= 2; ++d) {
-                int f = center + d;
-                if (f < 0 || f >= 2 * NBINS) continue;
-                uint8_t *bin = &row[(f % 2) * NBINS + f / 2];
-                if (*bin > floor) *bin = floor;
-            }
-        }
+    uint8_t *row = decoder->waterfall + 2 * NBINS * hop;
+    int16_t *samples = decoder->samples;
+    const uint8_t *packed = decoder->pcm_nibbles ? decoder->pcm_nibbles + (NBINS / 2) * hop : NULL;
+    int scale = decoder->capture.ft8.pcm_scale[hop];
+    for (int j = 0; j < NBINS; ++j) {
+        int q = packed ? (packed[j / 2] >> (4 * (j & 1))) & 15 :
+                        (row[2*j] & 3) | ((row[2*j+1] & 3) << 2);
+        samples[j] = (q - 8) * scale / 7;
     }
-    for (int f = peak->freq_offset - 10; f <= peak->freq_offset + 10; ++f)
-        if (f >= 0 && f < NBINS) decoder->residual.active_bins[f] = 1;
+    memcpy(row, samples, NBINS * sizeof(*samples));
 }
 
-int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MESSAGE_LENGTH], int *hz, int *snr_db)
+int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MESSAGE_LENGTH], int *hz,
+                    int *snr_db)
 {
-    if (decoder->deep_pass && !allow_deep) return 0;
-    if (decoder->deep_pass && decoder->suppressed < decoder->decoded_count && !decoder->prepared) {
-        suppress_ft8(decoder, decoder->suppressed++);
-        return -1;
+    allow_deep = allow_deep && decoder->capture_deep;
+    if (decoder->deep_pass && !allow_deep)
+        return 0;
+    // After the ordinary pass the same bytes become linear PCM, then a
+    // residual spectrogram. Each poll subtracts one verified signal or
+    // reconstructs one overlapping FFT row, yielding to incoming audio.
+    if (decoder->deep_pass && !decoder->prepared) {
+        if (decoder->unpacked < 2 * decoder->wf.num_blocks) {
+            for (int i = 0; i < 4 && decoder->unpacked < 2 * decoder->wf.num_blocks; ++i)
+                unpack_ft8_hop(decoder, decoder->unpacked++);
+            return -1;
+        }
+        if (decoder->suppressed < decoder->decoded_count) {
+            int station = decoder->suppressed++;
+            ft8_subtract(decoder->waterfall, NBINS * 2 * decoder->wf.num_blocks,
+                         &decoder->capture.ft8.peaks[station], decoder->capture.ft8.words[station]);
+            return -1;
+        }
+        if (decoder->rebuilt < 2 * decoder->wf.num_blocks) {
+            int h = decoder->rebuilt++;
+            uint8_t *row = decoder->waterfall + 2 * NBINS * h;
+            const size_t hop_bytes = NBINS * sizeof(int16_t);
+            size_t n = h + 1 < 2 * decoder->wf.num_blocks ? 2 * hop_bytes : hop_bytes;
+            memcpy(decoder->samples, row, n);
+            if (n == hop_bytes)
+                memset(decoder->samples + NBINS, 0, hop_bytes);
+            ft8_store_row(decoder, row, h);
+            return -1;
+        }
     }
     if (!decoder->prepared) {
         prepare_slice(decoder);
@@ -353,10 +433,19 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
     if (decoder->next_candidate < decoder->candidates_count && decoder->decoded_count < FT8_MESSAGES) {
         ftx_candidate_t *candidate = &decoder->candidates[decoder->next_candidate++];
         ftx_message_t message;
-        ftx_decode_status_t status;
-        if (!ftx_decode_candidate(&decoder->wf, candidate, 20, &message, &status)) {
-            return -1;
+        ftx_decode_status_t status = {0};
+        bool ordinary = ftx_decode_candidate(&decoder->wf, candidate, 20, &message, &status);
+        bool coherent = false;
+        int retry_limit = decoder->deep_pass ? 26 : 32;
+        if (!ordinary && allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 &&
+            decoder->next_candidate <= retry_limit) {
+            coherent =
+                (candidate->score >= 9 && ft8_decode_whitened(&decoder->wf, candidate, &message, &status)) ||
+                ft8_decode_coherent(&decoder->wf, candidate, decoder->capture.ft8.pcm_scale, decoder->baseband, &message,
+                                    &status);
         }
+        if (!ordinary && !coherent)
+            return -1;
 
         bool duplicate = false;
         for (int i = 0; i < decoder->decoded_count; i++) {
@@ -369,25 +458,32 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
             return -1;
         }
 
+        // Additional hypotheses can occasionally yield a CRC-valid codeword
+        // on noise. Confirm marginal matches against the received phase.
+        int support_threshold = (coherent || decoder->deep_pass) ? 28 : 21;
+        if (decoder->capture_deep && candidate->score < support_threshold &&
+            ft8_waveform_support(&decoder->wf, candidate, decoder->capture.ft8.pcm_scale, decoder->baseband,
+                                 status.codeword) < 0.22f)
+            return -1;
         ftx_message_offsets_t offsets;
         if (ftx_message_decode(&message, 0, out, &offsets) != FTX_MESSAGE_RC_OK) {
             return -1;
         }
         if (decoder->wf.protocol == FTX_PROTOCOL_FT8 && !decoder->deep_pass) {
-            decoder->residual.peaks[decoder->decoded_count] = *candidate;
-            memcpy(decoder->residual.words[decoder->decoded_count], status.codeword, sizeof(status.codeword));
+            decoder->capture.ft8.peaks[decoder->decoded_count] = *candidate;
+            memcpy(decoder->capture.ft8.words[decoder->decoded_count], status.codeword, sizeof(status.codeword));
         }
-        if (decoder->deep_pass) ++decoder->deep_messages;
+        if (decoder->deep_pass || coherent)
+            ++decoder->deep_messages;
         decoder->decoded[decoder->decoded_count++] = message;
         float spacing = (decoder->ft4 ? 12000.0f : 6000.0f) / decoder->symbol_samples;
-        *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr)
-            * spacing + 0.5f);
+        *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr) * spacing +
+                    status.freq + 0.5f);
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
     if (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && !decoder->deep_pass &&
         decoder->decoded_count > 0 && decoder->decoded_count < FT8_MESSAGES) {
-        memset(decoder->residual.active_bins, 0, sizeof(decoder->residual.active_bins));
         decoder->deep_pass = true;
         decoder->prepared = false;
         decoder->search_slice = decoder->next_candidate = decoder->candidates_count = 0;
@@ -395,7 +491,6 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
     }
     return 0;
 }
-
 
 unsigned lionel_ft8_deep_messages(const lionel_ft8_t *decoder)
 {

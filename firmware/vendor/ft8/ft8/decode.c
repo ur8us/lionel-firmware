@@ -1,4 +1,5 @@
 #include "decode.h"
+#include "coherent.h"
 #include "constants.h"
 #include "crc.h"
 #include "ldpc.h"
@@ -469,7 +470,7 @@ static bool ftx_try_ldpc(const ftx_waterfall_t *wf, const float llr[], int itera
 
 // Each Gray-mapped bit compares the strongest of four tones with the
 // strongest of the complementary four.
-static void ft8_bit_metrics(const float s2[8], float logl[3])
+void ft8_bit_metrics(const float s2[8], float logl[3])
 {
     logl[0] = max4(s2[4], s2[5], s2[6], s2[7]) - max4(s2[0], s2[1], s2[2], s2[3]);
     logl[1] = max4(s2[2], s2[3], s2[6], s2[7]) - max4(s2[0], s2[1], s2[4], s2[5]);
@@ -628,6 +629,44 @@ static bool ft8_try_drift(const ftx_waterfall_t *wf, const ftx_candidate_t *peak
         ft8_extract_symbol(get_row_mag(wf, &c, block), wf->amplitude, llr + 3 * k);
     }
     return ftx_normalize_logl(llr) && ftx_try_ldpc(wf, llr, iterations, true, message, status);
+}
+
+bool ft8_decode_soft(const ftx_waterfall_t *wf, float llr[FTX_LDPC_N], ftx_message_t *message,
+                     ftx_decode_status_t *status)
+{
+    return ftx_normalize_logl(llr) && ftx_try_ldpc(wf, llr, 16, true, message, status);
+}
+
+bool ft8_decode_whitened(const ftx_waterfall_t *wf, const ftx_candidate_t *c, ftx_message_t *msg,
+                         ftx_decode_status_t *status)
+{
+    float llr[174], mean[8] = {0};
+    for (int k = 0; k < 58; k++) {
+        int b = c->time_offset + k + (k < 29 ? 7 : 14);
+        if (b < 0 || b >= wf->num_blocks)
+            continue;
+        const uint8_t *row = get_row_mag(wf, c, b);
+        for (int j = 0; j < 8; j++)
+            mean[j] += row[kFT8_Gray_map[j]];
+    }
+    for (int k = 0; k < 58; k++) {
+        int b = c->time_offset + k + (k < 29 ? 7 : 14);
+        float s[8] = {0};
+        if (b >= 0 && b < wf->num_blocks) {
+            const uint8_t *row = get_row_mag(wf, c, b);
+            float sum = 1;
+            for (int j = 0; j < 8; j++) {
+                int val = (int)(128 + row[kFT8_Gray_map[j]] - mean[j] / 58);
+                s[j] = wf->amplitude[val < 0 ? 0 : val > 255 ? 255 : val];
+                sum += s[j] * s[j];
+            }
+            float gain = 1 / sqrtf(sum);
+            for (int j = 0; j < 8; j++)
+                s[j] *= gain;
+        }
+        ft8_bit_metrics(s, llr + 3 * k);
+    }
+    return ft8_decode_soft(wf, llr, msg, status);
 }
 
 bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status)

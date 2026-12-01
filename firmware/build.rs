@@ -104,7 +104,7 @@ fn main() {
     ] {
         ft8.define(symbol, Some(format!("lionel_ft8_{symbol}").as_str()));
     }
-    for name in ["decode", "ldpc", "constants", "crc", "message", "text"] {
+    for name in ["decode", "coherent", "ldpc", "constants", "crc", "message", "text"] {
         ft8.file(format!("vendor/ft8/ft8/{name}.c"));
     }
     for name in ["kiss_fft", "kiss_fftr"] {

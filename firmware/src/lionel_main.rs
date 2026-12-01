@@ -46,7 +46,7 @@ use astra918_firmware::{
     lionel_dcf39, lionel_dcf77,
     lionel_decoder::{
         AudioBlock, BLOCK_SAMPLES, DecoderKind, DecoderResult, StreamTracker,
-        TIMED_HISTORY_SAMPLES, timed_replay_samples,
+        TIMED_HISTORY_SAMPLES, TimedHistory, timed_replay_samples,
     },
     lionel_dsp::{NarrowSpeakerGain, ReceiveDsp},
     lionel_fst4w, lionel_ft8,
@@ -434,6 +434,8 @@ use astra918_firmware::lionel_decoder::LastSlotCount;
 static TIMED_LAST_COUNT: Shared<LastSlotCount> = Mutex::new(RefCell::new(LastSlotCount::new()));
 // Wall time from a completed FT8 input window to delivery of its last result.
 static FT8_DEEP_TOTAL: AtomicU32 = AtomicU32::new(0);
+static FT8_MAX_STEP_US: AtomicU32 = AtomicU32::new(0);
+static FT8_MAX_REPLAY_US: AtomicU32 = AtomicU32::new(0);
 static FT8_SEARCH_US: AtomicU32 = AtomicU32::new(0);
 static FT8_LATE_SLOTS: AtomicU32 = AtomicU32::new(0);
 static DECODER_PAGE: AtomicU32 = AtomicU32::new(0);
@@ -563,7 +565,7 @@ impl Drop for Workspace {
 
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
-    history: &'a mut [i16],
+    history: TimedHistory<'a>,
     messages: heapless::Vec<lionel_ft8::Message, 32>,
 }
 
@@ -574,21 +576,30 @@ impl<'a> TimedSession<'a> {
         external_state: Option<&'a mut [MaybeUninit<u64>]>,
     ) -> Option<Self> {
         let (history, state) = memory.split_at_mut_checked(kind.timed_history_words())?;
-        let state = external_state.unwrap_or(state);
-        let decoder = match kind {
-            DecoderKind::Wspr => TimedDecoder::Wspr(lionel_wspr::Decoder::new(state)?),
-            DecoderKind::Fst4w => TimedDecoder::Fst4w(lionel_fst4w::Decoder::new(state)?),
-            DecoderKind::Js8 => {
-                TimedDecoder::Js8(astra918_firmware::lionel_js8::Decoder::new(state)?)
+        let split_ft8 = kind == DecoderKind::Ft8 && external_state.is_some()
+            && state.len() >= lionel_ft8::Decoder::hot_words();
+        let decoder = if split_ft8 {
+            TimedDecoder::Ft(lionel_ft8::Decoder::split(state, external_state?)?)
+        } else {
+            let state = external_state.unwrap_or(state);
+            match kind {
+                DecoderKind::Wspr => TimedDecoder::Wspr(lionel_wspr::Decoder::new(state)?),
+                DecoderKind::Fst4w => TimedDecoder::Fst4w(lionel_fst4w::Decoder::new(state)?),
+                DecoderKind::Js8 => TimedDecoder::Js8(astra918_firmware::lionel_js8::Decoder::new(state)?),
+                DecoderKind::Ft2 => TimedDecoder::Ft(lionel_ft8::Decoder::ft2(state)?),
+                _ => TimedDecoder::Ft(lionel_ft8::Decoder::new(state, kind == DecoderKind::Ft4)?),
             }
-            DecoderKind::Ft2 => TimedDecoder::Ft(lionel_ft8::Decoder::ft2(state)?),
-            _ => TimedDecoder::Ft(lionel_ft8::Decoder::new(state, kind == DecoderKind::Ft4)?),
         };
         history.fill(MaybeUninit::new(0));
         // SAFETY: The words above were initialized. Every i16 bit pattern is valid
         // and the word alignment also satisfies i16.
+        let bytes = size_of_val(history);
         let history = unsafe {
-            core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), size_of_val(history) / size_of::<i16>())
+            if kind == DecoderKind::Ft8 {
+                TimedHistory::Ft8(core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), bytes))
+            } else {
+                TimedHistory::Linear(core::slice::from_raw_parts_mut(history.as_mut_ptr().cast(), bytes / size_of::<i16>()))
+            }
         };
         Some(Self { decoder, history, messages: heapless::Vec::new() })
     }
@@ -842,6 +853,11 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     #[cfg(feature = "drm-hf")]
     let mut external = kind.timed_state_words()
         .filter(|&words| words + kind.timed_history_words() > workspace.len())
+        .map(|words| {
+            if kind == DecoderKind::Ft8 && workspace.len() >= kind.timed_history_words() + lionel_ft8::Decoder::hot_words() {
+                lionel_ft8::Decoder::grid_words()
+            } else { words }
+        })
         .and_then(lionel_drm_runtime::allocate_timed_workspace);
     #[cfg(feature = "drm-hf")]
     let external_state = external.as_deref_mut();
@@ -881,7 +897,12 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
         }
         if let DecoderSession::Timed(timed) = &mut session {
             if ft_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
-                match decoder.poll_message_with_depth(Instant::now().as_micros() < ft_deep_until_us) {
+                let step_started = Instant::now();
+                let result = decoder.poll_message_with_depth(step_started.as_micros() < ft_deep_until_us);
+                if kind == DecoderKind::Ft8 {
+                    FT8_MAX_STEP_US.fetch_max(step_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                }
+                match result {
                     core::task::Poll::Ready(Some(message)) => { let _ = timed.messages.push(message); }
                     core::task::Poll::Ready(None) => {
                         if kind == DecoderKind::Ft8 {
@@ -1173,10 +1194,10 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // An RTC phase update may briefly put a queued sample back
                     // in the preceding slot near an edge. Keep the active slot.
                     // Let FEC finish across a slot boundary while the ring
-                    // retains the new slot's actual audio. FT8 keeps a second
-                    // of PCM. Leave room for queued blocks at the handoff.
+                    // retains the new slot's audio. FT8 holds two seconds
+                    // of companded PCM. Leave room for queued blocks at handoff.
                     let grace_us = match kind {
-                        DecoderKind::Ft8 => 900_000,
+                        DecoderKind::Ft8 => 1_850_000,
                         DecoderKind::Ft2 => 1_000_000,
                         _ => 0,
                     };
@@ -1194,6 +1215,9 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         }
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
+                        if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
+                            ft.set_capture_depth(UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep)));
+                        }
                         let (missing, replay) = timed_replay_samples(phase_us, timed_len);
                         timed_collecting = if was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2) && timed_len == TIMED_HISTORY_SAMPLES {
                             decoder.reset();
@@ -1210,9 +1234,13 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             // RTC reads are not aligned to the second. The prior
                             // second covers the possible observation delay.
                             let oldest = (timed_head + timed_history.len() - replay) % timed_history.len();
+                            let replay_started = Instant::now();
                             for k in 0..replay {
-                                let sample = timed_history[(oldest + k) % timed_history.len()];
+                                let sample = timed_history.read((oldest + k) % timed_history.len());
                                 decoder.push(sample);
+                            }
+                            if kind == DecoderKind::Ft8 {
+                                FT8_MAX_REPLAY_US.fetch_max(replay_started.elapsed().as_micros() as u32, Ordering::Relaxed);
                             }
                         }
                         if !timed_result_ready && (timed_collecting || join_current_slot) {
@@ -1229,7 +1257,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     }
                 }
                 for sample in &block.samples[..usize::from(block.len)] {
-                    timed_history[timed_head] = *sample;
+                    timed_history.write(timed_head, *sample);
                     timed_head = (timed_head + 1) % timed_history.len();
                     timed_len = (timed_len + 1).min(timed_history.len());
                     if timed_collecting && decoder.push(*sample) {
@@ -1242,7 +1270,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             ft_deep_until_us = 0;
                             if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep))
                                 && let Some((_, phase_us)) = slot {
-                                ft_deep_until_us = block.capture_read_us + (period_us - u64::from(phase_us)) + 650_000;
+                                ft_deep_until_us = block.capture_read_us + (period_us - u64::from(phase_us)) + 1_600_000;
                             }
                             ft_search_started = Instant::now();
                             ft_pending = true;

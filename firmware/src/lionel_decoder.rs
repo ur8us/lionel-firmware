@@ -8,6 +8,43 @@ pub const TIMED_HISTORY_SAMPLES: usize = 12_000;
 pub const TIMED_HISTORY_WORDS: usize = TIMED_HISTORY_SAMPLES * size_of::<i16>() / size_of::<u64>();
 pub const MAX_HISTORY_LINE_BYTES: usize = 60;
 
+/// A short logarithmic PCM history retains two seconds of FT8 audio in
+/// the same SRAM as one second of linear PCM. Live samples stay linear.
+pub enum TimedHistory<'a> {
+    Linear(&'a mut [i16]),
+    Ft8(&'a mut [u8]),
+}
+
+impl TimedHistory<'_> {
+    pub fn len(&self) -> usize {
+        match self { Self::Linear(pcm) => pcm.len(), Self::Ft8(codes) => codes.len() }
+    }
+
+    pub fn write(&mut self, index: usize, sample: i16) {
+        match self {
+            Self::Linear(pcm) => pcm[index] = sample,
+            Self::Ft8(codes) => {
+                // G.711 mu-law magnitude with the sign in the high bit.
+                let biased = (u32::from(sample.unsigned_abs()) + 132).min(32767);
+                let exponent = 24 - biased.leading_zeros();
+                let mantissa = (biased >> (exponent + 3)) & 15;
+                codes[index] = ((sample < 0) as u8) << 7 | ((exponent << 4) | mantissa) as u8;
+            }
+        }
+    }
+
+    pub fn read(&self, index: usize) -> i16 {
+        match self {
+            Self::Linear(pcm) => pcm[index],
+            Self::Ft8(codes) => {
+                let code = codes[index];
+                let magnitude = (((i32::from(code & 15) * 8 + 132) << ((code >> 4) & 7)) - 132) as i16;
+                if code & 128 == 0 { magnitude } else { -magnitude }
+            }
+        }
+    }
+}
+
 /// Recover the one-second pre-roll plus audio already received in a UTC slot.
 /// A short history at startup or after a stream gap is padded on the left.
 pub fn timed_replay_samples(phase_us: u32, retained: usize) -> (usize, usize) {
@@ -441,6 +478,28 @@ mod tests {
     extern crate std;
 
     use super::*;
+    #[test]
+    fn ft8_history_compands_extremes_and_retains_the_next_slot() {
+        let mut bytes = std::vec![0u8; 2 * TIMED_HISTORY_SAMPLES];
+        let mut history = TimedHistory::Ft8(&mut bytes);
+        let mut previous = i16::MIN;
+        for value in i16::MIN..=i16::MAX {
+            history.write(0, value);
+            let restored = history.read(0);
+            assert!(restored >= previous);
+            // Half a quantizer step, including the mu-law bias.
+            assert!(u32::from(restored.abs_diff(value)) <= (u32::from(value.unsigned_abs()) + 132) / 32);
+            previous = restored;
+        }
+        history.write(0, 0);
+        assert_eq!(history.read(0), 0);
+        // Even when the previous scan uses all of its 1.6 second grace
+        // period, the ring contains every sample since the UTC boundary.
+        let (padding, replay) = timed_replay_samples(1_600_000, history.len());
+        assert_eq!((padding, replay), (7_200, 24_000));
+        assert!(padding <= TIMED_HISTORY_SAMPLES);
+    }
+
     #[test]
     fn ft2_replays_previous_second_and_new_slot_while_finishing_fec() {
         let retained = 2 * TIMED_HISTORY_SAMPLES;

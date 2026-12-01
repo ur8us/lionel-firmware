@@ -7,7 +7,11 @@ unsafe extern "C" {
     fn lionel_ft2_workspace_bytes() -> usize;
     fn lionel_ftx_other_workspace_bytes() -> usize;
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
+    fn lionel_ft8_hot_bytes() -> usize;
+    fn lionel_ft8_grid_bytes() -> usize;
+    fn lionel_ft8_init_split(memory: *mut c_void, bytes: usize, grid: *mut c_void, grid_bytes: usize) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
+    fn lionel_ft8_set_capture_depth(decoder: *mut c_void, deep: bool);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
@@ -32,6 +36,23 @@ impl<'a> Decoder<'a> {
     pub fn workspace_words() -> usize {
         // The C layout can differ between the host and the receiver.
         unsafe { lionel_ft8_workspace_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn hot_words() -> usize {
+        unsafe { lionel_ft8_hot_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn grid_words() -> usize {
+        unsafe { lionel_ft8_grid_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn split(hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        // Both disjoint buffers are exclusively borrowed for the decoder lifetime.
+        let state = unsafe {
+            lionel_ft8_init_split(hot.as_mut_ptr().cast(), size_of_val(hot),
+                                  grid.as_mut_ptr().cast(), size_of_val(grid))
+        };
+        Some(Self { state: NonNull::new(state)?, _memory: PhantomData })
     }
 
     pub fn ft2_workspace_words() -> usize {
@@ -72,6 +93,11 @@ impl<'a> Decoder<'a> {
     pub fn reset(&mut self) {
         // The exclusive borrow keeps the initialized C state at a stable address.
         unsafe { lionel_ft8_reset(self.state.as_ptr()) }
+    }
+
+    /// Choose the recording format before starting a fresh slot.
+    pub fn set_capture_depth(&mut self, deep: bool) {
+        unsafe { lionel_ft8_set_capture_depth(self.state.as_ptr(), deep) }
     }
 
     /// Reset and pad the missing start of a cycle. Returns false if the
@@ -364,6 +390,49 @@ mod tests {
             } else {
                 assert_eq!(received.len(), 1);
                 assert_eq!(decoder.deep_messages(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ft8_deep_recovers_fractional_carrier_with_multi_symbol_metrics() {
+        let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        let mut memory = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words()];
+        let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words()];
+        // The two noise realizations require two- and three-symbol metrics
+        // respectively. Both use a carrier between the coarse FFT cells.
+        for (seed, amplitude) in [(5u32, 33.0), (2, 33.0)] {
+            for (deep, split) in [(false, false), (true, false), (true, true)] {
+                let mut decoder = if split {
+                    Decoder::split(&mut hot, &mut grid)
+                } else {
+                    Decoder::new(&mut memory, false)
+                }.unwrap();
+                decoder.set_capture_depth(deep);
+                let mut rng = seed;
+                let mut phase = 0.0f64;
+                for n in 0..192_000usize {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((rng >> 16) as i32 - 32768) as f64 * (650.0 / 32768.0);
+                    let tone = n.checked_sub(18_813).and_then(|i| tones.get(i / 1920));
+                    let signal = tone.map_or(0.0, |tone| {
+                        phase += core::f64::consts::TAU / 12_000.0 * (1260.7 + 6.25 * f64::from(tone - b'0'));
+                        amplitude * phase.cos()
+                    });
+                    if decoder.push((noise + signal) as i16) { break; }
+                }
+                decoder.prepare();
+                let message = decoder.next_message();
+                if deep {
+                    let message = message.expect("fractional-bin FT8");
+                    assert_eq!(message.text, "CQ K1ABC FN42");
+                    assert_eq!(message.audio_hz, 1261);
+                    assert_eq!(decoder.deep_messages(), 1);
+                    assert!(decoder.next_message().is_none());
+                } else {
+                    assert!(message.is_none());
+                }
             }
         }
     }
