@@ -124,7 +124,7 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     {
         return Some((60, 40));
     }
-    if screen == Screen::DrmStations {
+    if matches!(screen, Screen::DrmStations | Screen::DrmScan) {
         let key = crate::lionel_drm_schedule::key(true, x, y)?;
         let center = crate::lionel_drm_schedule::bounds(false, key)?.center();
         return Some((center.x as u16, center.y as u16));
@@ -360,7 +360,6 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         Rectangle::new(Point::new(5,29),Size::new(162,105)).into_styled(btn).draw(target)?;
         Text::new("Frequency:",Point::new(36,45),text).draw(target)?;
         crate::lionel_ui::draw_frequency(target,s,true)?;
-        crate::lionel_ui::draw_medium_text(target,"MHz",Point::new(64,102),Rgb565::WHITE)?;
         draw_receive_status(target, panel, s, recording)?;
         let mut antenna=String::<16>::new();let _=write!(antenna,"Antenna: {}",s.antenna_label());
         Text::new(&antenna,Point::new((172-antenna.len() as i32*10)/2,268),text).draw(target)?;
@@ -451,6 +450,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::DrmStations {
         return crate::lionel_drm_schedule::draw(target, panel, true);
     }
+    if panel.screen == Screen::DrmScan {
+        return crate::lionel_drm_schedule::draw_scan(target, panel, true);
+    }
     if panel.screen == Screen::DeviceInfo {
         return crate::lionel_ui::draw_device_info(target, panel.device_info, true);
     }
@@ -495,18 +497,24 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             crate::lionel_drm::draw_playback_volume(target, panel, s, true)?;
         }
         if let Some(kind) = panel.decoder {
+            let timed = panel.shows_decoder_cycle();
             Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
+            if timed {
+                crate::lionel_ui::draw_decoder_total(target, panel, true)?;
+                crate::lionel_ui::draw_decoder_cycle(target, panel, true)?;
+            }
             if kind == crate::lionel_decoder::DecoderKind::Dmr {
                 crate::lionel_ui::draw_dmr_text(target, &panel.decoder_text, s, true)?;
             } else {
-                crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, 140, 15, 12)?;
+                let first_line_y = if timed { 151 } else { 140 };
+                crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, first_line_y, 15, 12)?;
             }
             let presets = !panel.decoder_presets().is_empty();
             if presets || kind == crate::lionel_decoder::DecoderKind::Dmr {
                 crate::lionel_ui::draw_decoder_frequency(
                     target,
                     s.frequency,
-                    Point::new(10, 118),
+                    Point::new(10, if timed { 115 } else { 118 }),
                     text,
                 )?;
             }
@@ -529,10 +537,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         return Ok(());
     }
     let labels: [&str; 6] = match panel.screen {
-        Screen::More if cfg!(feature = "basic-receiver") => ["SETTINGS", "", "", "", "", ""],
-        Screen::More => ["DECODERS", "SETTINGS", "FM ANALYSIS", "RDS",
-            "SPECTRUM",
-            if panel.drm_available { "DRM STATIONS" } else { "" }],
+        Screen::More | Screen::MoreNext => panel.more_labels(),
         Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE"],
         Screen::DecodersMore => [
             "FT4",
@@ -555,9 +560,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             } else {
                 ""
             },
-            "",
-            "",
+            "FT2",
+            "MT63",
         ],
+        Screen::Mt63Settings => crate::lionel_ui::mt63_labels(s),
         Screen::Mode => ["LSB", "USB", "CW", s.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match s.mode {
             Mode::Lsb | Mode::Usb => ["1800 Hz", "2400 Hz", "3000 Hz", "", "", ""],

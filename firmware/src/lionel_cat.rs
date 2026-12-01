@@ -1,5 +1,6 @@
 //! Kenwood-style receive-only CAT for Lionel.
 use crate::lionel::{MAX_FREQUENCY, MIN_FREQUENCY, Mode, Settings};
+use crate::lionel_dcf77::DateTime;
 use core::fmt::Write;
 use heapless::String;
 
@@ -18,6 +19,9 @@ pub enum Command {
     KeyerSpeed,
     LowCutoff,
     Ack,
+    Utc(Option<DateTime>),
+    DrmMonitor(Option<u32>),
+    TouchStatus,
 }
 
 #[derive(Default)]
@@ -85,7 +89,32 @@ fn parse(input: &[u8]) -> Result<Command, ()> {
         b"PS" => Ok(Command::Power),
         b"KS" => Ok(Command::KeyerSpeed),
         b"SL" => Ok(Command::LowCutoff),
+        b"ZZUT" => Ok(Command::Utc(None)),
+        b"ZZDR" => Ok(Command::DrmMonitor(None)),
+        b"ZZTP" => Ok(Command::TouchStatus),
+        b"ZZDR0" => Ok(Command::DrmMonitor(Some(0))),
         b"AI0" | b"FR0" | b"RX" => Ok(Command::Ack),
+        _ if input.len() == 15 && input.starts_with(b"ZZDR") => {
+            let digits = core::str::from_utf8(&input[4..]).map_err(|_| ())?;
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) { return Err(()); }
+            let hz: u32 = digits.parse().map_err(|_| ())?;
+            crate::lionel_drm_schedule::ScanBand::Hf.includes(hz)
+                .then_some(Command::DrmMonitor(Some(hz))).ok_or(())
+        }
+        _ if input.len() == 18 && input.starts_with(b"ZZUT") => {
+            let digits = &input[4..];
+            if !digits.iter().all(u8::is_ascii_digit) { return Err(()); }
+            let pair = |i| (digits[i] - b'0') * 10 + (digits[i + 1] - b'0');
+            let mut utc = DateTime {
+                year: u16::from(pair(0)) * 100 + u16::from(pair(2)),
+                month: pair(4), day: pair(6), weekday: 0,
+                hour: pair(8), minute: pair(10), second: pair(12),
+            };
+            if utc.year == 2000 || utc.second > 59 { return Err(()); }
+            let days = utc.minute_number().ok_or(())? / 1440;
+            utc.weekday = ((days + 5) % 7 + 1) as u8;
+            Ok(Command::Utc(Some(utc)))
+        }
         _ if input.len() == 6 && input.starts_with(b"FW") => {
             let mut width = 0u16;
             for &digit in &input[2..] {
@@ -114,6 +143,17 @@ fn parse(input: &[u8]) -> Result<Command, ()> {
         }
         _ => Err(()),
     }
+}
+
+pub fn utc_reply(utc: Option<DateTime>) -> String<64> {
+    let mut reply = String::new();
+    if let Some(utc) = utc {
+        let _ = write!(reply, "ZZUT{:04}{:02}{:02}{:02}{:02}{:02};",
+            utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second);
+    } else {
+        let _ = reply.push_str("?;");
+    }
+    reply
 }
 
 fn mode_digit(mode: Mode) -> u8 {
@@ -186,7 +226,7 @@ pub fn reply(settings: Settings, command: Command) -> String<64> {
         Command::Width(None) if settings.filter() <= 9999 => {
             let _ = write!(response, "FW{:04};", settings.filter());
         }
-        Command::Width(None) => {
+        Command::Width(None) | Command::DrmMonitor(_) | Command::TouchStatus => {
             let _ = response.push_str("?;");
         }
         Command::Width(Some(value))
@@ -224,6 +264,27 @@ pub fn reply(settings: Settings, command: Command) -> String<64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drm_monitor_accepts_only_hf_frequencies_and_an_explicit_stop() {
+        assert_eq!(parse(b"ZZDR"), Ok(Command::DrmMonitor(None)));
+        assert_eq!(parse(b"ZZDR0"), Ok(Command::DrmMonitor(Some(0))));
+        assert_eq!(parse(b"ZZDR00006110000"), Ok(Command::DrmMonitor(Some(6_110_000))));
+        assert_eq!(parse(b"ZZDR00002999999"), Err(()));
+        assert_eq!(parse(b"ZZDR00030000000"), Err(()));
+        assert_eq!(parse(b"ZZDR00006X10000"), Err(()));
+    }
+
+    #[test]
+    fn utc_extension_validates_calendar_and_echoes_utc() {
+        assert_eq!(parse(b"ZZUT"), Ok(Command::Utc(None)));
+        let Command::Utc(Some(date)) = parse(b"ZZUT20261130191823").unwrap() else { panic!() };
+        assert_eq!(date.weekday, 1);
+        assert_eq!(utc_reply(Some(date)), "ZZUT20261130191823;");
+        assert_eq!(parse(b"ZZUT20260229191823"), Err(()));
+        assert_eq!(parse(b"ZZUT20261130241823"), Err(()));
+        assert_eq!(parse(b"ZZUT20261130191860"), Err(()));
+    }
 
     #[test]
     fn session_reset_discards_partial_and_overflowed_commands() {

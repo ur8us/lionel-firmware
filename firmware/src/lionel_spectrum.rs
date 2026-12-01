@@ -93,7 +93,149 @@ impl Window {
     }
 }
 
+pub const fn audio_window(mode: crate::lionel::Mode) -> Window {
+    use crate::lionel::Mode;
+    Window { low: 0, span: match mode {
+        Mode::Usb | Mode::Lsb | Mode::Cw => 3_000,
+        Mode::Am | Mode::Nfm => 8_000,
+        Mode::Wfm => 15_000,
+    }}
+}
+
+/// FFT rate after any fixed measurement-only anti-alias decimation.
+pub const fn audio_rate(mode: crate::lionel::Mode) -> u32 {
+    if matches!(mode, crate::lionel::Mode::Wfm) { 48_000 } else { mode.profile().iq_rate }
+}
+
+/// Feed the plot ahead of the selected listening filter. Narrow modes receive
+/// original I/Q. WFM receives the existing half-scale, 240 ksps discriminator.
+pub struct AudioProbe {
+    mode: crate::lionel::Mode,
+    detector: crate::lionel::AmDetector,
+    oscillator: crate::lionel_dsp::AmCarrier,
+    dc: f32,
+    previous: Option<(i16, i16)>,
+    bfo_phase: u32,
+    bfo_increment: u32,
+    wfm_filter: crate::lionel_dsp::Fir<81>,
+    wfm_phase: u8,
+}
+
+impl AudioProbe {
+    pub fn new(settings: &crate::lionel::Settings) -> Self {
+        Self {
+            mode: settings.mode, detector: settings.am_detector,
+            oscillator: Default::default(), dc: 0.0, previous: None, bfo_phase: 0,
+            bfo_increment: ((u64::from(settings.cw_pitch) << 32) / 12_000) as u32,
+            wfm_filter: crate::lionel_dsp::Fir::new(22_000.0, 240_000.0), wfm_phase: 0,
+        }
+    }
+
+    pub fn is_real(&self) -> bool {
+        use crate::lionel::{Mode, AmDetector};
+        !matches!(self.mode, Mode::Usb | Mode::Lsb)
+            && !(self.mode == Mode::Am && matches!(self.detector, AmDetector::SyncUsb | AmDetector::SyncLsb))
+    }
+
+    pub fn iq(&mut self, i: i16, q: i16) -> (i16, i16) {
+        use crate::lionel::{Mode, AmDetector};
+        match self.mode {
+            Mode::Usb => (i, q),
+            Mode::Lsb => (i, q.saturating_neg()),
+            Mode::Cw => {
+                let k = (self.bfo_phase >> 22) as usize;
+                self.bfo_phase = self.bfo_phase.wrapping_add(self.bfo_increment);
+                let sine = &crate::dsp_tables::SINE;
+                let sample = (f32::from(i) * f32::from(sine[(k + 256) & 1023])
+                    - f32::from(q) * f32::from(sine[k])) / 32768.0;
+                (sample as i16, 0)
+            }
+            Mode::Am => {
+                let (i, q) = (f32::from(i) / 32768.0, f32::from(q) / 32768.0);
+                let (audio, imag) = match self.detector {
+                    AmDetector::Envelope => (libm::sqrtf(i*i + q*q), 0.0),
+                    detector => {
+                        let (re, im, _) = self.oscillator.rotate(i, q);
+                        (re, match detector {
+                            AmDetector::SyncUsb => im, AmDetector::SyncLsb => -im, _ => 0.0
+                        })
+                    }
+                };
+                self.dc += 0.001 * (audio - self.dc);
+                (((audio - self.dc) * 32768.0) as i16, (imag * 32768.0) as i16)
+            }
+            Mode::Nfm => {
+                let hz = self.previous.replace((i, q)).map_or(0, |previous|
+                    crate::lionel_dsp::dmr_discriminator(previous, (i, q)));
+                ((f32::from(hz) * (32768.0 / 2500.0)) as i16, 0)
+            }
+            Mode::Wfm => unreachable!(),
+        }
+    }
+
+    pub fn wfm(&mut self, phase: i16) -> Option<(i16, i16)> {
+        self.wfm_filter.push(2.0 * f32::from(phase));
+        self.wfm_phase += 1;
+        if self.wfm_phase != 5 { return None; }
+        self.wfm_phase = 0;
+        Some((self.wfm_filter.output() as i16, 0))
+    }
+}
+
 pub type Row = [u8; COLUMNS];
+
+/// Display limits in sixteenths of a dB, offset from −100 dBFS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayScale {
+    bottom: u16,
+    top: u16,
+}
+
+impl Default for DisplayScale {
+    fn default() -> Self {
+        Self { bottom: 0, top: 100 * 16 }
+    }
+}
+
+impl DisplayScale {
+    pub fn update(previous: Option<Self>, row: &Row) -> Option<Self> {
+        let mut histogram = [0u16; 101];
+        let mut measured = 0u16;
+        for &level in row.iter().filter(|&&level| level != UNMEASURED) {
+            histogram[usize::from(level.min(100))] += 1;
+            measured += 1;
+        }
+        if measured < 16 {
+            return previous;
+        }
+        let percentile = |percent: u32| {
+            let rank = u32::from(measured - 1) * percent / 100;
+            let mut seen = 0;
+            histogram.iter().position(|&count| {
+                seen += u32::from(count);
+                seen > rank
+            }).unwrap_or(100) as u16
+        };
+        // Keep the noise near the bottom and let isolated strong carriers
+        // reach the top without reducing the contrast of weaker signals.
+        let bottom = percentile(35).saturating_sub(4).min(70);
+        let top = (percentile(98) + 8).clamp(bottom + 30, 100);
+        let target = Self { bottom: bottom * 16, top: top * 16 };
+        let Some(old) = previous else { return Some(target); };
+        let steps = if old.bottom.abs_diff(target.bottom) >= 12 * 16 { 2 } else { 6 };
+        let smooth = |old, new| (old * (steps - 1) + new + steps / 2) / steps;
+        Some(Self { bottom: smooth(old.bottom, target.bottom), top: smooth(old.top, target.top) })
+    }
+
+    pub fn dbfs_bounds(self) -> (i16, i16) {
+        (((self.bottom + 8) / 16) as i16 - 100, ((self.top + 8) / 16) as i16 - 100)
+    }
+
+    pub fn position(self, level: u8, extent: u16) -> u16 {
+        let value = (u16::from(level) * 16).clamp(self.bottom, self.top);
+        (u32::from(value - self.bottom) * u32::from(extent) / u32::from(self.top - self.bottom)) as u16
+    }
+}
 
 pub struct FftAnalyzer<const FFT: usize, const HALF: usize> {
     samples: [Complex; FFT],
@@ -238,11 +380,13 @@ impl<const FFT: usize, const HALF: usize> FftAnalyzer<FFT, HALF> {
         let bin = |hz: i32| libm::roundf(hz as f32 * FFT as f32 / rate as f32) as i32;
         let start = bin(low);
         let available = bin(high) + 1 - start;
-        assert!(available >= N as i32);
+        assert!(available > 0 && N > 0);
         core::array::from_fn(|x| {
-            // Each pixel owns a disjoint, nonempty range of FFT bins.
+            // Peak-pool disjoint bins where possible. If the panel has more
+            // pixels than bins, repeat bins rather than inventing resolution.
             let edge = |x: usize| start + (available * x as i32) / N as i32;
-            let peak = (edge(x)..edge(x + 1)).fold(0.0_f32, |peak, bin| {
+            let first = edge(x);
+            let peak = (first..edge(x + 1).max(first + 1)).fold(0.0_f32, |peak, bin| {
                 let (i, q) = self.samples[(bin as usize) & (FFT - 1)];
                 let gain = if real && bin != 0 && bin != FFT as i32 / 2 { 4.0 } else { 1.0 };
                 peak.max(gain * (i * i + q * q))
@@ -297,7 +441,7 @@ impl History {
     pub const ROWS: usize = 114;
     pub const BYTES: usize = Self::ROWS * COLUMNS / 2;
 
-    pub fn push(&mut self, storage: &mut [u8], serial: u32, row: &Row) {
+    pub fn push(&mut self, storage: &mut [u8], serial: u32, row: &Row, scale: DisplayScale) {
         if self.count != 0 && serial == self.row {
             return;
         }
@@ -305,7 +449,7 @@ impl History {
             if level == UNMEASURED {
                 0
             } else {
-                1 + (u16::from(level.min(100)) * 14 / 100) as u8
+                1 + scale.position(level, 14) as u8
             }
         };
         let width = COLUMNS / 2;
@@ -339,6 +483,109 @@ mod tests {
     use super::*;
 
     const FFT: usize = 1024;
+
+    #[test]
+    fn audio_fft_peaks_at_the_correct_cursor_frequency_in_every_span() {
+        use crate::lionel::Mode;
+        for (mode, tone) in [(Mode::Cw, 700), (Mode::Am, 7200), (Mode::Nfm, 7300), (Mode::Wfm, 14_000)] {
+            let view = audio_window(mode);
+            let rate = audio_rate(mode);
+            let mut fft = FftAnalyzer::<2048, 1024>::new();
+            for n in 0..2048 {
+                let phase = core::f32::consts::TAU * (n * tone) as f32 / rate as f32;
+                assert_eq!(fft.push((16_000.0 * libm::sinf(phase)) as i16, 0), n == 2047);
+            }
+            let row: Row = fft.measure_band(rate, 0, view.span as i32, true);
+            let (peak, level) = row.iter().enumerate().max_by_key(|(_, value)| *value).unwrap();
+            assert!(view.frequency_at(peak).abs_diff(tone) < 2 * view.span / COLUMNS as u32);
+            assert!(*level >= 91 && *level <= 95);
+        }
+    }
+
+    #[test]
+    fn prefilter_probe_displays_tones_above_each_listening_passband() {
+        use crate::lionel::{AmDetector, Mode, Settings};
+        use core::f32::consts::TAU;
+        for (mode, detector, tone) in [
+            (Mode::Usb, AmDetector::Envelope, 2700),
+            (Mode::Lsb, AmDetector::Envelope, 2700),
+            (Mode::Cw, AmDetector::Envelope, 1900),
+            (Mode::Am, AmDetector::Envelope, 4200),
+            (Mode::Am, AmDetector::Sync, 4200),
+            (Mode::Am, AmDetector::SyncUsb, 4200),
+            (Mode::Am, AmDetector::SyncLsb, 4200),
+            (Mode::Nfm, AmDetector::Envelope, 5800),
+            (Mode::Wfm, AmDetector::Envelope, 13_500),
+        ] {
+            let mut settings = Settings { mode, am_detector: detector, ..Default::default() };
+            assert!(settings.set_filter(mode.filters()[0]));
+            let mut probe = AudioProbe::new(&settings);
+            let mut fft = FftAnalyzer::<2048, 1024>::new();
+            let input_rate = if mode == Mode::Wfm { 240_000 } else { audio_rate(mode) };
+            let mut count = 0;
+            for n in 0..50_000 {
+                let t = TAU * n as f32 / input_rate as f32;
+                let signal = t * tone as f32;
+                let sample = match mode {
+                    Mode::Wfm => probe.wfm((7000.0 * signal.sin()) as i16),
+                    Mode::Am => {
+                        let re = 15000.0 + 5000.0 * signal.cos();
+                        let sign = if detector == AmDetector::SyncLsb { -1.0 } else { 1.0 };
+                        Some(probe.iq(re as i16, (sign * 5000.0 * signal.sin()) as i16))
+                    }
+                    mode => {
+                        let angle = match mode {
+                            Mode::Nfm => 0.2 * signal.sin(),
+                            Mode::Lsb => -signal,
+                            Mode::Cw => t * (tone - u32::from(settings.cw_pitch)) as f32,
+                            _ => signal,
+                        };
+                        Some(probe.iq((15000.0 * angle.cos()) as i16, (15000.0 * angle.sin()) as i16))
+                    }
+                };
+                if let Some((i, q)) = sample {
+                    count += 1;
+                    if count > 2048 && fft.push(i, q) { break; }
+                }
+            }
+            assert_eq!(count, 4096);
+            let view = audio_window(mode);
+            let row: Row = fft.measure_band(audio_rate(mode), 0, view.span as i32, probe.is_real());
+            let (peak, &level) = row.iter().enumerate().max_by_key(|(_, v)| *v).unwrap();
+            assert!(view.frequency_at(peak).abs_diff(tone) < 40 && level > 75,
+                "{mode:?} {detector:?} peak {} level {level}", view.frequency_at(peak));
+        }
+    }
+
+    #[test]
+    fn narrowing_usb_audio_rejects_a_tone_that_remains_on_the_plot() {
+        use crate::lionel::{Mode, Settings};
+        use crate::lionel_dsp::ReceiveDsp;
+        let measure = |bandwidth| {
+            let mut settings = Settings { mode: Mode::Usb, ..Default::default() };
+            assert!(settings.set_filter(bandwidth));
+            let mut playback = ReceiveDsp::new(&settings).unwrap();
+            let mut probe = AudioProbe::new(&settings);
+            let mut fft = FftAnalyzer::<2048, 1024>::new();
+            let mut speaker_peak = 0;
+            for n in 0..4096 {
+                let phase = core::f32::consts::TAU * 2650.0 * n as f32 / 24000.0;
+                let iq = ((15000.0 * phase.cos()) as i16, (15000.0 * phase.sin()) as i16);
+                let frame = playback.process(iq.0, iq.1);
+                let (i, q) = probe.iq(iq.0, iq.1);
+                if n >= 2048 {
+                    if let Some(s) = frame.speaker { speaker_peak = speaker_peak.max(s.unsigned_abs()); }
+                    fft.push(i,q);
+                }
+            }
+            let row: Row = fft.measure_band(24_000, 0, 3_000, false);
+            (speaker_peak, row)
+        };
+        let (narrow, narrow_plot) = measure(1800);
+        let (wide, wide_plot) = measure(3000);
+        assert!(wide > 1000 && narrow < wide / 8, "wide {wide}, narrow {narrow}");
+        assert_eq!(wide_plot, narrow_plot);
+    }
 
     #[test]
     fn fm_plot_pixels_have_separate_fft_bins_across_every_span() {
@@ -411,19 +658,43 @@ mod tests {
     }
 
     #[test]
+    fn auto_contrast_resolves_weak_signals_and_tracks_a_changing_noise_floor() {
+        let mut row = [18; COLUMNS];
+        row[0..30].fill(UNMEASURED);
+        row[64] = 24;
+        row[256] = 96;
+        let quiet = DisplayScale::update(None, &row).unwrap();
+        assert_eq!(quiet.dbfs_bounds(), (-86, -56));
+        assert_eq!(quiet.position(96, 100), 100);
+        assert!(quiet.position(24, 100) - quiet.position(18, 100) >= 20);
+        assert_eq!(DisplayScale::update(Some(quiet), &[UNMEASURED; COLUMNS]), Some(quiet));
+
+        row.fill(38);
+        row[64] = 44;
+        let mut tracking = DisplayScale::update(Some(quiet), &row).unwrap();
+        assert_eq!(tracking.dbfs_bounds(), (-76, -46));
+        for _ in 0..30 {
+            tracking = DisplayScale::update(Some(tracking), &row).unwrap();
+        }
+        assert_eq!(tracking.dbfs_bounds(), (-66, -36));
+        assert!(tracking.position(44, 100).abs_diff(quiet.position(24, 100)) <= 1);
+    }
+
+    #[test]
     fn waterfall_scrolls_once_per_completed_row_and_retains_gaps() {
         let mut history = History::default();
         let mut storage = [0; History::BYTES];
         let mut row = [UNMEASURED; COLUMNS];
         row[1] = 100;
-        history.push(&mut storage, 51, &row);
+        history.push(&mut storage, 51, &row, DisplayScale::default());
         assert_eq!(history.level(&storage, 0, 0), 0);
         assert_eq!(history.level(&storage, 1, 0), 15);
-        history.push(&mut storage, 51, &row);
+        history.push(&mut storage, 51, &row, DisplayScale::default());
         assert_eq!(history.level(&storage, 1, 1), 0);
-        row[0] = 50;
-        history.push(&mut storage, 52, &row);
-        assert_eq!(history.level(&storage, 0, 0), 8);
+        row[0] = 45;
+        let scale = DisplayScale::update(None, &[35; COLUMNS]).unwrap();
+        history.push(&mut storage, 52, &row, scale);
+        assert_eq!(history.level(&storage, 0, 0), 7);
         assert_eq!(history.level(&storage, 1, 1), 15);
     }
 

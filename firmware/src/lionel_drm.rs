@@ -1154,6 +1154,10 @@ pub fn draw<
         Screen::Drm => {
             let title = panel.active_decoder().map_or("DRM B", |kind| kind.name());
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
+            if panel.drm_sd_saved {
+                let position = if portrait { Point::new(8, 139) } else { Point::new(285, 21) };
+                Text::new("SD SAVED", position, MonoTextStyle::new(&FONT_7X13, ACCENT)).draw(target)?;
+            }
             let favorite = favorite_button_bounds(portrait);
             let saved = panel.drm_favorite_index(settings).is_some();
             let label = if saved {

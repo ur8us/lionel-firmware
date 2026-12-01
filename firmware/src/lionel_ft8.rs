@@ -1,4 +1,4 @@
-//! FT8 and FT4 extraction using the MIT-licensed ft8_lib and BSD KISS FFT.
+//! FT8, FT4 and FT2 extraction using the MIT-licensed ft8_lib and BSD KISS FFT.
 use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 use heapless::String;
 
@@ -33,6 +33,10 @@ impl<'a> Decoder<'a> {
 
     pub fn new(memory: &'a mut [MaybeUninit<u64>], ft4: bool) -> Option<Self> {
         Self::with_mode(memory, i32::from(ft4))
+    }
+
+    pub fn ft2(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Self::with_mode(memory, 3)
     }
 
     pub(crate) fn js8(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
@@ -194,6 +198,25 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn ft2_decodes_reference_gfsk_at_the_on_air_symbol_rate() {
+        // Decodium gen_ft2wave, NSPS=288, known FT4/FT2 shared channel symbols.
+        let wav = include_bytes!("../tests/data/ft2-roundup.wav");
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        for (preroll, missing) in [(12_000, 0), (16_800, 1_003)] {
+            let mut decoder = Decoder::ft2(&mut workspace).unwrap();
+            assert!(decoder.start_after_silence(preroll + missing));
+            for pair in wav[44 + 2 * missing as usize..].chunks_exact(2) {
+                decoder.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            while !decoder.push(0) {}
+            assert!(decoder.prepare() > 0);
+            assert!(core::iter::from_fn(|| decoder.next_message()).any(|message|
+                message.text == "KB0VHA KA1YQC R 539 MA" && message.audio_hz.abs_diff(1320) < 22
+                && message.snr_db.is_some()));
+        }
+    }
+
     #[test]
     fn decodes_ft4_roundup_exchange() {
         // WSJT-X genft4 tone sequence for KB0VHA KA1YQC R 539 MA.

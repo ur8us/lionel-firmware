@@ -14,6 +14,7 @@ pub struct Time {
 pub struct Reading {
     pub time: Time,
     pub weekday: Option<u8>, // Monday = 1
+    pub utc: Option<crate::lionel_dcf77::DateTime>,
 }
 
 impl Time {
@@ -35,7 +36,7 @@ pub enum Action {
     HourUp,
     MinuteDown,
     MinuteUp,
-    ZeroSeconds,
+    RoundMinute,
 }
 fn bcd(value: u8) -> u8 {
     (value / 10) << 4 | value % 10
@@ -57,7 +58,7 @@ pub fn decode(raw: [u8; 3]) -> Option<Time> {
 }
 fn decode_reading([second, minute, hour, day, weekday, month, year]: [u8; 7]) -> Option<Reading> {
     let time = decode([second, minute, hour])?;
-    let calendar_weekday = || {
+    let calendar = || {
         let year = decimal(year, 99)?;
         // An oscillator-starting manual time edit leaves the reset year in place.
         if !time.valid || year == 0 {
@@ -68,15 +69,19 @@ fn decode_reading([second, minute, hour, day, weekday, month, year]: [u8; 7]) ->
             month: decimal(month & 0x1f, 12)?,
             day: decimal(day & 0x3f, 31)?,
             weekday: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
+            hour: time.hour,
+            minute: time.minute,
+            second: time.second,
         };
         let days = date.minute_number()? / 1440;
         let expected = ((days + 5) % 7 + 1) as u8; // 2000-01-01 was Saturday.
-        (weekday & 7 == expected % 7).then_some(expected)
+        (weekday & 7 == expected % 7).then_some(crate::lionel_dcf77::DateTime {
+            weekday: expected,
+            ..date
+        })
     };
-    Some(Reading { time, weekday: calendar_weekday() })
+    let utc = calendar();
+    Some(Reading { time, weekday: utc.map(|date| date.weekday), utc })
 }
 
 pub async fn read<I: I2c>(bus: &mut I) -> Result<Option<Reading>, I::Error> {
@@ -116,21 +121,20 @@ pub async fn set_utc<I: I2c>(
     Ok(true)
 }
 
-/// Adjust one register only, so ticking seconds are not overwritten when
-/// changing the hour or minute of an already valid clock.
+/// Hour and minute controls write only their own register on a valid clock.
 pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Error> {
+    let (register, increment, modulus) = match action {
+        Action::HourDown => (6, 23, 24),
+        Action::HourUp => (6, 1, 24),
+        Action::MinuteDown => (5, 59, 60),
+        Action::MinuteUp => (5, 1, 60),
+        Action::RoundMinute => return round_minute(bus).await,
+    };
     let mut raw = [0; 3];
     bus.write_read(ADDRESS, &[4], &mut raw).await?;
     let valid = decode(raw).filter(|time| time.valid);
-    let hour = valid.map_or(0, |time| time.hour);
-    let minute = valid.map_or(0, |time| time.minute);
-    let (register, value) = match action {
-        Action::HourDown => (6, (hour + 23) % 24),
-        Action::HourUp => (6, (hour + 1) % 24),
-        Action::MinuteDown => (5, (minute + 59) % 60),
-        Action::MinuteUp => (5, (minute + 1) % 60),
-        Action::ZeroSeconds => (4, 0),
-    };
+    let current = valid.map_or(0, |time| if register == 6 { time.hour } else { time.minute });
+    let value = (current + increment) % modulus;
     if valid.is_some() {
         bus.write(ADDRESS, &[register, bcd(value)]).await?;
     } else {
@@ -140,6 +144,42 @@ pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Erro
         initial[usize::from(register - 3)] = bcd(value);
         bus.write(ADDRESS, &initial).await?;
     }
+    Ok(true)
+}
+
+async fn round_minute<I: I2c>(bus: &mut I) -> Result<bool, I::Error> {
+    let Some(reading) = read(bus).await?.filter(|reading| reading.time.valid) else {
+        bus.write(ADDRESS, &[4, 0, 0, 0]).await?;
+        return Ok(true);
+    };
+    let Time { hour, minute, second, .. } = reading.time;
+    if second < 30 {
+        bus.write(ADDRESS, &[4, 0]).await?;
+        return Ok(true);
+    }
+
+    let next_minute = (minute + 1) % 60;
+    let next_hour = (hour + u8::from(next_minute == 0)) % 24;
+    if next_hour == 0 && next_minute == 0 && let Some(mut utc) = reading.utc {
+        // A single write advances both the clock and the known calendar.
+        utc.hour = 0;
+        utc.minute = 0;
+        utc.second = 0;
+        utc.weekday = utc.weekday % 7 + 1;
+        if utc.day == crate::lionel_dcf77::month_days(utc.year, utc.month) {
+            utc.day = 1;
+            if utc.month == 12 {
+                utc.month = 1;
+                utc.year = if utc.year == 2099 { 2000 } else { utc.year + 1 };
+            } else {
+                utc.month += 1;
+            }
+        } else {
+            utc.day += 1;
+        }
+        return set_utc(bus, utc).await;
+    }
+    bus.write(ADDRESS, &[4, 0, bcd(next_minute), bcd(next_hour)]).await?;
     Ok(true)
 }
 
@@ -258,12 +298,43 @@ mod tests {
         assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0x59, 0x59, 0));
         assert!(block_on(adjust(&mut bus, Action::MinuteUp)).unwrap());
         assert_eq!((bus.regs[4], bus.regs[5], bus.regs[6]), (0x59, 0, 0));
-        assert!(block_on(adjust(&mut bus, Action::ZeroSeconds)).unwrap());
-        assert_eq!(bus.regs[4], 0);
         assert!(block_on(read(&mut bus)).unwrap().unwrap().time.valid);
         assert!(block_on(adjust(&mut bus, Action::HourDown)).unwrap());
         assert!(block_on(adjust(&mut bus, Action::MinuteDown)).unwrap());
         assert_eq!((bus.regs[5], bus.regs[6]), (0x59, 0x23));
+    }
+
+    #[test]
+    fn seconds_button_rounds_to_the_nearest_minute() {
+        for (before, after) in [
+            ([0x29, 0x33, 0x12], [0, 0x33, 0x12]),
+            ([0x30, 0x33, 0x12], [0, 0x34, 0x12]),
+            ([0x46, 0x33, 0x12], [0, 0x34, 0x12]),
+            ([0x59, 0x59, 0x12], [0, 0, 0x13]),
+            ([0x30, 0x59, 0x23], [0, 0, 0]),
+        ] {
+            let mut bus = Bus { regs: [0; 16], pointer: 0 };
+            bus.regs[4..7].copy_from_slice(&before);
+            assert!(block_on(adjust(&mut bus, Action::RoundMinute)).unwrap());
+            assert_eq!(bus.regs[4..7], after);
+        }
+    }
+
+    #[test]
+    fn rounding_past_midnight_updates_the_calendar_and_weekday() {
+        for (before, after) in [
+            ([0x28, 3, 0x02, 0x24], [0x29, 4, 0x02, 0x24]),
+            ([0x28, 1, 0x02, 0x22], [0x01, 2, 0x03, 0x22]),
+            ([0x31, 3, 0x12, 0x25], [0x01, 4, 0x01, 0x26]),
+        ] {
+            let mut bus = Bus { regs: [0; 16], pointer: 0 };
+            bus.regs[4..7].copy_from_slice(&[0x46, 0x59, 0x23]);
+            bus.regs[7..11].copy_from_slice(&before);
+            assert!(block_on(adjust(&mut bus, Action::RoundMinute)).unwrap());
+            assert_eq!(&bus.regs[4..7], &[0, 0, 0]);
+            assert_eq!(bus.regs[7..11], after);
+            assert!(block_on(read(&mut bus)).unwrap().unwrap().utc.is_some());
+        }
     }
 
     #[test]
@@ -273,7 +344,7 @@ mod tests {
             (Action::HourUp, 1, 0),
             (Action::MinuteDown, 0, 59),
             (Action::MinuteUp, 0, 1),
-            (Action::ZeroSeconds, 0, 0),
+            (Action::RoundMinute, 0, 0),
         ] {
             let mut bus = Bus { regs: [0xff; 16], pointer: 0 };
             assert!(block_on(read(&mut bus)).unwrap().is_none());

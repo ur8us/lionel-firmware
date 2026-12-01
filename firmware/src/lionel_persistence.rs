@@ -81,6 +81,9 @@ pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favo
         entry[4] = u8::from(favorite.vhf);
         entry[5..].copy_from_slice(&favorite.label);
     }
+    page[251] = u8::from(settings.rf_waterfall) | (u8::from(settings.audio_waterfall) << 1)
+        | (match settings.mt63_width { 500 => 1, 2000 => 2, _ => 0 } << 2)
+        | (u8::from(settings.mt63_short) << 4);
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -186,7 +189,13 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
             }
         }
     }
+    // Older records left the last payload byte erased.
+    let views = if is_v6 && page[251] < 32 { page[251] } else { 0 };
     let settings = Settings {
+        mt63_width: match (views >> 2) & 3 { 1 => 500, 2 => 2000, _ => 1000 },
+        mt63_short: views & 16 != 0,
+        rf_waterfall: views & 1 != 0,
+        audio_waterfall: views & 2 != 0,
         squelch_enabled,
         audio_agc,
         wfm_step: if is_v6 && page[58] == 0 { 50_000 } else { crate::lionel::WFM_TUNING_STEP },
@@ -381,7 +390,7 @@ mod tests {
         use AudioAgc::{Fast, Off, Slow};
         let settings = Settings {
             audio_agc: [Fast, Off, Slow, Fast],
-            steps: [100, 10, 10_000, 1_000],
+            steps: [100, 10, 5_000, 5_000],
             ..Settings::default()
         };
         let mut page = record(settings, 78);

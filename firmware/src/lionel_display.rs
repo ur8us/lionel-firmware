@@ -459,7 +459,7 @@ mod tests {
         use crate::lionel_spectrum::{COLUMNS, History};
         let mut history = History::default();
         let mut data = vec![0; History::BYTES];
-        history.push(&mut data, 1, &[100; COLUMNS]);
+        history.push(&mut data, 1, &[100; COLUMNS], Default::default());
         let mut panel = Panel::default();
         panel.screen = Screen::Spectrum;
         panel.orientation = 2;
@@ -486,42 +486,50 @@ mod tests {
 
     #[test]
     fn cached_decoder_cycle_matches_full_render_in_every_orientation() {
+        use crate::lionel_decoder::DecoderKind;
         let mut reference = super::Frame::new();
         let mut previous = super::Frame::new();
         let mut tile = [0; STRIP_BYTES];
         let mut panel = Panel::default();
-        panel.screen = Screen::DecoderHistory;
-        panel.decoder = Some(crate::lionel_decoder::DecoderKind::Ft8);
-        for orientation in 0..4 {
-            panel.orientation = orientation;
-            reference.set_orientation(orientation);
-            previous.set_orientation(orientation);
-            for theme in 0..5 {
-                let settings = Settings { theme, ..Settings::default() };
-                previous.set_native_rows(0..640);
-                panel.decoder_cycle_percent = 0;
-                lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
-                for percent in [33, 98, 0, 12] {
-                    panel.decoder_cycle_percent = percent;
-                    lionel_ui::draw(&mut reference, &panel, &settings).unwrap();
-                    let damage = lionel_ui::decoder_cycle_damage(&panel);
-                    let rows = if orientation >= 2 {
-                        640 - damage.end..640 - damage.start
-                    } else {
-                        damage
-                    };
-                    assert!(!rows.is_empty() && rows.end < 640);
-                    let row_bytes = NATIVE_WIDTH * 2;
-                    for first in (0..640).step_by(STRIP_ROWS) {
-                        Strip::oriented(first, &mut tile, orientation).unwrap().draw_panel(&panel, &settings);
-                        let start = first * row_bytes;
-                        assert!(tile == reference.pixels()[start..start + STRIP_BYTES],
-                            "tile differs at orientation {orientation}, theme {theme}, row {first}, {percent}%");
-                    }
-                    previous.set_native_rows(rows);
+        panel.decoder_text.push_str("WAITING FOR UTC SLOT").unwrap();
+        for (screen, kind, themes) in [(Screen::DecoderHistory, DecoderKind::Ft8, 5),
+            (Screen::Decoder, DecoderKind::Fst4w, 1), (Screen::Decoder, DecoderKind::Js8, 1)]
+        {
+            panel.screen = screen;
+            panel.decoder = Some(kind);
+            assert!(panel.shows_decoder_cycle());
+            for orientation in 0..4 {
+                panel.orientation = orientation;
+                reference.set_orientation(orientation);
+                previous.set_orientation(orientation);
+                for theme in 0..themes {
+                    let settings = Settings { theme, ..Settings::default() };
+                    previous.set_native_rows(0..640);
+                    panel.decoder_cycle_percent = 0;
                     lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
-                    assert!(previous.pixels() == reference.pixels(),
-                        "clipped frame differs at orientation {orientation}, theme {theme}, {percent}%");
+                    for percent in [33, 98, 0, 12] {
+                        panel.decoder_cycle_percent = percent;
+                        lionel_ui::draw(&mut reference, &panel, &settings).unwrap();
+                        assert!(reference.pixels() != previous.pixels(), "bar unchanged for {kind:?}");
+                        let damage = lionel_ui::decoder_cycle_damage(&panel);
+                        let rows = if orientation >= 2 {
+                            640 - damage.end..640 - damage.start
+                        } else {
+                            damage
+                        };
+                        assert!(!rows.is_empty() && rows.end < 640);
+                        let row_bytes = NATIVE_WIDTH * 2;
+                        for first in (0..640).step_by(STRIP_ROWS) {
+                            Strip::oriented(first, &mut tile, orientation).unwrap().draw_panel(&panel, &settings);
+                            let start = first * row_bytes;
+                            assert!(tile == reference.pixels()[start..start + STRIP_BYTES],
+                                "{kind:?} tile differs at orientation {orientation}, theme {theme}, row {first}, {percent}%");
+                        }
+                        previous.set_native_rows(rows);
+                        lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
+                        assert!(previous.pixels() == reference.pixels(),
+                            "{kind:?} clipped frame differs at orientation {orientation}, theme {theme}, {percent}%");
+                    }
                 }
             }
         }
@@ -906,6 +914,29 @@ mod tests {
             lionel_ui::redraw_home_tuning(&mut actual, &panel, &next, true).unwrap();
             lionel_ui::draw(&mut expected, &panel, &next).unwrap();
             assert_eq!(actual.pixels(), expected.pixels(), "updated dial {orientation}");
+        }
+    }
+
+    #[test]
+    fn home_tuning_replaces_and_clears_channel_labels_in_all_orientations() {
+        use crate::lionel::Mode;
+
+        for orientation in [0, 1, 2, 3] {
+            let mut panel = Panel::default();
+            panel.orientation = orientation;
+            let mut actual = super::Frame::new();
+            let mut expected = super::Frame::new();
+            actual.set_orientation(orientation);
+            expected.set_orientation(orientation);
+            let mut settings = Settings { mode: Mode::Nfm, frequency: 434_775_000, ..Settings::default() };
+            lionel_ui::draw(&mut actual, &panel, &settings).unwrap();
+
+            for frequency in [439_375_000, 439_376_000, 446_081_250, 433_075_000] {
+                settings.frequency = frequency;
+                lionel_ui::redraw_home_tuning(&mut actual, &panel, &settings, true).unwrap();
+                lionel_ui::draw(&mut expected, &panel, &settings).unwrap();
+                assert_eq!(actual.pixels(), expected.pixels(), "{frequency} Hz, orientation {orientation}");
+            }
         }
     }
 

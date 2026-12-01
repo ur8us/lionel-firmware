@@ -17,6 +17,13 @@ pub static TUNED: AtomicU32 = AtomicU32::new(0);
 pub static HOP: Signal<CriticalSectionRawMutex, (u32, u32, u32)> = Signal::new();
 pub static HOP_RESULT: Signal<CriticalSectionRawMutex, (u32, u32, u32, bool)> = Signal::new();
 pub static ROW: Signal<CriticalSectionRawMutex, (u32, u32, Row)> = Signal::new();
+// Core 0 only forwards samples needed for the next visible row.
+static AUDIO_RESUME_MS: AtomicU32 = AtomicU32::new(0);
+
+pub fn audio_capture_due(now: Instant) -> bool {
+    (now.as_millis() as u32).wrapping_sub(AUDIO_RESUME_MS.load(Ordering::Relaxed)) as i32 >= 0
+}
+
 static SPECTRUM_ROWS: AtomicU32 = AtomicU32::new(0);
 
 pub fn publish(plan: u32, window: Window) {
@@ -132,6 +139,81 @@ pub async fn hop(
 
 fn current(command: u32, plan: u32) -> bool {
     command == DECODER_COMMAND.load(Ordering::Acquire) && plan == PLAN.load(Ordering::Acquire)
+}
+
+// Use the existing decoder channel. A full queue drops visualization samples
+// only. The worker detects gaps by the DMA index before accepting another FFT.
+fn send_audio(command: u32, index: u32, settings: Settings, rate: u32, samples: &[i16]) {
+    let mut block = AudioBlock {
+        generation: command, sample_index: index, frequency_hz: settings.frequency,
+        sample_rate: rate, mode: settings.mode, capture_read_us: 0,
+        len: samples.len() as u8, samples: [0; BLOCK_SAMPLES],
+    };
+    block.samples[..samples.len()].copy_from_slice(samples);
+    if DECODER_AUDIO.try_send(block).is_ok() { cortex_m::asm::sev(); }
+    else { DECODER_DROPPED.fetch_add(1, Ordering::Relaxed); }
+}
+
+pub fn forward_phase(command: u32, index: u64, settings: Settings, phase: &[i16]) {
+    for (n, chunk) in phase.chunks(BLOCK_SAMPLES).enumerate() {
+        let start = (index / 2) as u32;
+        send_audio(command, start.wrapping_add((n * BLOCK_SAMPLES) as u32), settings, 240_000, chunk);
+    }
+}
+
+pub fn forward_iq(command: u32, index: u64, settings: Settings, iq: &[(i16, i16)]) {
+    for (n, chunk) in iq.chunks(BLOCK_SAMPLES / 2).enumerate() {
+        let mut packed = [0; BLOCK_SAMPLES];
+        for (pair, &(i, q)) in packed.as_chunks_mut::<2>().0.iter_mut().zip(chunk) { *pair = [i, q]; }
+        let start = (index as u32).wrapping_mul(2).wrapping_add((n * BLOCK_SAMPLES) as u32);
+        send_audio(command, start, settings, settings.mode.profile().iq_rate, &packed[..2 * chunk.len()]);
+    }
+}
+
+/// The FFT lives on the existing worker stack only while this instrument is open.
+#[inline(never)]
+pub fn receive_audio(command: u32) {
+    use astra918_firmware::lionel_spectrum::{AudioProbe, FftAnalyzer, audio_rate, audio_window};
+    use astra918_firmware::lionel_decoder::StreamTracker;
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let fft = FftAnalyzer::<2048, 1024>::initialize(&mut storage);
+    let mut stream = StreamTracker::default();
+    let mut probe = None;
+    let mut next_row = Instant::now();
+    AUDIO_RESUME_MS.store(next_row.as_millis() as u32, Ordering::Relaxed);
+    let mut tuning = None;
+    while DECODER_COMMAND.load(Ordering::Acquire) == command {
+        let Ok(block) = DECODER_AUDIO.try_receive() else { cortex_m::asm::wfe(); continue; };
+        if block.generation != command || Instant::now() < next_row { continue; }
+        if !stream.accept(&block) { fft.reset(1); }
+        if tuning != Some((block.mode, block.frequency_hz)) {
+            probe = None;
+            tuning = Some((block.mode, block.frequency_hz));
+            fft.reset(1);
+        }
+        let probe = match &mut probe {
+            Some(probe) => probe,
+            empty => {
+                let Some(settings) = crate::UI_SETTINGS.lock(|s| s.borrow().map(|s| s.0))
+                    .filter(|s| s.mode == block.mode && s.frequency == block.frequency_hz) else { continue; };
+                empty.insert(AudioProbe::new(&settings))
+            }
+        };
+        let mut push = |(i, q)| fft.push(i, q);
+        let samples = &block.samples[..usize::from(block.len)];
+        let full = if block.mode == Mode::Wfm {
+            samples.iter().filter_map(|&p| probe.wfm(p)).any(&mut push)
+        } else {
+            samples.as_chunks::<2>().0.iter().map(|&[i,q]| probe.iq(i,q)).any(&mut push)
+        };
+        if full {
+            next_row = Instant::now() + Duration::from_millis(100);
+            AUDIO_RESUME_MS.store(next_row.as_millis() as u32, Ordering::Relaxed);
+            let span = audio_window(block.mode).span;
+            let row = fft.measure_band(audio_rate(block.mode), 0, span as i32, probe.is_real());
+            ROW.signal((command, block.mode.index() as u32, row));
+        }
+    }
 }
 
 #[inline(never)]

@@ -168,7 +168,7 @@ fn independent_audio_cat_touch_and_simulated_failure_recovery() {
     assert!(speaker > 100_000 && usb > 100_000);
     let restarts = s.restarts;
     s.tap(550, 130); // More
-    s.tap(350, 40); // Settings
+    s.tap(200, 40); // Settings
     s.tap(350, 40); // Brightness
     s.tap(200, 40); // 35 percent
     assert_eq!(s.receiver.applied().brightness, 35);

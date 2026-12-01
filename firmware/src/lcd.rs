@@ -23,7 +23,7 @@ const LCD_DMA_IRQ_MASK: u32 = 1 << 1;
 // Match the Waveshare demo bus rate at its 150 MHz system clock.
 const LCD_QSPI_HZ: u32 = 37_500_000;
 #[cfg(not(feature = "basic-receiver"))]
-const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 32 } else { 40 };
+const LCD_TILE_ROWS: usize = if cfg!(feature = "drm-hf") { 16 } else { 40 };
 #[cfg(not(feature = "basic-receiver"))]
 const LCD_TILE_BYTES: usize = NATIVE_WIDTH * LCD_TILE_ROWS * 2;
 #[cfg(not(feature = "basic-receiver"))]
@@ -324,7 +324,7 @@ impl Display {
     ) -> bool {
         #[cfg(feature = "drm-hf-audio")]
         let _transfer = crate::lionel_drm_runtime::LCD_TRANSFER.lock().await;
-        if panel.screen == astra918_firmware::lionel_ui::Screen::Spectrum
+        if panel.screen.is_spectrum()
             && let Some(mut workspace) = crate::Workspace::try_acquire()
         {
             let clear = self.spectrum_history.epoch != panel.spectrum_epoch;
@@ -334,7 +334,7 @@ impl Display {
                     self.spectrum_history.epoch = panel.spectrum_epoch;
                 }
                 if let Some(row) = &panel.spectrum {
-                    self.spectrum_history.push(history, panel.spectrum_row, row);
+                    self.spectrum_history.push(history, panel.spectrum_row, row, panel.spectrum_scale.unwrap_or_default());
                 }
                 #[cfg(feature = "drm-hf")]
                 { self.external_frame_valid = false; }
@@ -385,16 +385,17 @@ impl Display {
         let rows = rows.filter(|_| valid);
         let status_only = panel.screen == Screen::Home
             && rows.as_ref() == Some(&(224..640)) && panel.pressed_bounds().is_none();
+        let decoder_cycle = panel.shows_decoder_cycle();
         let native_rows = rows.map(|rows| match orientation {
             1 if panel.screen == Screen::Home => 0..280,
             3 if panel.screen == Screen::Home => 360..640,
-            1 if panel.screen == Screen::DecoderHistory => rows,
-            3 if panel.screen == Screen::DecoderHistory => 640 - rows.end..640 - rows.start,
+            1 if decoder_cycle => rows,
+            3 if decoder_cycle => 640 - rows.end..640 - rows.start,
             1 | 3 => 0..640,
             2 => 640 - rows.end..640 - rows.start,
             _ => rows,
         }).unwrap_or(0..640);
-        let end = if panel.screen == Screen::DecoderHistory { 640 } else { native_rows.end };
+        let end = if decoder_cycle { 640 } else { native_rows.end };
         frame.set_orientation(orientation);
         frame.set_native_rows(native_rows);
         if !status_only {
@@ -540,6 +541,7 @@ impl Display {
         let redraw_started = Instant::now();
         let status = if panel.seeking { astra918_firmware::lionel_ui::ReceiverStatus::Searching } else { status };
         let orientation = panel.display_orientation();
+        let decoder_cycle = panel.shows_decoder_cycle();
         let tile_rows = pixels.len() / (NATIVE_WIDTH * 2);
         #[cfg(feature = "drm-hf")]
         let rows = if EXTERNAL && self.external_frame.is_some() && !self.external_frame_valid {
@@ -553,7 +555,7 @@ impl Display {
                     0..280
                 } else if panel.screen == astra918_firmware::lionel_ui::Screen::Time {
                     592..640
-                } else if panel.screen == astra918_firmware::lionel_ui::Screen::DecoderHistory {
+                } else if decoder_cycle {
                     rows
                 } else {
                     0..640
@@ -584,8 +586,7 @@ impl Display {
         }
         // Live cycle updates can end at a different LCD row each time.
         // Keep the panel's write window and transfer full-size on this view.
-        let decoder_history = panel.screen == astra918_firmware::lionel_ui::Screen::DecoderHistory;
-        let end = if decoder_history { 640 } else { rows.end };
+        let end = if decoder_cycle { 640 } else { rows.end };
         #[cfg(feature = "drm-hf")]
         if EXTERNAL && let Some(frame) = self.external_frame.as_deref_mut() {
             use astra918_firmware::lionel_ui;
@@ -601,7 +602,7 @@ impl Display {
         }
         #[cfg(feature = "drm-hf")]
         if EXTERNAL
-            && (decoder_history || matches!(panel.screen, astra918_firmware::lionel_ui::Screen::Drm
+            && (decoder_cycle || matches!(panel.screen, astra918_firmware::lionel_ui::Screen::Drm
                 | astra918_firmware::lionel_ui::Screen::DrmServices
                 | astra918_firmware::lionel_ui::Screen::DrmJournaline))
             && let Some(frame) = self.external_frame.take()
@@ -643,7 +644,7 @@ impl Display {
                 if panel.spectrum_waterfall && panel.spectrum.is_some()
                     && let Some(pixels) = waterfall
                 {
-                    target.draw_waterfall(&self.spectrum_history, pixels, panel.spectrum_marker_column(settings.frequency));
+                    target.draw_waterfall(&self.spectrum_history, pixels, panel.spectrum_marker_column(settings));
                 }
                 if panel.screen == lionel_ui::Screen::Home && orientation % 2 == 0 {
                     let _ = lionel_ui::draw_receive_status(

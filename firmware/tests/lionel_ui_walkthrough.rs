@@ -16,12 +16,40 @@ fn tap(panel: &mut Panel, receiver: &mut Receiver, x: u16, y: u16) {
 }
 
 #[test]
+fn drm_saved_badge_draws_in_both_layouts_and_clears_on_new_reception() {
+    use astra918_firmware::{lionel_display::Frame, lionel_ui::draw};
+    let mut panel = Panel::default();
+    let mut receiver = Receiver::default();
+    panel.screen = Screen::DecodersMore;
+    panel.drm_available = true;
+    tap(&mut panel, &mut receiver, 200, 130);
+    assert_eq!(panel.screen, Screen::Drm);
+    let mut frame = Frame::new();
+    for rotation in 0..4 {
+        panel.orientation = rotation;
+        frame.set_orientation(rotation);
+        panel.drm_sd_saved = false;
+        draw(&mut frame, &panel, &receiver.applied()).unwrap();
+        let hidden = frame.pixels().to_vec();
+        panel.drm_sd_saved = true;
+        draw(&mut frame, &panel, &receiver.applied()).unwrap();
+        assert_ne!(frame.pixels().as_slice(), hidden.as_slice());
+    }
+
+    tap(&mut panel, &mut receiver, 60, 140);
+    assert_eq!(panel.screen, Screen::DecodersMore);
+    tap(&mut panel, &mut receiver, 200, 130);
+    assert_eq!(panel.screen, Screen::Drm);
+    assert!(!panel.drm_sd_saved);
+}
+
+#[test]
 fn drm_station_picker_pages_and_retunes_in_every_rotation() {
     use astra918_firmware::{
         lionel_decoder::DecoderKind,
         lionel_display::Frame,
+        lionel_drm_schedule::{Band, ScanBand, ScanHit, ScanState},
         lionel_rtc::Time,
-        lionel_drm_schedule::Band,
         lionel_touch::{Contact, Point, Tracker},
     };
     for rotation in 0..4 {
@@ -43,9 +71,20 @@ fn drm_station_picker_pages_and_retunes_in_every_rotation() {
         };
         let menu = if portrait { (80, 490) } else { (550, 130) };
         click(&mut panel, &mut receiver, menu);
-        assert_eq!(panel.screen, Screen::More);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        let unavailable = if portrait { (86, 95) } else { (200, 40) };
+        click(&mut panel, &mut receiver, unavailable);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        let back = if portrait { (86, 25) } else { (54, 138) };
+        click(&mut panel, &mut receiver, back);
         panel.drm_available = true;
         click(&mut panel, &mut receiver, menu);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        let schedule = if portrait { (86, 95) } else { (200, 40) };
+        let hf_scan = if portrait { (86, 175) } else { (350, 40) };
+        let mf_scan = if portrait { (86, 255) } else { (550, 40) };
+        let back = if portrait { (86, 25) } else { (54, 138) };
+        click(&mut panel, &mut receiver, schedule);
         assert_eq!(panel.screen, Screen::DrmStations);
         assert_eq!(panel.active_decoder(), None);
         let mut frame = Frame::new();
@@ -91,6 +130,38 @@ fn drm_station_picker_pages_and_retunes_in_every_rotation() {
         assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
         click(&mut panel, &mut receiver, if portrait { (86, 613) } else { (54, 138) });
         assert_eq!(panel.screen, Screen::DrmStations);
+
+        click(&mut panel, &mut receiver, back);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        click(&mut panel, &mut receiver, hf_scan);
+        assert_eq!(panel.screen, Screen::DrmScan);
+        assert_eq!(panel.drm_scan_band, ScanBand::Hf);
+        assert!(panel.take_drm_scan_request());
+        panel.drm_scan_hits.push(ScanHit::new(6_110_000, "Radio Romania")).unwrap();
+        panel.drm_scan_found = 1;
+        panel.drm_scan_state = ScanState::Checking { hz: 11_690_000, position: 2, total: 5 };
+        click(&mut panel, &mut receiver, first_station);
+        assert!(panel.drm_scan_pick_pending());
+        assert_eq!(panel.take_drm_station(), Some(6_110_000));
+        // The radio completes the scan restoration before tuning the hit.
+        panel.drm_scan_state = ScanState::Complete { found: 1, time_valid: true };
+        panel.drm_station_completed(true);
+        assert_eq!(panel.screen, Screen::Drm);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
+        click(&mut panel, &mut receiver, if portrait { (86, 613) } else { (54, 138) });
+        assert_eq!(panel.screen, Screen::DrmScan);
+        assert_eq!(panel.drm_scan_hits.len(), 1);
+        click(&mut panel, &mut receiver, back);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        click(&mut panel, &mut receiver, mf_scan);
+        assert_eq!(panel.screen, Screen::DrmScan);
+        assert_eq!(panel.drm_scan_band, ScanBand::Mf);
+        assert!(panel.take_drm_scan_request());
+        assert!(panel.drm_scan_hits.is_empty());
+        click(&mut panel, &mut receiver, back);
+        assert_eq!(panel.screen, Screen::MoreNext);
+        click(&mut panel, &mut receiver, back);
+        assert_eq!(panel.screen, Screen::More);
     }
 }
 
@@ -103,7 +174,8 @@ fn analysis_screens_keep_the_receiver_and_orientation() {
     let original = receiver.applied();
     panel.orientation = 3;
     panel.screen = Screen::More;
-    tap(&mut panel, &mut receiver, 550, 40);
+    tap(&mut panel, &mut receiver, 550, 130);
+    tap(&mut panel, &mut receiver, 200, 130);
     assert_eq!(panel.screen, Screen::FmAnalysis);
     assert_eq!(panel.active_decoder(), Some(DecoderKind::FmAnalysis));
     assert_eq!(panel.display_orientation(), 3);
@@ -132,11 +204,13 @@ fn analysis_screens_keep_the_receiver_and_orientation() {
     tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::FmAnalysis);
     tap(&mut panel, &mut receiver, 50, 140);
-    tap(&mut panel, &mut receiver, 200, 140);
+    assert_eq!(panel.screen, Screen::MoreNext);
+    tap(&mut panel, &mut receiver, 50, 140);
+    tap(&mut panel, &mut receiver, 550, 40);
     assert_eq!(panel.screen, Screen::RdsDetails);
     tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::More);
-    tap(&mut panel, &mut receiver, 350, 140);
+    tap(&mut panel, &mut receiver, 200, 140);
     assert_eq!(panel.screen, Screen::Spectrum);
     assert_eq!(panel.display_orientation(), 2);
     assert_eq!(panel.active_decoder(), Some(DecoderKind::Spectrum));
@@ -145,7 +219,7 @@ fn analysis_screens_keep_the_receiver_and_orientation() {
     tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::More);
     assert_eq!(panel.display_orientation(), 3);
-    assert_eq!(receiver.applied(), original);
+    assert_eq!(receiver.applied(), astra918_firmware::lionel::Settings { rf_waterfall: true, ..original });
 }
 
 #[test]
@@ -153,16 +227,17 @@ fn timed_decoder_presets_retune_and_stay_selected_on_exit() {
     use astra918_firmware::{controls::RfInput, lionel::Settings, lionel_decoder::DecoderKind};
 
     for (kind, page_key, preset_x, hz, input) in [
-        (DecoderKind::Ft8, 550, 350, 27_265_000, RfInput::Hf),
-        (DecoderKind::Ft4, 550, 350, 27_045_000, RfInput::Hf),
-        (DecoderKind::Wspr, 350, 190, 136_000, RfInput::Lf),
-        (DecoderKind::Fst4w, 550, 350, 474_200, RfInput::Lf),
+        (DecoderKind::Ft8, 550, 350, 27_265_000, RfInput::Vhf),
+        (DecoderKind::Ft4, 550, 350, 27_045_000, RfInput::Lf),
+        (DecoderKind::Wspr, 350, 190, 136_000, RfInput::Hf),
+        (DecoderKind::Fst4w, 550, 350, 474_200, RfInput::Auto),
     ] {
         let mut panel = Panel::default();
         let mut receiver = Receiver::default();
         let original = Settings {
             mode: Mode::Lsb,
             frequency: 14_200_000,
+            rf_input: input as u8,
             volume: 35,
             ..Settings::default()
         };
@@ -197,7 +272,7 @@ fn timed_decoder_presets_retune_and_stay_selected_on_exit() {
 }
 
 #[test]
-fn portrait_ft8_preset_enables_vhf_and_keeps_auto_routing() {
+fn portrait_ft8_preset_keeps_the_selected_input() {
     use astra918_firmware::{
         controls::RfInput,
         lionel::Settings,
@@ -229,12 +304,10 @@ fn portrait_ft8_preset_enables_vhf_and_keeps_auto_routing() {
     assert_eq!(panel.take_preset(), Some(preset));
     panel.preset_completed(true);
     assert_eq!(panel.screen, Screen::DecoderHistory);
-    assert_eq!(preset.tune(settings).controls().input, RfInput::Vhf);
-    let auto = Settings {
-        rf_input: RfInput::Auto as u8,
-        ..settings
-    };
-    assert_eq!(preset.tune(auto).controls().input, RfInput::Auto);
+    for input in [RfInput::Auto, RfInput::Lf, RfInput::Hf, RfInput::Vhf] {
+        let selected = Settings { rf_input: input as u8, ..settings };
+        assert_eq!(preset.tune(selected).controls().input, input);
+    }
 }
 
 #[test]
@@ -298,7 +371,7 @@ fn device_info_opens_and_returns_without_editing_settings() {
         };
         for ((lx, ly), (px, py), expected) in [
             ((550, 140), (80, 518), Screen::More),
-            ((350, 40), (80, 165), Screen::Settings),
+            ((200, 40), (80, 95), Screen::Settings),
             ((550, 130), (80, 485), Screen::SettingsMore),
             ((550, 40), (80, 245), Screen::DeviceInfo),
             ((550, 40), (80, 245), Screen::DeviceInfo),
@@ -334,6 +407,7 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
     let mut panel = Panel::default();
     let mut receiver = Receiver::default();
     panel.screen = Screen::DecodersMore;
+    let capture = |panel: &Panel| panel.active_decoder().and_then(DecoderKind::drm_capture_mode);
     tap(&mut panel, &mut receiver, 200, 140);
     assert_eq!(panel.screen, Screen::DecodersMore);
     assert_eq!(panel.active_decoder(), None);
@@ -345,12 +419,15 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
     tap(&mut panel, &mut receiver, 350, 140);
     assert_eq!(panel.screen, Screen::Drm);
     assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmVhf));
+    assert_eq!(capture(&panel), Some(DecoderKind::DrmVhf));
     tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::DecodersMore);
     assert_eq!(panel.active_decoder(), None);
+    assert_eq!(capture(&panel), None);
 
     tap(&mut panel, &mut receiver, 200, 140);
     assert_eq!(panel.screen, Screen::Drm);
+    assert_eq!(capture(&panel), Some(DecoderKind::DrmHf));
     panel.drm.selected = Some(0);
     panel.drm.journaline = true;
     panel
@@ -418,7 +495,7 @@ fn all_mode_and_filter_editors_apply_the_displayed_choices() {
         assert_eq!(panel.screen, Screen::Home);
         for (index, x) in [200, 350, 550].into_iter().enumerate() {
             tap(&mut panel, &mut receiver, 550, 140);
-            tap(&mut panel, &mut receiver, 350, 40);
+            tap(&mut panel, &mut receiver, 200, 40);
             tap(&mut panel, &mut receiver, 200, 40);
             assert_eq!(panel.screen, Screen::Filter);
             tap(&mut panel, &mut receiver, x, 40);
@@ -436,7 +513,7 @@ fn settings_audio_and_frequency_walkthrough() {
     let mut receiver = Receiver::default();
     tap(&mut panel, &mut receiver, 550, 140);
     assert_eq!(panel.screen, Screen::More);
-    tap(&mut panel, &mut receiver, 350, 40);
+    tap(&mut panel, &mut receiver, 200, 40);
     assert_eq!(panel.screen, Screen::Settings);
     tap(&mut panel, &mut receiver, 350, 40);
     assert_eq!(panel.screen, Screen::Brightness);
@@ -494,7 +571,7 @@ fn gain_and_input_controls_apply_independently() {
     assert!(rx.applied().gain().rf_auto && !rx.applied().gain().if_auto);
     tap(&mut panel, &mut rx, 50, 140);
     tap(&mut panel, &mut rx, 550, 140);
-    tap(&mut panel, &mut rx, 350, 40);
+    tap(&mut panel, &mut rx, 200, 40);
     tap(&mut panel, &mut rx, 550, 130);
     tap(&mut panel, &mut rx, 350, 40);
     assert_eq!(panel.screen, Screen::RfInput);
@@ -510,7 +587,7 @@ fn decoder_navigation_opens_each_window_and_returns_to_menu() {
     let mut rx = Receiver::default();
     tap(&mut panel, &mut rx, 550, 140);
     assert_eq!(panel.screen, Screen::More);
-    tap(&mut panel, &mut rx, 200, 40);
+    tap(&mut panel, &mut rx, 350, 40);
     assert_eq!(panel.screen, Screen::Decoders);
     for (x, y, kind) in [
         (200, 40, DecoderKind::Ft8),
@@ -592,7 +669,7 @@ fn rds_more_cycles_all_pages_and_back_stops_selection() {
     let mut p = Panel::default();
     let mut rx = Receiver::default();
     tap(&mut p, &mut rx, 550, 140);
-    tap(&mut p, &mut rx, 200, 40);
+    tap(&mut p, &mut rx, 350, 40);
     tap(&mut p, &mut rx, 200, 130);
     assert_eq!(p.decoder, Some(DecoderKind::Rds));
     for page in [1, 2, 3, 4, 5, 0] {
@@ -609,7 +686,7 @@ fn fst4w_more_uses_reported_page_count() {
     let mut p = Panel::default();
     let mut rx = Receiver::default();
     tap(&mut p, &mut rx, 550, 140);
-    tap(&mut p, &mut rx, 200, 40);
+    tap(&mut p, &mut rx, 350, 40);
     tap(&mut p, &mut rx, 550, 130);
     tap(&mut p, &mut rx, 550, 40);
     p.decoder_page_count = 3;
@@ -638,7 +715,7 @@ fn sitor_preset_uses_nominal_label_and_usb_audio_offset() {
     tap(&mut panel, &mut receiver, 350, 40);
     assert_eq!(receiver.applied().frequency, 516_500);
     assert_eq!(receiver.applied().mode, Mode::Usb);
-    assert_eq!(receiver.applied().antenna_label(), "LF");
+    assert_eq!(receiver.applied().antenna_label(), "HF");
     tap(&mut panel, &mut receiver, 50, 130);
     assert_eq!(panel.screen, Screen::DecodersExtra);
     assert_eq!(receiver.applied().frequency, 516_500);
@@ -812,4 +889,65 @@ fn rds_af_tap_keeps_its_frequency_when_the_station_snapshot_changes() {
     panel.rds_data = None;
     tracker.update(&mut panel, Contact::Expired, settings);
     assert_eq!(panel.take_rds_af(), Some(100_400_000));
+}
+
+#[test]
+fn mt63_settings_persist_and_band_picker_keeps_the_antenna() {
+    use astra918_firmware::{lionel_decoder::DecoderKind, lionel_persistence, persistence};
+    let mut panel = Panel::default();
+    let mut receiver = Receiver::default();
+    let mut initial = receiver.applied();
+    initial.rf_input = 3;
+    assert!(receiver.prepare(initial));
+    receiver.finish(true);
+    panel.screen = Screen::DecodersExtra;
+    tap(&mut panel, &mut receiver, 550, 130);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Mt63));
+    tap(&mut panel, &mut receiver, 550, 40);
+    assert_eq!(panel.screen, Screen::Mt63Settings);
+    assert_eq!(receiver.applied().mt63_width, 1000);
+    for (x, hz) in [(200, 500), (350, 1000), (550, 2000)] {
+        tap(&mut panel, &mut receiver, x, 40);
+        assert_eq!(receiver.applied().mt63_width, hz);
+    }
+    tap(&mut panel, &mut receiver, 200, 130);
+    assert!(receiver.applied().mt63_short);
+    let record = lionel_persistence::record(receiver.applied(), 8);
+    assert_eq!(lionel_persistence::decode(&record, &persistence::commit_page(&record)),
+        Some((receiver.applied(), 8)));
+    tap(&mut panel, &mut receiver, 350, 130);
+    assert_eq!(panel.screen, Screen::DecoderPresets);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Mt63));
+    tap(&mut panel, &mut receiver, 50, 130);
+    assert_eq!(panel.screen, Screen::Mt63Settings);
+    tap(&mut panel, &mut receiver, 350, 130);
+    tap(&mut panel, &mut receiver, 200, 40);
+    assert_eq!(panel.screen, Screen::Decoder);
+    assert_eq!(receiver.applied().mode, Mode::Usb);
+    assert_eq!(receiver.applied().rf_input, 3);
+    let dial = receiver.applied().frequency;
+    tap(&mut panel, &mut receiver, 50, 130);
+    assert_eq!(panel.screen, Screen::DecodersExtra);
+    assert_eq!(receiver.applied().frequency, dial);
+}
+
+#[test]
+fn timed_decoder_headers_show_the_session_total_in_both_orientations() {
+    use astra918_firmware::{lionel_decoder::DecoderKind, lionel_display::Frame, lionel_ui::draw};
+    let mut panel = Panel::default();
+    let mut frame = Frame::new();
+    for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
+        panel.decoder = Some(kind);
+        panel.screen = if kind.uses_message_history() { Screen::DecoderHistory } else { Screen::Decoder };
+        for orientation in [0, 1] {
+            panel.orientation = orientation;
+            frame.set_orientation(orientation);
+            panel.session_decodes = 0;
+            draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+            let zero = frame.pixels().to_vec();
+            panel.session_decodes = 45;
+            draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+            assert_ne!(frame.pixels().as_slice(), zero.as_slice(), "{kind:?} orientation {orientation}");
+        }
+    }
 }

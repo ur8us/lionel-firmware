@@ -37,9 +37,12 @@ void lionel_ft8_reset(lionel_ft8_t *decoder)
 {
     int frequency_osr = decoder->ft4 ? 2 : 1;
     int time_osr = decoder->ft4 || decoder->js8 ? 2 : 1;
-    int bins = decoder->ft4 ? 144 : decoder->js8 ? 432 : NBINS;
+    int bins = decoder->ft4 ? decoder->symbol_samples / 4 : decoder->js8 ? 432 : NBINS;
+    // FT2 includes the receiver's one-second pre-roll plus up to
+    // 3.5 seconds of the slot, in the same workspace used by FT4.
+    int blocks = decoder->symbol_samples == 288 ? 188 : decoder->ft4 ? MAX_BLOCKS : 93;
     decoder->wf = (ftx_waterfall_t){
-        .max_blocks = decoder->ft4 ? MAX_BLOCKS : 93,
+        .max_blocks = blocks,
         .num_blocks = 0, .num_bins = bins,
         .time_osr = time_osr, .freq_osr = frequency_osr, .mag = decoder->waterfall,
         .block_stride = bins * time_osr * frequency_osr,
@@ -56,10 +59,10 @@ lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
     }
 
     lionel_ft8_t *decoder = memory;
-    decoder->ft4 = mode == 1;
+    decoder->ft4 = mode == 1 || mode == 3;
     decoder->js8 = mode == 2;
-    decoder->symbol_samples = decoder->ft4 ? 576 : NFFT;
-    decoder->fft_size = decoder->ft4 ? 1152 : NFFT;
+    decoder->symbol_samples = mode == 3 ? 288 : decoder->ft4 ? 576 : NFFT;
+    decoder->fft_size = decoder->ft4 ? 2 * decoder->symbol_samples : NFFT;
     size_t fft_bytes = sizeof(decoder->workspace.bytes);
     decoder->fft = kiss_fftr_alloc(decoder->fft_size, 0, decoder->workspace.bytes, &fft_bytes);
     if (!decoder->fft) {
@@ -211,7 +214,7 @@ int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int
         if (decoder->decoded_count < 16) {
             decoder->decoded[decoder->decoded_count++] = message;
         }
-        float spacing = decoder->ft4 ? 1.0f / FT4_SYMBOL_PERIOD : 6.25f;
+        float spacing = 12000.0f / decoder->symbol_samples;
         *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr)
             * spacing + 0.5f);
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);

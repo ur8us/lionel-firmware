@@ -2,7 +2,7 @@
 #[cfg(feature = "drm-sd")]
 mod archive;
 #[cfg(feature = "drm-sd")]
-pub use archive::{dmr_lookup, drain, log, ready};
+pub use archive::{asset_saved, dmr_lookup, drain, files_saved, log, ready, request_schedule, SCHEDULE_RESULT};
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_executor::Spawner;

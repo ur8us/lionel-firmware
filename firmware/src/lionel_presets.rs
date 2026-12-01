@@ -1,7 +1,6 @@
 //! USB dial presets from WSJT-X, WSPR Live and the WSJT-CB community list.
 
 use crate::{
-    controls::RfInput,
     lionel::{Mode, Settings},
     lionel_decoder::DecoderKind,
 };
@@ -25,10 +24,6 @@ impl Preset {
     pub fn tune(self, mut settings: Settings) -> Settings {
         settings.frequency = self.hz - self.center_hz;
         settings.mode = Mode::Usb;
-        let input = RfInput::Auto.actual(self.hz);
-        if settings.controls().input.actual(self.hz) != input {
-            settings.rf_input = input as u8;
-        }
         settings
     }
 }
@@ -50,6 +45,13 @@ const FT8: &[Preset] = &[
     dial("6m", 50_313_000),
     dial("6m DX", 50_323_000),
     dial("4m R1", 70_154_000),
+];
+
+// Decodium 4.0 manual, section 5.1.1 (USB dial frequencies).
+const FT2: &[Preset] = &[
+    dial("80m", 3_580_000), dial("40m", 7_080_000), dial("30m", 10_137_000),
+    dial("20m", 14_080_000), dial("17m", 18_105_000), dial("15m", 21_080_000),
+    dial("12m", 24_920_000), dial("10m", 28_180_000), dial("6m", 50_318_000),
 ];
 
 const FT4: &[Preset] = &[
@@ -117,12 +119,24 @@ const JS8: &[Preset] = &[
     dial("6m", 50_318_000),
 ];
 
+// Published MT63 activity frequencies, used as USB dial starting points.
+// Sources and the carrier placement are documented in the receiver README.
+const MT63: &[Preset] = &[
+    dial("160m", 1_807_000), dial("80m", 3_582_000), dial("80m", 3_585_000),
+    dial("40m", 7_035_000), dial("40m EU", 7_037_000), dial("30m", 10_137_000),
+    dial("20m", 14_106_000), dial("20m", 14_109_000), dial("17m", 18_100_000),
+    dial("15m", 21_109_000), dial("15m EU", 21_130_000), dial("12m", 24_920_000),
+    dial("10m", 28_130_000),
+];
+
 pub fn for_decoder(kind: DecoderKind) -> &'static [Preset] {
     match kind {
         DecoderKind::Ft8 => FT8,
         DecoderKind::Ft4 => FT4,
+        DecoderKind::Ft2 => FT2,
         DecoderKind::Wspr => WSPR,
         DecoderKind::Fst4w => &FST4W,
+        DecoderKind::Mt63 => MT63,
         DecoderKind::Sitor => SITOR,
         DecoderKind::Js8 => JS8,
         _ => &[],

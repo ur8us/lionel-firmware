@@ -211,6 +211,18 @@ impl Edit {
                 current.audio_agc[index] = self.next.audio_agc[index];
             }
         }
+        if self.base.mt63_width != self.next.mt63_width {
+            current.mt63_width = self.next.mt63_width;
+        }
+        if self.base.mt63_short != self.next.mt63_short {
+            current.mt63_short = self.next.mt63_short;
+        }
+        if self.base.rf_waterfall != self.next.rf_waterfall {
+            current.rf_waterfall = self.next.rf_waterfall;
+        }
+        if self.base.audio_waterfall != self.next.audio_waterfall {
+            current.audio_waterfall = self.next.audio_waterfall;
+        }
         if self.base.volume != self.next.volume {
             current.volume = self.next.volume;
         }
@@ -287,6 +299,10 @@ pub struct Settings {
     pub lf_capacitor: u16,
     pub filter_hz: [u16; 6],
     /// Local speaker AGC for LSB, USB, CW and AM, respectively.
+    pub mt63_width: u16,
+    pub mt63_short: bool,
+    pub rf_waterfall: bool,
+    pub audio_waterfall: bool,
     pub audio_agc: [AudioAgc; 4],
 }
 
@@ -312,6 +328,10 @@ impl Default for Settings {
             lf_attenuator:15,
             lf_capacitor:0,
             filter_hz: [2400, 2400, 500, 3500, 2700, 12000],
+            mt63_width: 1000,
+            mt63_short: false,
+            rf_waterfall: false,
+            audio_waterfall: false,
             audio_agc: [AudioAgc::Slow, AudioAgc::Slow, AudioAgc::Fast, AudioAgc::Slow],
         }
     }
@@ -322,7 +342,7 @@ pub const VOLUME_LEVELS: &[u8] = &[
     0, 1, 2, 3, 5, 7, 10, 13, 15, 18, 20, 25, 30, 35, 40, 45,
     50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
 ];
-pub(crate) const AM_NFM_STEPS: [u32; 2] = [1_000, 10_000];
+pub(crate) const AM_NFM_STEPS: [u32; 3] = [1_000, 5_000, 10_000];
 pub(crate) const CW_STEPS: [u32; 3] = [10, 100, 1_000];
 pub fn volume_step(volume: u8, up: bool) -> u8 {
     if up {
@@ -555,10 +575,12 @@ impl Settings {
 
     pub fn tune(&mut self, up: bool) {
         let step = self.tuning_step();
+        let remainder = self.frequency % step;
         self.frequency = if up {
-            self.frequency.saturating_add(step).min(MAX_FREQUENCY)
+            self.frequency.saturating_add(step - remainder).min(MAX_FREQUENCY)
         } else {
-            self.frequency.saturating_sub(step).max(MIN_FREQUENCY)
+            let down = if remainder == 0 { step } else { remainder };
+            self.frequency.saturating_sub(down).max(MIN_FREQUENCY)
         };
     }
 }
@@ -618,6 +640,7 @@ impl Receiver {
             || !CW_STEPS.contains(&settings.steps[1])
             || settings.steps[2..].iter().any(|step| !AM_NFM_STEPS.contains(step))
             || ![50_000,100_000].contains(&settings.wfm_step)
+            || !crate::lionel_mt63::WIDTHS.contains(&settings.mt63_width)
             || settings.volume > 100
             || settings.squelch.iter().any(|v|*v>100)
             || settings.brightness > 100
@@ -712,6 +735,38 @@ mod tests {
         assert!(state.set_frequency(MIN_FREQUENCY));
         state.tune(false);
         assert_eq!(state.frequency, MIN_FREQUENCY);
+    }
+
+    #[test]
+    fn manual_steps_snap_in_the_requested_direction_then_follow_the_grid() {
+        for (mode, step, entered, lower, upper) in [
+            (Mode::Cw, 10, 7_074_003, 7_074_000, 7_074_010),
+            (Mode::Usb, 100, 7_074_065, 7_074_000, 7_074_100),
+            (Mode::Nfm, 1_000, 5_991_345, 5_991_000, 5_992_000),
+            (Mode::Am, 5_000, 5_991_000, 5_990_000, 5_995_000),
+            (Mode::Nfm, 5_000, 145_612_500, 145_610_000, 145_615_000),
+            (Mode::Am, 10_000, 5_991_000, 5_990_000, 6_000_000),
+            (Mode::Wfm, 50_000, 98_325_000, 98_300_000, 98_350_000),
+            (Mode::Wfm, 100_000, 98_350_000, 98_300_000, 98_400_000),
+        ] {
+            let mut settings = Settings { mode: Mode::Usb, ..Settings::default() };
+            if mode == Mode::Wfm {
+                settings.set_mode(mode);
+                assert!(settings.set_frequency(entered));
+            } else {
+                assert!(settings.set_frequency(entered));
+                settings.set_mode(mode);
+            }
+            assert!(settings.set_tuning_step(step));
+            assert_eq!(settings.frequency, entered);
+            let mut down = settings;
+            settings.tune(true);
+            down.tune(false);
+            assert_eq!((down.frequency, settings.frequency), (lower, upper));
+            settings.tune(true);
+            down.tune(false);
+            assert_eq!((down.frequency, settings.frequency), (lower - step, upper + step));
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn choose(panel:&mut Panel,settings:Settings,index:usize)->Settings {
 fn every_settings_entry_choice_and_back_path() {
     let initial=Settings::default();let mut count=0;
     let mut more=Panel::default();more.screen=Screen::More;
-    choose(&mut more,initial,if cfg!(feature="basic-receiver") {0} else {1});
+    choose(&mut more,initial,0);
     assert_eq!(more.screen,Screen::Settings);tap(&mut more,initial,50,140);assert_eq!(more.screen,Screen::More);count+=1;
     for (parent,children) in [
         (Screen::Settings,&[Screen::Filter,Screen::Brightness,Screen::Time,Screen::Rotation,Screen::Theme,Screen::SettingsMore][..]),

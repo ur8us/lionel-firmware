@@ -12,6 +12,8 @@ static CAT_LINE_EVENTS: AtomicU32 = AtomicU32::new(0);
 fn audio_active(active: bool) {
     ACTIVE.store(active, Ordering::Relaxed);
 }
+static BOOT_REQUESTS: AtomicU32 = AtomicU32::new(0);
+fn request_usb_boot() { BOOT_REQUESTS.fetch_add(1, Ordering::Relaxed); }
 fn cat_line_changed() {
     CAT_LINE_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
@@ -52,6 +54,19 @@ fn cat_line_observer_tracks_dtr_without_consuming_cdc_requests() {
     observer.configured(false);
     observer.enabled(false);
     assert_eq!(CAT_LINE_EVENTS.load(Ordering::Relaxed), 6);
+    request.index = 2;
+    let coding = Request { request: 0x20, length: 7, value: 0, ..request };
+    let mut line = [0, 0, 0, 0, 0, 0, 8];
+    for (rate, expected) in [(115200u32, 0), (1200, 1)] {
+        line[..4].copy_from_slice(&rate.to_le_bytes());
+        observer.control_out(coding, &line);
+        request.value = 1;
+        observer.control_out(request, &[]);
+        request.value = 0;
+        observer.control_out(request, &[]);
+        observer.control_out(request, &[]);
+        assert_eq!(BOOT_REQUESTS.load(Ordering::Relaxed), expected);
+    }
 }
 
 struct MockDriver {

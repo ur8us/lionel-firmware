@@ -2,6 +2,9 @@
 #![no_main]
 //! Receiver and UI run on core 0; decoder framework runs on core 1.
 
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+extern crate alloc;
+
 mod capture;
 mod i2c_bus;
 mod lcd;
@@ -223,6 +226,8 @@ static USB_EPOCH: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "drm-hf-audio")]
 static USB_OFFLINE: embassy_sync::watch::Watch<CriticalSectionRawMutex, bool, 3> =
     embassy_sync::watch::Watch::new_with(false);
+static USB_BOOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static USB_BOOT_PENDING: AtomicBool = AtomicBool::new(false);
 static CAT_EPOCH: AtomicU32 = AtomicU32::new(0);
 static CAT_LINE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static SPEAKER_RATE: AtomicU32 = AtomicU32::new(0);
@@ -244,6 +249,9 @@ static IMU_ERRORS: AtomicU32 = AtomicU32::new(0);
 static IMU_AXES: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
 static TOUCH_REPORT: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static TOUCH_POLLS: AtomicU32 = AtomicU32::new(0);
+static TOUCH_EDGES: AtomicU32 = AtomicU32::new(0);
+static TOUCH_PRESSES: AtomicU32 = AtomicU32::new(0);
+static TOUCH_POLLED_PRESSES: AtomicU32 = AtomicU32::new(0);
 static TOUCH_RELEASES: AtomicU32 = AtomicU32::new(0);
 static TOUCH_ERRORS: AtomicU32 = AtomicU32::new(0);
 static TOUCH_BUSY: AtomicU32 = AtomicU32::new(0);
@@ -287,6 +295,8 @@ enum UiRequest {
     Decoder(Option<DecoderKind>),
     DecoderPreset(astra918_firmware::lionel_presets::Preset),
     DrmStation(u32),
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    DrmScan(Option<u32>),
     RdsAf(u32),
     DecoderTime(lionel_dcf77::DateTime, u64),
 }
@@ -327,6 +337,8 @@ enum UiCompletion {
     Decoder(Option<DecoderKind>),
     Preset,
     DrmStation,
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    DrmScan,
     RdsAf,
     Save,
     Redraw,
@@ -365,6 +377,12 @@ fn reply_to_ui(accepted: bool) {
 // Queue sends are nonblocking: a slow decoder can never stall the receiver.
 const DECODER_MASK: u32 = 31;
 static DRM_CAPTURE: AtomicU32 = AtomicU32::new(0);
+static DRM_VIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRM_SCANNING: AtomicBool = AtomicBool::new(false);
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+mod lionel_drm_scan;
+#[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+mod lionel_drm_monitor;
 
 fn drm_capture() -> Option<DecoderKind> {
     DecoderKind::from_code(DRM_CAPTURE.load(Ordering::Acquire))
@@ -374,6 +392,9 @@ static DECODER_COMMAND: AtomicU32 = AtomicU32::new(0);
 // No decoder runs or claims a workspace in that configuration.
 const DECODER_AUDIO_CAPACITY: usize = if cfg!(feature = "basic-receiver") {
     1
+} else if cfg!(feature = "drm-hf") {
+    // Leave SRAM for the WSPR spectrogram even when DRM's hot code is linked.
+    48
 } else {
     64
 };
@@ -406,6 +427,10 @@ static DECODER_CLOCK: Channel<
     DECODER_CLOCK_CAPACITY,
 > = Channel::new();
 static DECODER_DROPPED: AtomicU32 = AtomicU32::new(0);
+// A decode is counted once when its slot finishes, independent of history
+// eviction, paging, queue retries and the antenna or band in use.
+use astra918_firmware::lionel_decoder::SessionCount;
+static TIMED_TOTAL: Shared<SessionCount> = Mutex::new(RefCell::new(SessionCount::new()));
 static DECODER_PAGE: AtomicU32 = AtomicU32::new(0);
 // 0 = waiting, 1 = RTC updated, 2 = update rejected/failed.
 static DECODER_CLOCK_STATE: AtomicU32 = AtomicU32::new(0);
@@ -551,6 +576,7 @@ impl<'a> TimedSession<'a> {
             DecoderKind::Js8 => {
                 TimedDecoder::Js8(astra918_firmware::lionel_js8::Decoder::new(state)?)
             }
+            DecoderKind::Ft2 => TimedDecoder::Ft(lionel_ft8::Decoder::ft2(state)?),
             _ => TimedDecoder::Ft(lionel_ft8::Decoder::new(state, kind == DecoderKind::Ft4)?),
         };
         history.fill(MaybeUninit::new(0));
@@ -694,19 +720,85 @@ fn decoder_core() -> ! {
     loop {
         let command = DECODER_COMMAND.load(Ordering::Acquire);
         if let Some(kind) = DecoderKind::from_code(command & DECODER_MASK) {
-            let needs_workspace = kind.slot_period_us().is_some()
+            // Run the 2048-point FFT directly on the worker stack without
+            // also reserving the ordinary decoder session's stack frame.
+            if kind == DecoderKind::AudioSpectrum {
+                lionel_spectrum_runtime::receive_audio(command);
+                continue;
+            }
+            let needs_workspace = kind == DecoderKind::Mt63 || kind.slot_period_us().is_some()
                 || kind.is_freedv() || matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf);
             if !needs_workspace {
                 decode_selection(&mut [], command, kind);
                 continue;
             }
             if let Some(mut workspace) = Workspace::try_acquire() {
-                decode_selection(workspace.decoder(), command, kind);
+                if kind == DecoderKind::Mt63 {
+                    receive_mt63(workspace.decoder(), command);
+                } else {
+                    decode_selection(workspace.decoder(), command, kind);
+                }
                 continue;
             }
         }
         // SIO interrupts still support the flash driver's pause/resume handshake.
         cortex_m::asm::wfe();
+    }
+}
+
+#[cfg(not(feature = "basic-receiver"))]
+#[inline(never)]
+fn receive_mt63(memory: &mut [MaybeUninit<u64>], command: u32) {
+    use core::fmt::Write;
+    use astra918_firmware::lionel_mt63::Decoder;
+    let settings = UI_SETTINGS.lock(|s| s.borrow().map(|s| s.0)).unwrap_or_default();
+    let mut decoder = Decoder::new(memory, settings.mt63_width, settings.mt63_short);
+    let mut text = heapless::Deque::<u8, 63>::new();
+    let mut stream = StreamTracker::default();
+    let mut changed = true;
+    let mut next_report = Instant::now();
+    let mut audio_mode = settings.mode;
+    loop {
+        if DECODER_COMMAND.load(Ordering::Acquire) != command { return; }
+        if changed && Instant::now() >= next_report {
+            let mut display = String::new();
+            if decoder.is_none() {
+                let _ = display.push_str("DECODER MEMORY UNAVAILABLE");
+            } else if !matches!(audio_mode, Mode::Usb | Mode::Lsb | Mode::Nfm) {
+                let _ = display.push_str("SELECT USB/LSB/NFM\nOR SETTINGS > BANDS");
+            } else {
+                let state = if decoder.as_ref().is_some_and(|d| d.locked) { "LOCK" } else { "SEARCH" };
+                let interleave = if settings.mt63_short { 'S' } else { 'L' };
+                let _ = writeln!(display, "{}{} {}", settings.mt63_width, interleave, state);
+                for &ch in &text { let _ = display.push(char::from(ch)); }
+            }
+            if DECODER_RESULTS.try_send(DecoderResult {
+                generation: command, kind: DecoderKind::Mt63, page: 0, page_count: 1, text: display,
+            }).is_ok() { changed = false; }
+            next_report = Instant::now() + Duration::from_millis(180);
+        }
+        let Ok(block) = DECODER_AUDIO.try_receive() else { cortex_m::asm::wfe(); continue; };
+        if block.generation != command { continue; }
+        changed |= audio_mode != block.mode;
+        audio_mode = block.mode;
+        if block.sample_rate != 12_000
+            || !matches!(block.mode, Mode::Usb | Mode::Lsb | Mode::Nfm) { continue; }
+        let Some(decoder) = &mut decoder else { continue; };
+        let was_locked = decoder.locked;
+        if !stream.accept(&block) { decoder.reset(); }
+        for &sample in &block.samples[..usize::from(block.len)] {
+            if let Some(ch) = decoder.push(sample) {
+                let ch = match ch {
+                    32..=126 => ch,
+                    b'\r' | b'\n' if text.back() != Some(&b' ') => b' ',
+                    _ => continue,
+                };
+                if text.is_full() { text.pop_front(); }
+                let _ = text.push_back(ch);
+                changed = true;
+            }
+        }
+        changed |= was_locked != decoder.locked;
     }
 }
 
@@ -722,7 +814,6 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
         lionel_dmr_runtime::receive(command);
         return;
     }
-    #[cfg(not(feature = "basic-receiver"))]
     if kind == DecoderKind::Spectrum {
         lionel_spectrum_runtime::receive(command);
         return;
@@ -777,7 +868,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_result_ready = false;
     let mut timed_wrong_mode = false;
     let scrolling_history = kind.uses_message_history();
-    let join_current_slot = matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr);
+    let join_current_slot = kind.uses_message_history();
     let mut next_history_message = 0;
     let mut last_report = 0u32;
     let mut rds_rate_window = None;
@@ -1100,6 +1191,11 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         *timed_messages = decoder.messages(timed_slot.unwrap_or(0), || {
                             DECODER_COMMAND.load(Ordering::Acquire) == command
                         });
+                        TIMED_TOTAL.lock(|state| {
+                            if DECODER_COMMAND.load(Ordering::Acquire) == command {
+                                state.borrow_mut().completed(kind, timed_messages.len());
+                            }
+                        });
                         timed_result_ready = true;
                         defmt::debug!("timed {} slot={} decoded={}", kind.name(), timed_slot.unwrap_or(0), timed_messages.len());
                         next_history_message = 0;
@@ -1222,6 +1318,19 @@ fn usb_audio_receiving() -> bool {
     let last = USB_AUDIO_PACKET_MS.load(Ordering::Acquire);
     let now = Instant::now().as_millis() as u32;
     ACTIVE.load(Ordering::Acquire) && last != 0 && now.wrapping_sub(last) < 100
+}
+
+fn request_usb_boot() {
+    USB_BOOT_PENDING.store(true, Ordering::Release);
+    USB_BOOT.signal(());
+}
+
+#[embassy_executor::task]
+async fn usb_boot_task() {
+    USB_BOOT.wait().await;
+    // Allow the CDC status stage to finish and the speaker task to shut down PA/DMA.
+    Timer::after_millis(150).await;
+    embassy_rp::rom_data::reset_to_usb_boot(0, 0);
 }
 
 fn cat_line_changed() {
@@ -1518,6 +1627,16 @@ async fn cat_task<'d>(mut cdc: CdcAcmClass<'d, UsbDriver<'d>>) {
             for byte in &packet[..count] {
                 if let Some(command) = parser.push(*byte) {
                     let response = match command {
+                        Ok(Command::TouchStatus) => {
+                            use core::fmt::Write;
+                            let mut result = String::<64>::new();
+                            let _ = write!(result, "ZZTP{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X};",
+                                TOUCH_EDGES.load(Ordering::Relaxed), TOUCH_POLLS.load(Ordering::Relaxed),
+                                TOUCH_PRESSES.load(Ordering::Relaxed), TOUCH_POLLED_PRESSES.load(Ordering::Relaxed),
+                                TOUCH_RELEASES.load(Ordering::Relaxed), TOUCH_ERRORS.load(Ordering::Relaxed),
+                                TOUCH_DROPPED.load(Ordering::Relaxed));
+                            result
+                        }
                         Ok(command) => {
                             CAT_REQUESTS.send(command).await;
                             CAT_REPLIES.receive().await
@@ -1560,6 +1679,7 @@ async fn touch_irq_task(mut ready: Input<'static>) {
         ready.wait_for_rising_edge().await;
         if TOUCH_READY.load(Ordering::Acquire) {
             let now = Instant::now();
+            TOUCH_EDGES.fetch_add(1, Ordering::Relaxed);
             TOUCH_LAST_EDGE_MS.store(now.as_millis() as u32, Ordering::Relaxed);
             TOUCH_IRQ.signal(now.as_micros());
         }
@@ -1583,14 +1703,14 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             Timer::after_millis(5).await;
             continue;
         }
-        // One read on the vendor's report edge. During a captured touch,
-        // polling can recover an explicit lift if its edge was missed.
-        let wake = select(TOUCH_IRQ.wait(), Timer::after_millis(24)).await;
+        // Prefer the report edge, but check for a new report even when idle.
+        // Otherwise one lost interrupt can hide the entire beginning of a tap.
+        let wake = select(TOUCH_IRQ.wait(), Timer::after_millis(16)).await;
         let mut edge_at = match wake {
             Either::First(stamp) => Some(stamp),
             Either::Second(()) => None,
         };
-        if !TOUCH_READY.load(Ordering::Acquire) || (edge_at.is_none() && !touch.active()) {
+        if !TOUCH_READY.load(Ordering::Acquire) {
             continue;
         }
         let report = {
@@ -1601,7 +1721,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             }
             edge_at = TOUCH_IRQ.try_take().or(edge_at);
             let mut report = with_timeout(Duration::from_millis(20), lionel_touch::read_report(&mut bus)).await;
-            if edge_at.is_some() && !matches!(&report, Ok(Ok(data)) if !lionel_touch::no_new_report(data)) {
+            if edge_at.is_some() && !matches!(&report, Ok(Ok(data)) if lionel_touch::decode(data) != Contact::Invalid) {
                 Timer::after_millis(2).await;
                 edge_at = TOUCH_IRQ.try_take().or(edge_at);
                 report = with_timeout(Duration::from_millis(20), lionel_touch::read_report(&mut bus)).await;
@@ -1611,10 +1731,14 @@ async fn touch_task(mut bus: touch_bus::Bus) {
         let now = Instant::now().as_micros();
         let contact = match report {
             Ok(Ok(report)) => {
-                defmt::info!(
+                let was_active = touch.active();
+                let contact = touch.read(&report, edge_at.is_some(), now);
+                if edge_at.is_some() || was_active || contact.is_some() {
+                    defmt::info!(
                     "touch I2C: read_us={=u64} irq_us={=u64} raw={=[u8]:x}",
-                    now, edge_at.unwrap_or(0), &report[..],
-                );
+                    now, edge_at.unwrap_or(0), &report[..14],
+                    );
+                }
                 for (word, bytes) in TOUCH_REPORT.iter().zip(report.chunks(4)) {
                     let mut padded = [0; 4];
                     padded[..bytes.len()].copy_from_slice(bytes);
@@ -1623,16 +1747,11 @@ async fn touch_task(mut bus: touch_bus::Bus) {
                 TOUCH_POLLS.fetch_add(1, Ordering::Relaxed);
                 if lionel_touch::no_new_report(&report) {
                     TOUCH_BUSY.fetch_add(1, Ordering::Relaxed);
-                    None
-                } else {
-                    let contact = touch.read(&report, edge_at.is_some(), now);
-                    if contact.is_some_and(Contact::is_release) {
-                        TOUCH_RELEASES.fetch_add(1, Ordering::Relaxed);
-                    }
-                    contact
                 }
+                contact
             }
             _ => {
+                touch.read_failed();
                 TOUCH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 defmt::info!("touch I2C error: read_us={=u64} irq_us={=u64}", now, edge_at.unwrap_or(0));
                 None
@@ -1641,6 +1760,14 @@ async fn touch_task(mut bus: touch_bus::Bus) {
         let Some(contact) = contact.or_else(|| touch.expire(now)) else {
             continue;
         };
+        if matches!(contact, Contact::Pressed(_)) {
+            TOUCH_PRESSES.fetch_add(1, Ordering::Relaxed);
+            if edge_at.is_none() {
+                TOUCH_POLLED_PRESSES.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if matches!(contact, Contact::Released | Contact::Lifted(_)) {
+            TOUCH_RELEASES.fetch_add(1, Ordering::Relaxed);
+        }
         let active_at = if matches!(contact, Contact::Pressed(_) | Contact::Single(_)) {
             now as u32
         } else {
@@ -1719,7 +1846,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut shown_schedule_time = None;
     let mut status_at = Instant::now();
     let mut selected_decoder = None;
+    let mut counted_decoder = None;
     let mut ready_decoder = None;
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    let mut scan: Option<lionel_drm_scan::Scan> = None;
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    let mut start_scan = false;
+    #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+    let mut schedule_open = false;
     let mut pending_ui = PendingUi::new();
     let mut deferred_touch = None;
     #[cfg(not(feature = "basic-receiver"))]
@@ -1836,9 +1970,13 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     dirty |= panel.screen == Screen::RdsDetails;
                 }
                 UiCompletion::DrmStation => {
-                    let shown = panel.screen == Screen::DrmStations;
+                    let shown = matches!(panel.screen, Screen::DrmStations | Screen::DrmScan);
                     panel.drm_station_completed(accepted);
                     dirty |= shown;
+                }
+                #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+                UiCompletion::DrmScan => {
+                    if let Some(scan) = &mut scan { scan.completed(accepted); }
                 }
                 UiCompletion::Decoder(requested) => {
                     let desired = panel.active_decoder();
@@ -1849,6 +1987,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         // Keep autosave suspended until restoration can be retried.
                         panel.screen = if selected_decoder == Some(DecoderKind::Spectrum) {
                             Screen::Spectrum
+                        } else if selected_decoder == Some(DecoderKind::AudioSpectrum) {
+                            Screen::AudioSpectrum
                         } else if selected_decoder == Some(DecoderKind::FmAnalysis) {
                             Screen::FmAnalysis
                         } else if selected_decoder.is_some_and(DecoderKind::uses_drm_iq) {
@@ -1894,6 +2034,16 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             deferred_touch = None;
         }
         let desired_decoder = panel.active_decoder();
+        let counting = desired_decoder.filter(|k| k.slot_period_us().is_some());
+        if counting.is_some() || counting != counted_decoder {
+            let total = TIMED_TOTAL.lock(|state| state.borrow_mut().select(counting));
+            counted_decoder = counting;
+            if panel.session_decodes != total {
+                panel.session_decodes = total;
+                dirty |= panel.shows_decoder_cycle();
+            }
+        }
+        DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
         #[cfg(not(feature = "basic-receiver"))]
         if matches!(panel.screen, Screen::FmAnalysis | Screen::FmSpectrum | Screen::FmEnvelope)
             && let Some((generation, reading)) = FM_REPORT.try_take()
@@ -1980,6 +2130,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 || lionel_drm_runtime::background_redraw_ready();
             #[cfg(not(feature = "drm-hf-audio"))]
             let redraw_ready = true;
+            #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+            {
+                let saved = lionel_sd::asset_saved(DECODER_COMMAND.load(Ordering::Acquire));
+                if saved != panel.drm_sd_saved && (!saved || redraw_ready) {
+                    panel.drm_sd_saved = saved;
+                    dirty |= panel.screen == Screen::Drm;
+                }
+            }
             if redraw_ready && Instant::now() >= drm_status_at
                 && let Some((generation, status)) = lionel_drm_runtime::REPORT.try_take()
                 && generation == DECODER_COMMAND.load(Ordering::Acquire)
@@ -2007,6 +2165,54 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         } else if let Some(kind) = ready_decoder.filter(|&kind| desired_decoder == Some(kind)) {
             ready_decoder = None;
             decoder_command(Some(kind));
+        }
+        #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+        {
+            let open = matches!(panel.screen, Screen::DrmStations | Screen::DrmScan);
+            if open && !schedule_open && !panel.drm_schedule_loaded() && !panel.drm_schedule_loading {
+                panel.drm_schedule_loading = lionel_sd::request_schedule();
+                dirty |= panel.drm_schedule_loading;
+            }
+            schedule_open = open;
+            if let Some(data) = lionel_sd::SCHEDULE_RESULT.try_take() {
+                panel.set_drm_schedule(data);
+                dirty |= open;
+            }
+        }
+        #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+        {
+            let requested = panel.take_drm_scan_request();
+            start_scan = panel.screen == Screen::DrmScan && (start_scan || requested);
+            let can_tune = selected_decoder.is_none() && pending_ui.is_empty();
+            if start_scan && !panel.drm_schedule_loading && can_tune
+                && scan.as_ref().is_none_or(lionel_drm_scan::Scan::finished)
+            {
+                start_scan = false;
+                drop(scan.take());
+                scan = lionel_drm_scan::Scan::start(&panel);
+                if scan.is_none() {
+                    panel.drm_scan_state = astra918_firmware::lionel_drm_schedule::ScanState::Failed;
+                    dirty = true;
+                }
+            }
+            if let Some(scan) = &mut scan {
+                let visible = panel.screen == Screen::DrmScan && !start_scan;
+                dirty |= scan.update(&mut panel, &mut pending_ui, can_tune, visible);
+            }
+            // End temporary capture before applying the selected frequency.
+            if panel.drm_scan_pick_pending() && pending_ui.is_empty()
+                && scan.as_ref().is_none_or(lionel_drm_scan::Scan::finished)
+                && let Some(frequency) = panel.take_drm_station()
+            {
+                post_touch_request(&mut pending_ui, &mut deferred_touch,
+                    UiRequest::DrmStation(frequency), UiCompletion::DrmStation);
+                dirty = true;
+            }
+            if matches!(panel.screen, Screen::MoreNext | Screen::More | Screen::Home)
+                && scan.as_ref().is_some_and(lionel_drm_scan::Scan::finished)
+            {
+                scan = None;
+            }
         }
         let page = u32::from(panel.decoder_page);
         if DECODER_PAGE.swap(page, Ordering::AcqRel) != page {
@@ -2093,7 +2299,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             panel.ready=ready;
             let utc = DECODER_UTC.lock(|value| *value.borrow());
             #[cfg(not(feature = "basic-receiver"))]
-            if panel.screen == Screen::DecoderHistory {
+            if panel.shows_decoder_cycle() {
                 panel.decoder_cycle_percent = selected_decoder.filter(|kind: &DecoderKind| {
                     ready && (settings.mode == Mode::Usb
                         || settings.mode == Mode::Lsb && kind.timed_audio_allows_lsb())
@@ -2140,21 +2346,40 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         && panel.spectrum_window(old.frequency) != panel.spectrum_window(settings.frequency)
                     {
                         panel.spectrum = None;
+                        panel.spectrum_scale = None;
                         panel.spectrum_cursor = None;
                         panel.spectrum_epoch = panel.spectrum_epoch.wrapping_add(1);
                         dirty = true;
                     }
                 }
+                if panel.screen == Screen::AudioSpectrum
+                    && observed.is_some_and(|old| (old.mode, old.frequency) != (settings.mode, settings.frequency))
+                {
+                    panel.spectrum_epoch = panel.spectrum_epoch.wrapping_add(1);
+                    panel.spectrum = None;
+                    panel.spectrum_scale = None;
+                    panel.spectrum_cursor = None;
+                    dirty = true;
+                }
                 observed = Some(settings);
                 save_at = Instant::now() + Duration::from_secs(5);
             }
             #[cfg(not(feature = "basic-receiver"))]
-            if panel.screen == Screen::Spectrum {
-                let plan = (panel.spectrum_epoch << 8) | u32::from(panel.spectrum_zoom);
-                lionel_spectrum_runtime::publish(plan, panel.spectrum_window(settings.frequency));
+            if panel.screen.is_spectrum() {
+                let audio = panel.screen == Screen::AudioSpectrum;
+                let plan = if audio {
+                    settings.mode.index() as u32
+                } else {
+                    let plan = (panel.spectrum_epoch << 8) | u32::from(panel.spectrum_zoom);
+                    lionel_spectrum_runtime::publish(plan, panel.spectrum_window(settings.frequency));
+                    plan
+                };
                 if let Some((generation, received_plan, spectrum)) = lionel_spectrum_runtime::ROW.try_take()
                     && generation == DECODER_COMMAND.load(Ordering::Acquire) && received_plan == plan
+                    && DecoderKind::from_code(generation & DECODER_MASK) == panel.active_decoder()
                 {
+                    use astra918_firmware::lionel_spectrum::DisplayScale;
+                    panel.spectrum_scale = DisplayScale::update(panel.spectrum_scale, &spectrum);
                     panel.spectrum = Some(spectrum);
                     panel.spectrum_row = panel.spectrum_row.wrapping_add(1);
                     dirty = true;
@@ -2354,7 +2579,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             }
             #[cfg(not(feature = "basic-receiver"))]
             if display_ready && !handle_touch_first && !was_down
-                && TOUCH_EVENTS.is_empty() && panel.screen == Screen::DecoderHistory
+                && TOUCH_EVENTS.is_empty() && panel.shows_decoder_cycle()
                 && shown_cycle != panel.decoder_cycle_percent
             {
                 let rows = astra918_firmware::lionel_ui::decoder_cycle_damage(&panel);
@@ -2440,7 +2665,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     continue;
                 }
                 if started && QUICK_MUTED.load(Ordering::Acquire) {
-                    post_ui_request(&mut pending_ui, UiRequest::QuickMute(false), UiCompletion::Redraw);
+                    post_touch_request(&mut pending_ui, &mut deferred_touch, UiRequest::QuickMute(false), UiCompletion::Redraw);
                     tracker.cancel(&mut panel); audio_hold.observe(stamp, false);
                     was_down=true; dirty=true;
                     continue; // This touch restores sound; it does not activate another control.
@@ -2488,7 +2713,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         UiRequest::RdsAf(frequency), UiCompletion::RdsAf);
                     dirty = true;
                 }
-                if let Some(frequency) = panel.take_drm_station() {
+                if old_screen != Screen::DrmScan && let Some(frequency) = panel.take_drm_station() {
                     post_touch_request(&mut pending_ui, &mut deferred_touch, UiRequest::DrmStation(frequency), UiCompletion::DrmStation);
                     dirty = true;
                 }
@@ -2564,7 +2789,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     drm_status_at = Instant::now();
                 }
                 dirty |= released && old_press.is_some() && !tuning_outline_changed
-                    && matches!(panel.screen, Screen::Frequency | Screen::Spectrum | Screen::DecoderHistory
+                    && matches!(panel.screen, Screen::Frequency | Screen::Spectrum | Screen::AudioSpectrum | Screen::DecoderHistory
                         | Screen::FmAnalysis | Screen::FmSpectrum | Screen::RdsDetails);
                 if screen_changed || view_contents_changed || released && slider_edit.is_some()
                     || (started && new_press.is_some() && display_ready
@@ -2596,7 +2821,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             if panel.audio_held() && audio_hold.tick(
                 Instant::now().as_micros(), TOUCH_LAST_ACTIVE.load(Ordering::Relaxed),
             ) {
-                post_ui_request(&mut pending_ui, UiRequest::QuickMute(true), UiCompletion::Redraw);
+                post_touch_request(&mut pending_ui, &mut deferred_touch, UiRequest::QuickMute(true), UiCompletion::Redraw);
                 tracker.cancel(&mut panel); dirty=true;
             }
             let active = UI_SETTINGS.lock(|s| s.borrow().map(|v| v.0)).unwrap_or(settings);
@@ -2612,7 +2837,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 tuning_action_fired |= post_ui_request(&mut pending_ui, request, UiCompletion::None);
             }
             if !was_down && !panel.seeking
-                && selected_decoder.is_none()
+                && matches!(selected_decoder, None | Some(DecoderKind::Spectrum | DecoderKind::AudioSpectrum))
+                && !DRM_SCANNING.load(Ordering::Acquire)
                 && pending_ui.is_empty()
                 && (saved_settings != Some(settings) || drm_favorites_dirty())
                 && !STORAGE_BUSY.load(Ordering::Acquire)
@@ -2935,16 +3161,30 @@ async fn engine_task(mut capture: capture::Capture) {
                                 dmr_previous = None;
                             }
                             let kind = DecoderKind::from_code(generation & DECODER_MASK);
+                            let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
                             let dmr = kind == Some(DecoderKind::Dmr) && settings.mode == Mode::Nfm;
                             let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
                             if fm_analysis && settings.mode == Mode::Wfm {
                                 lionel_fm_scope::capture_rf(generation, &block);
                             }
-                            let selected = kind.is_some() && (!fm_analysis
+                            let selected = kind.is_some() && (kind != Some(DecoderKind::Mt63)
+                                || matches!(settings.mode, Mode::Usb | Mode::Lsb | Mode::Nfm)) && (!fm_analysis
                                 || settings.mode == Mode::Wfm
                                     && FM_ENVELOPE_SESSION.load(Ordering::Relaxed) == 0);
 
-                            if !selected {
+                            if audio_scope && lionel_spectrum_runtime::audio_capture_due(started) {
+                                let audio = if settings.mode == Mode::Wfm {
+                                    let mut phases = [0i16; BATCH.div_ceil(2)];
+                                    let (audio, count) = decoder.process_wfm_phase_block(&block, &mut speaker, &mut usb, &mut phases).unwrap();
+                                    lionel_spectrum_runtime::forward_phase(generation, _index, settings, &phases[..count]);
+                                    audio
+                                } else {
+                                    let audio = decoder.process_audio_block(&block, &mut speaker, &mut usb);
+                                    lionel_spectrum_runtime::forward_iq(generation, _index, settings, &block);
+                                    audio
+                                };
+                                (audio.speaker, audio.usb, audio.speaker_full_scale, audio.usb_full_scale, audio.power)
+                            } else if !selected || audio_scope {
                                 let audio = decoder.process_audio_block(&block, &mut speaker, &mut usb);
                                 (
                                     audio.speaker,
@@ -3157,7 +3397,15 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Output<'stat
     #[cfg(feature = "drm-hf-audio")]
     let mut drm_last = None;
     loop {
-        let rate = SPEAKER_RATE.load(Ordering::Acquire);
+        // A rejected capture request can leave the analog receiver running.
+        // Keep it out of the speaker for the lifetime of the DRM view.
+        let rate = if USB_BOOT_PENDING.load(Ordering::Acquire)
+            || DRM_VIEW_ACTIVE.load(Ordering::Acquire) && drm_capture().is_none()
+        {
+            0
+        } else {
+            SPEAKER_RATE.load(Ordering::Acquire)
+        };
         if rate == 0 {
             SPEAKER_PRIMED.store(false, Ordering::Release);
             amplifier.set_low();
@@ -3509,7 +3757,7 @@ fn activate_stream(settings: Settings) -> bool {
     if !CAPTURE_RUNNING.load(Ordering::Acquire) {
         return false;
     }
-    let rate = if drm_capture() == Some(DecoderKind::Spectrum) {
+    let rate = if drm_capture() == Some(DecoderKind::Spectrum) || DRM_SCANNING.load(Ordering::Acquire) {
         0
     } else if drm_capture().is_some() {
         12_000
@@ -3739,6 +3987,7 @@ async fn main(spawner: Spawner) {
         ))
     });
     let cpu_serial = serial.map(|s| core::str::from_utf8(&s[..]).unwrap());
+    spawner.spawn(usb_boot_task().unwrap());
     usb_audio_spawner.spawn(usb_task(p.USB, cpu_serial).unwrap());
     #[cfg(feature = "drm-hf-audio")]
     if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
@@ -3815,6 +4064,8 @@ async fn control_task(
     _reset: Output<'static>,
     background: embassy_executor::SendSpawner,
 ) {
+    #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+    use astra918_firmware::lionel_ui::Screen;
     let control_bus = i2c_bus::Bus::new(i2c, scl, sda);
     let mut chip = Chip::new(control_bus, embassy_time::Delay);
     let codec_ok =
@@ -3861,6 +4112,8 @@ async fn control_task(
     let mut orientation_detector = astra918_firmware::lionel_orientation::Detector::default();
     let mut fairness = RequestFairness::default();
     let mut decoder_original: Option<Settings> = None;
+    #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+    let mut drm_monitor: Option<lionel_drm_monitor::Lease> = None;
     let mut seek: Option<astra918_firmware::lionel_tuning::Seek> = None;
     let mut seek_at = Instant::now();
     #[cfg(not(feature = "basic-receiver"))]
@@ -3873,10 +4126,16 @@ async fn control_task(
         {
             let requested = lionel_usb_drive::REQUESTED.load(Ordering::Acquire);
             if requested && !drive_paused {
+                #[cfg(feature = "drm-sd")]
+                {
+                    drm_monitor = None;
+                    lionel_drm_monitor::clear();
+                }
                 seek = None;
                 SEEK_ACTIVE.store(false, Ordering::Release);
                 decoder_command(None);
                 DRM_CAPTURE.store(0, Ordering::Release);
+                DRM_SCANNING.store(false, Ordering::Release);
                 let _ = engine(Engine::Stop).await;
                 SPEAKER_RATE.store(0, Ordering::Release);
                 let _ = with_timeout(Duration::from_millis(150), async {
@@ -3913,11 +4172,17 @@ async fn control_task(
         let sleep = POWER_STANDBY_REQUEST.load(Ordering::Acquire);
         if sleep != STANDBY.load(Ordering::Acquire) {
             if sleep {
+                #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+                {
+                    drm_monitor = None;
+                    lionel_drm_monitor::clear();
+                }
                 QUICK_MUTED.store(false,Ordering::Release);
                 seek = None; SEEK_ACTIVE.store(false, Ordering::Release);
                 decoder_command(None);
                 let _ = engine(Engine::Stop).await;
                 DRM_CAPTURE.store(0, Ordering::Release);
+                DRM_SCANNING.store(false, Ordering::Release);
                 #[cfg(feature = "drm-hf-audio")]
                 USB_OFFLINE.sender().send(false);
                 SPEAKER_RATE.store(0, Ordering::Release);
@@ -3973,6 +4238,16 @@ async fn control_task(
             }
             Timer::after_millis(25).await;
             continue;
+        }
+        #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+        if drm_monitor.as_ref().is_some_and(|lease| !lease.active()
+            || PANEL_SCREEN.load(Ordering::Acquire) != Screen::Home as u32)
+        {
+            drm_monitor = None;
+            let result = lionel_drm_monitor::tune(&mut chip, receiver.applied(), 0).await;
+            initialized = result.is_ok();
+            pll_unlocked = result == Err(Error::PllUnlocked);
+            RX_FAULT.store(!initialized, Ordering::Release);
         }
         if Instant::now() >= imu_at {
             if imu_address.is_none() {
@@ -4118,7 +4393,7 @@ async fn control_task(
         // Check the deadline before polling request queues so continuous CAT
         // traffic cannot indefinitely postpone receiver recovery.
         if Instant::now() >= retry_at {
-            if !pll_unlocked && !READY.load(Ordering::Acquire) {
+            if !pll_unlocked && !READY.load(Ordering::Acquire) && !DRM_SCANNING.load(Ordering::Acquire) {
                 RX_FAULT.store(false, Ordering::Release);
                 let current = receiver.applied();
                 let result = match lionel_codec::initialize(
@@ -4193,6 +4468,42 @@ async fn control_task(
             Either::Second(_) => continue,
         };
         let current = receiver.applied();
+        #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+        if let Either::First(Command::DrmMonitor(requested)) = request {
+            let supported = psram_bytes.is_some_and(|bytes| bytes >= lionel_drm_runtime::MIN_PSRAM_BYTES);
+            let idle = drm_monitor.is_some() || (PANEL_SCREEN.load(Ordering::Acquire) == Screen::Home as u32
+                && DECODER_COMMAND.load(Ordering::Acquire) & DECODER_MASK == 0
+                && !SEEK_ACTIVE.load(Ordering::Acquire) && drm_capture().is_none());
+            if !supported || requested.is_some_and(|hz| hz != 0 && !idle) {
+                CAT_REPLIES.send(String::try_from("?;").unwrap()).await;
+                continue;
+            }
+            if let Some(hz) = requested.filter(|&hz| hz != 0 || drm_monitor.is_some()) {
+                if hz != 0 && drm_monitor.is_none() {
+                    drm_monitor = Some(lionel_drm_monitor::Lease::new());
+                }
+                let result = lionel_drm_monitor::tune(&mut chip, current, hz).await;
+                let tune_failed = hz != 0 && result.is_err();
+                let result = if tune_failed {
+                    lionel_drm_monitor::tune(&mut chip, current, 0).await
+                } else { result };
+                if hz == 0 || tune_failed {
+                    drm_monitor = None;
+                }
+                initialized = result.is_ok();
+                pll_unlocked = result == Err(Error::PllUnlocked);
+                RX_FAULT.store(!initialized, Ordering::Release);
+                if tune_failed {
+                    CAT_REPLIES.send(String::try_from("ZZDRERR;").unwrap()).await;
+                    continue;
+                }
+            }
+            if let Some(lease) = &mut drm_monitor {
+                lease.renew();
+            }
+            CAT_REPLIES.send(lionel_drm_monitor::reply()).await;
+            continue;
+        }
         if let Either::Second(UiRequest::QuickMute(muted))=request {
             let ok=matches!(with_timeout(Duration::from_millis(20),lionel_codec::mute(chip.bus_mut(),muted || current.muted)).await,Ok(Ok(())));
             if ok { QUICK_MUTED.store(muted,Ordering::Release); }
@@ -4237,6 +4548,24 @@ async fn control_task(
             seek = None;
             SEEK_ACTIVE.store(false, Ordering::Release);
         }
+        if let Either::First(Command::Utc(requested)) = request {
+            let result = with_timeout(Duration::from_millis(100), async {
+                use astra918_firmware::lionel_rtc as rtc;
+                if let Some(utc) = requested {
+                    rtc::initialize(chip.bus_mut()).await.ok()?;
+                    if !rtc::set_utc(chip.bus_mut(), utc).await.ok()? { return None; }
+                }
+                rtc::read(chip.bus_mut()).await.ok().flatten()
+            }).await.ok().flatten();
+            if result.is_some() && requested.is_some() {
+                observe_decoder_utc(result, true);
+                decoder_stream_boundary();
+                rtc_initialized = true;
+                rtc_at = Instant::now() + Duration::from_secs(1);
+            }
+            CAT_REPLIES.send(lionel_cat::utc_reply(result.and_then(|reading| reading.utc))).await;
+            continue;
+        }
         if let Either::Second(UiRequest::DecoderTime(utc, captured_us)) = request {
             // Discard delayed/stale timing rather than stepping the clock to
             // a known-wrong second. Real-world latency must be qualified.
@@ -4259,12 +4588,47 @@ async fn control_task(
                         valid: true,
                     },
                     weekday: Some(utc.weekday),
+                    utc: Some(utc),
                 });
                 observe_decoder_utc(clock, true);
                 rtc_at = Instant::now() + Duration::from_secs(1);
             }
             DECODER_CLOCK_STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
             reply_to_ui(ok);
+            continue;
+        }
+        #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+        if let Either::Second(UiRequest::DrmScan(spot)) = request {
+            let was_scanning = DRM_SCANNING.load(Ordering::Acquire);
+            if let Some(hz) = spot {
+                if !psram_bytes.is_some_and(|bytes| bytes >= lionel_drm_runtime::MIN_PSRAM_BYTES)
+                    || !was_scanning && drm_capture().is_some()
+                {
+                    reply_to_ui(false);
+                    continue;
+                }
+                decoder_command(None);
+                DRM_SCANNING.store(true, Ordering::Release);
+                DRM_CAPTURE.store(DecoderKind::DrmHf as u32, Ordering::Release);
+                let result = restart_reception(&mut chip, Settings { frequency: hz, ..current }).await;
+                initialized = result.is_ok();
+                pll_unlocked = result == Err(Error::PllUnlocked);
+                RX_FAULT.store(!initialized, Ordering::Release);
+                if initialized { decoder_command(Some(DecoderKind::DrmHf)); }
+                defmt::info!("DRM scan tune hz={} ready={}", hz, initialized);
+                reply_to_ui(initialized);
+            } else if was_scanning {
+                decoder_command(None);
+                DRM_CAPTURE.store(0, Ordering::Release);
+                DRM_SCANNING.store(false, Ordering::Release);
+                let restored = restart_reception(&mut chip, current).await;
+                initialized = restored.is_ok();
+                pll_unlocked = restored == Err(Error::PllUnlocked);
+                RX_FAULT.store(!initialized, Ordering::Release);
+                reply_to_ui(initialized || pll_unlocked);
+            } else {
+                reply_to_ui(true);
+            }
             continue;
         }
         if let Either::Second(UiRequest::Decoder(kind)) = request {
@@ -4282,8 +4646,10 @@ async fn control_task(
                 lionel_spectrum_runtime::TUNED.store(0, Ordering::Release);
                 let previous =
                     DRM_CAPTURE.swap(requested.map_or(0, |kind| kind as u32), Ordering::AcqRel);
-                let applied = restart_reception(&mut chip, current).await.is_ok();
-                if !applied {
+                let result = restart_reception(&mut chip, current).await;
+                if let Err(error) = result {
+                    defmt::warn!("I/Q capture transition failed: {} Hz error={}",
+                        current.frequency, defmt::Debug2Format(&error));
                     DRM_CAPTURE.store(previous, Ordering::Release);
                     let restored = restart_reception(&mut chip, current).await;
                     initialized = restored.is_ok();
@@ -4304,7 +4670,7 @@ async fn control_task(
                     }));
                 }
                 RX_FAULT.store(!initialized, Ordering::Release);
-                reply_to_ui(applied);
+                reply_to_ui(result.is_ok());
                 continue;
             }
             let desired = match kind {
@@ -4421,6 +4787,8 @@ async fn control_task(
             Either::Second(UiRequest::Time(_)) => unreachable!(),
             Either::Second(UiRequest::Decoder(_)) => unreachable!(),
             Either::Second(UiRequest::DecoderTime(_, _)) => unreachable!(),
+            #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+            Either::Second(UiRequest::DrmScan(_)) => unreachable!(),
         };
         let mut response = command
             .map(|command| lionel_cat::reply(current, command))
@@ -4461,6 +4829,10 @@ async fn control_task(
                     }
                     UI_SETTINGS
                         .lock(|settings| *settings.borrow_mut() = Some((next, DURABLE_SETTINGS.lock(|value| *value.borrow()))));
+                    if (current.mt63_width, current.mt63_short) != (next.mt63_width, next.mt63_short)
+                        && DECODER_COMMAND.load(Ordering::Acquire) & DECODER_MASK == DecoderKind::Mt63 as u32 {
+                        decoder_stream_boundary();
+                    }
                     if applied && rf_edit {
                         // Capture was checked above; no task can run between
                         // that check and publication on this core.

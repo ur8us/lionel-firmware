@@ -11,6 +11,25 @@ from build_firmware import validate_uf2
 
 
 MUTE_AMPLIFIER = """
+proc lionel_stop_dma {} {
+    # A debug core reset can leave the old image's DMA running across boot.
+    # Disable chains before aborting so they cannot restart another channel.
+    for {set channel 0} {$channel < 16} {incr channel} {
+        set control [expr {0x50000010 + 64 * $channel}]
+        set word [lindex [read_memory $control 32 1] 0]
+        write_memory $control 32 [list [expr {$word & ~1}]]
+    }
+    write_memory 0x50000464 32 {0xffff}
+    for {set attempt 0} {$attempt < 50} {incr attempt} {
+        if {[lindex [read_memory 0x50000464 32 1] 0] == 0} {
+            echo "Lionel DMA stopped before programming"
+            return
+        }
+        sleep 1
+    }
+    error "Lionel DMA did not stop"
+}
+
 proc lionel_mute_speaker {} {
     # GPIO0_CTRL. Force OUTOVER low and OEOVER enabled.
     set control [lindex [read_memory 0x40028004 32 1] 0]
@@ -81,6 +100,9 @@ def main():
         "-c", "init",
         # Shutdown takes about 80 ms. Give the amp time before disturbing I²S.
         "-c", "lionel_mute_speaker; sleep 120",
+        "-c", "poll",
+        "-c", "halt",
+        "-c", "lionel_stop_dma",
         "-c", "reset halt; sleep 300; lionel_mute_after_reset",
         "-c", f"flash write_image erase {tcl_path(elf)}",
         "-c", f"verify_image {tcl_path(elf)}",

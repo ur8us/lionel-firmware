@@ -494,15 +494,16 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     panel: &Panel,
     settings: &Settings,
 ) -> Result<(), D::Error> {
-    let view = panel.spectrum_window(settings.frequency);
+    let audio = panel.screen == Screen::AudioSpectrum;
+    let view = panel.plot_window(settings);
     let marker = panel.spectrum_marker(view);
     let small = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
     let accent = MonoTextStyle::new(&FONT_7X13, ACCENT);
     for (key, label, enabled) in [
         (0, "BACK", true),
         (1, if panel.spectrum_waterfall { "Waterfall" } else { "Spectrum" }, true),
-        (2, "In", panel.spectrum_zoom > 0),
-        (3, "Out", usize::from(panel.spectrum_zoom) + 1 < SPANS.len()),
+        (2, if audio { "-" } else { "In" }, audio || panel.spectrum_zoom > 0),
+        (3, if audio { "+" } else { "Out" }, audio || usize::from(panel.spectrum_zoom) + 1 < SPANS.len()),
     ] {
         let bounds = spectrum_bounds(key).unwrap();
         target.fill_solid(&bounds, BUTTON)?;
@@ -514,7 +515,7 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
             draw_menu_label(target, label, bounds, color)?;
         }
     }
-    let mode = if view.scanning() { "SWEEP" } else { "LIVE" };
+    let mode = if audio { "AUDIO" } else if view.scanning() { "SWEEP" } else { "LIVE" };
     let mut line = String::<24>::new();
     let _ = write!(line, "{mode}   ");
     if view.span < 1000 {
@@ -526,16 +527,28 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     } else {
         let _ = write!(line, "{} kHz", view.span / 1000);
     }
+    if audio {
+        let _ = write!(line, "  Vol {}%", if settings.muted { 0 } else { settings.volume });
+    }
     Text::new(&line, Point::new(PLOT.top_left.x, 19), accent).draw(target)?;
     if let Some((_, frequency)) = marker {
         let x = PLOT.top_left.x + line.len() as i32 * 7 + 14;
-        draw_decoder_frequency(target, frequency, Point::new(x, 19), small)?;
+        if audio {
+            let mut hz = String::<12>::new();
+            let _ = write!(hz, "{} Hz", frequency);
+            Text::new(&hz, Point::new(x, 19), small).draw(target)?;
+        } else {
+        let rounded_hz = (frequency + 500) / 1_000 * 1_000;
+        draw_decoder_frequency(target, rounded_hz, Point::new(x, 19), small)?;
+        }
     }
     if !panel.spectrum_waterfall {
         Text::new("dBFS", Point::new(595, 19), small).draw(target)?;
     }
     target.fill_solid(&PLOT, Rgb565::BLACK)?;
     if !panel.spectrum_waterfall {
+        let scale = panel.spectrum_scale.unwrap_or_default();
+        let (bottom, top) = scale.dbfs_bounds();
         for i in 0..=4 {
             let x = PLOT.top_left.x + i * (COLUMNS as i32 - 1) / 4;
             target.fill_solid(&Rectangle::new(Point::new(x, PLOT.top_left.y), Size::new(1, PLOT.size.height)), BUTTON)?;
@@ -544,7 +557,7 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
             let y = PLOT.top_left.y + i * (PLOT.size.height as i32 - 1) / 2;
             target.fill_solid(&Rectangle::new(Point::new(PLOT.top_left.x, y), Size::new(PLOT.size.width, 1)), BUTTON)?;
             let mut level = String::<5>::new();
-            let _ = write!(level, "{}", -50 * i);
+            let _ = write!(level, "{}", top - (top - bottom) * i as i16 / 2);
             Text::with_alignment(&level, Point::new(PLOT.top_left.x + 30, y + if i == 0 { 10 } else { -2 }), small, Alignment::Right).draw(target)?;
         }
         if let Some(row) = &panel.spectrum {
@@ -554,7 +567,8 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
                     previous = None;
                     continue;
                 }
-                let point = PLOT.top_left + Point::new(x as i32, (100 - i32::from(level)) * (PLOT.size.height as i32 - 1) / 100);
+                let height = PLOT.size.height as u16 - 1;
+                let point = PLOT.top_left + Point::new(x as i32, i32::from(height - scale.position(level, height)));
                 Line::new(previous.unwrap_or(point), point).into_styled(PrimitiveStyle::with_stroke(ACCENT, 1)).draw(target)?;
                 previous = Some(point);
             }
@@ -563,6 +577,8 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     if panel.spectrum.is_none() || !panel.decoder_text.is_empty() {
         let message = if !panel.decoder_text.is_empty() {
             panel.decoder_text.as_str()
+        } else if audio {
+            "Waiting for audio"
         } else if view.scanning() {
             "Sweeping RF"
         } else {
@@ -573,8 +589,13 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
     for (tick, alignment) in [(0, Alignment::Left), (2, Alignment::Center), (4, Alignment::Right)] {
         let hz = view.low + tick * view.span / 4;
         let x = PLOT.top_left.x + tick as i32 * (COLUMNS as i32 - 1) / 4;
-        let mut label = axis_hz(hz, view.span);
-        if tick == 4 { let _ = label.push_str(" MHz"); }
+        let mut label = String::<18>::new();
+        if audio {
+            let _ = write!(label, "{} Hz", hz);
+        } else {
+            label = axis_hz(hz, view.span);
+            if tick == 4 { let _ = label.push_str(" MHz"); }
+        }
         Text::with_alignment(&label, Point::new(x, 162), small, alignment).draw(target)?;
     }
     let clip = target.bounding_box();

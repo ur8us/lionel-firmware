@@ -429,7 +429,7 @@ fn lowpass<const N: usize>(cutoff: f32, rate: f32) -> [f32; N] {
     coefficients
 }
 
-struct Fir<const N: usize> {
+pub(crate) struct Fir<const N: usize> {
     coefficients: [f32; N],
     // Mirrored history makes each convolution contiguous across ring wrap.
     // Keep boundary checks out of the per-tap loop at broadcast-FM rates.
@@ -438,7 +438,7 @@ struct Fir<const N: usize> {
 }
 
 impl<const N: usize> Fir<N> {
-    fn new(cutoff: f32, rate: f32) -> Self {
+    pub(crate) fn new(cutoff: f32, rate: f32) -> Self {
         Self {
             coefficients: lowpass(cutoff, rate),
             samples: [[0.0; N]; 2],
@@ -446,7 +446,7 @@ impl<const N: usize> Fir<N> {
         }
     }
 
-    fn push(&mut self, value: f32) {
+    pub(crate) fn push(&mut self, value: f32) {
         self.samples[0][self.next] = value;
         self.samples[1][self.next] = value;
         self.next += 1;
@@ -455,7 +455,7 @@ impl<const N: usize> Fir<N> {
         }
     }
 
-    fn output(&self) -> f32 {
+    pub(crate) fn output(&self) -> f32 {
         let samples = &self.samples.as_flattened()[self.next..self.next + N];
         let mut sum = symmetric_dot(samples, &self.coefficients);
         if N % 2 != 0 {
@@ -815,43 +815,19 @@ impl Am {
     }
 }
 
-struct AmSync {
+/// Carrier rotation shared by synchronous AM playback and the unfiltered AF monitor.
+pub(crate) struct AmCarrier {
     osc_i: f32,
     osc_q: f32,
     frequency: f32,
-    quality: f32,
-    mix: f32,
-    carrier: f32,
-    phase: bool,
-    audio: Fir<61>,
-    use_sideband: bool,
 }
 
-impl AmSync {
-    fn new(mode: crate::lionel::AmDetector, cutoff: u16) -> Option<Self> {
-        use crate::lionel::AmDetector;
-        if mode == AmDetector::Envelope {
-            return None;
-        }
-        Some(Self {
-            osc_i: 1.0,
-            osc_q: 0.0,
-            frequency: 0.0,
-            quality: 0.0,
-            mix: 0.0,
-            carrier: 0.0,
-            phase: false,
-            audio: Fir::new(f32::from(cutoff), 24_000.0),
-            use_sideband: matches!(mode, AmDetector::SyncUsb | AmDetector::SyncLsb),
-        })
-    }
+impl Default for AmCarrier {
+    fn default() -> Self { Self { osc_i: 1.0, osc_q: 0.0, frequency: 0.0 } }
+}
 
-    fn push(
-        &mut self,
-        i: f32,
-        q: f32,
-        sideband: Option<&mut crate::dsp::Sideband>,
-    ) -> Option<(f32, f32)> {
+impl AmCarrier {
+    pub(crate) fn rotate(&mut self, i: f32, q: f32) -> (f32, f32, f32) {
         let re = i * self.osc_i + q * self.osc_q;
         let im = q * self.osc_i - i * self.osc_q;
         let error = phase_angle(im, re);
@@ -867,6 +843,44 @@ impl AmSync {
         self.osc_i = next_i * norm;
         self.osc_q = next_q * norm;
 
+        (re, im, error)
+    }
+}
+
+struct AmSync {
+    oscillator: AmCarrier,
+    quality: f32,
+    mix: f32,
+    carrier: f32,
+    phase: bool,
+    audio: Fir<61>,
+    use_sideband: bool,
+}
+
+impl AmSync {
+    fn new(mode: crate::lionel::AmDetector, cutoff: u16) -> Option<Self> {
+        use crate::lionel::AmDetector;
+        if mode == AmDetector::Envelope {
+            return None;
+        }
+        Some(Self {
+            oscillator: AmCarrier::default(),
+            quality: 0.0,
+            mix: 0.0,
+            carrier: 0.0,
+            phase: false,
+            audio: Fir::new(f32::from(cutoff), 24_000.0),
+            use_sideband: matches!(mode, AmDetector::SyncUsb | AmDetector::SyncLsb),
+        })
+    }
+
+    fn push(
+        &mut self,
+        i: f32,
+        q: f32,
+        sideband: Option<&mut crate::dsp::Sideband>,
+    ) -> Option<(f32, f32)> {
+        let (re, im, error) = self.oscillator.rotate(i, q);
         let good = re * re + im * im > 1e-8 && error.abs() < 0.8;
         self.quality += 0.0008 * (f32::from(u8::from(good)) - self.quality);
         let locked = self.quality > 0.72;

@@ -192,6 +192,9 @@ static int ft4_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
 int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candidate_t heap[], int min_score)
 {
     int (*sync_fun)(const ftx_waterfall_t*, const ftx_candidate_t*) = (wf->protocol == FTX_PROTOCOL_FT4) ? ft4_sync_score : ft8_sync_score;
+    // Scale the search with the available waterfall (150 symbols for FT4,
+    // 188 for the faster FT2 waveform with receiver pre-roll).
+    int last_offset = wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20;
     int num_tones = (wf->protocol == FTX_PROTOCOL_FT4) ? 4 : 8;
 
     int heap_size = 0;
@@ -204,7 +207,7 @@ int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candi
     {
         for (candidate.freq_sub = 0; candidate.freq_sub < wf->freq_osr; ++candidate.freq_sub)
         {
-            for (candidate.time_offset = -10; candidate.time_offset < (wf->protocol == FTX_PROTOCOL_FT4 ? 52 : 20); ++candidate.time_offset)
+            for (candidate.time_offset = -10; candidate.time_offset < last_offset; ++candidate.time_offset)
             {
                 for (candidate.freq_offset = 0; (candidate.freq_offset + num_tones - 1) < wf->num_bins; ++candidate.freq_offset)
                 {

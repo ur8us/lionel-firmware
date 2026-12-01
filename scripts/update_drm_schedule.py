@@ -5,10 +5,12 @@ import json
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 from urllib.request import Request, urlopen
 
 SHORTWAVE_SOURCE = "https://www.drmrx.org/drm-broadcasts-shortwave-by-time/"
 ALL_BANDS_SOURCE = "https://www.drmrx.org/drm-broadcasts-all-by-time/"
+DREAM_SOURCE = "https://www.drmrx.org/schedules/drmschedules.php"
 
 
 class ScheduleTable(HTMLParser):
@@ -107,6 +109,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shortwave-html", type=Path, help="Use a downloaded Shortwave By Time page")
     parser.add_argument("--html", type=Path, help="Use a downloaded All By Time page for medium wave")
+    parser.add_argument("--ini", type=Path, metavar="PATH",
+                        help="Download the Dream-format file for the root of Lionel's microSD card")
     options = parser.parse_args()
 
     def load(path, url):
@@ -114,6 +118,22 @@ def main():
             return path.read_text()
         with urlopen(Request(url, headers={"User-Agent": "Lionel DRM schedule importer"}), timeout=20) as response:
             return response.read().decode()
+
+    if options.ini:
+        if options.shortwave_html or options.html:
+            parser.error("--ini downloads the Dream feed directly")
+        content = load(None, DREAM_SOURCE).lstrip("\ufeff")
+        count = sum(line.startswith("StartStopTimeUTC=") for line in content.splitlines())
+        if not content.startswith("[DRMSchedule]") or len(content.encode()) > 96 * 1024 or not 1 <= count <= 256:
+            raise ValueError("Invalid or oversized Dream schedule")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=options.ini.parent, delete=False) as file:
+            file.write(content)
+        try:
+            Path(file.name).replace(options.ini)
+        finally:
+            Path(file.name).unlink(missing_ok=True)
+        print(f"{options.ini} ({count} stations)")
+        return
 
     shortwave = load(options.shortwave_html, SHORTWAVE_SOURCE)
     all_bands = load(options.html, ALL_BANDS_SOURCE)

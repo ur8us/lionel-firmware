@@ -263,17 +263,22 @@ pub(crate) fn allocate_sd_task(layout: Layout) -> Option<NonNull<u8>> {
 
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
 pub(crate) fn psram_buffer(capacity: usize) -> Option<Vec<u8>> {
+    psram_vec(capacity)
+}
+
+#[cfg(not(feature = "basic-receiver"))]
+pub(crate) fn psram_vec<T>(capacity: usize) -> Option<Vec<T>> {
     if capacity == 0 {
         return Some(Vec::new());
     }
-    let layout = Layout::array::<u8>(capacity).ok()?;
+    let layout = Layout::array::<T>(capacity).ok()?;
     let memory = critical_section::with(|cs| {
         HEAP.0.borrow_ref_mut(cs).bulk.allocate_first_fit(layout).ok()
     })?;
     // SAFETY: Allocation came from the global allocator's persistent PSRAM
     // region with the layout Vec uses. The session SRAM lease can now end
     // independently of the file writer on core 0.
-    Some(unsafe { Vec::from_raw_parts(memory.as_ptr(), 0, capacity) })
+    Some(unsafe { Vec::from_raw_parts(memory.as_ptr().cast(), 0, capacity) })
 }
 
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
@@ -295,16 +300,23 @@ pub fn archive_io_allowed() -> bool {
 
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
 fn log_reception(
+    command: u32,
     log: &mut astra918_firmware::lionel_drm_archive::reception::ReceptionLog,
     services: &astra918_firmware::lionel_drm::receiver::Services,
     status: &Status,
 ) {
+    let monitored = crate::lionel_drm_monitor::frequency();
+    if monitored == 0 && crate::DRM_SCANNING.load(Ordering::Acquire) { return; }
     if !crate::lionel_sd::ready() {
         *log = Default::default();
         return;
     }
-    let frequency = crate::UI_SETTINGS.lock(|settings| settings.borrow().map(|s| s.0.frequency));
-    if let Some(frequency) = frequency {
+    let frequency = if monitored != 0 { Some(monitored) } else {
+        crate::UI_SETTINGS.lock(|settings| settings.borrow().map(|s| s.0.frequency))
+    };
+    if let Some(frequency) = frequency
+        && command == crate::DECODER_COMMAND.load(Ordering::Acquire)
+    {
         log.observe(status, services.broadcast_stamp(), embassy_time::Instant::now().as_secs(),
             frequency, crate::lionel_sd::log);
     }
@@ -681,7 +693,7 @@ fn queue_audio(
     crc: Option<u8>,
 ) {
     #[cfg(feature = "drm-hf-audio")]
-    if command == current.load(Ordering::Acquire) {
+    if command == current.load(Ordering::Acquire) && !crate::DRM_SCANNING.load(Ordering::Acquire) {
         let capacity = config.len() + usize::from(crc.is_some()) + data.len();
         let layout = Layout::array::<u8>(capacity).unwrap();
         // Core 0 can still own the unit after the radio decoder releases its
@@ -776,6 +788,8 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             previous = Status::default();
             AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
             last_report = index;
+            #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+            crate::lionel_drm_monitor::report(command, &Status::default());
             REPORT.signal((command, Status::default()));
         }
         if filled != input.len() {
@@ -799,7 +813,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             queue_audio(command, current, id, &params.type9_bytes, data, crc);
         });
         #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-        crate::lionel_sd::drain(&mut decoder.services);
+        crate::lionel_sd::drain(&mut decoder.services, command);
         peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
         if stage != decoder.services.stage()
             || index.saturating_sub(last_report) >= u64::from(HF_CAPTURE_RATE)
@@ -807,7 +821,10 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             last_report = index;
             let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
             #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-            log_reception(&mut reception_log, &decoder.services, &status);
+            {
+                crate::lionel_drm_monitor::report(command, &status);
+                log_reception(command, &mut reception_log, &decoder.services, &status);
+            }
             let queued = IQ.pending() + IQ_SPILL.pending();
             defmt::info!(
                 "DRM HF capture_rate={} decode_rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={} audio_services={}",
@@ -925,6 +942,7 @@ mod playback {
     }
 
     fn selection() -> Option<Selection> {
+        if crate::DRM_SCANNING.load(Ordering::Acquire) { return None; }
         let generation = crate::DECODER_COMMAND.load(Ordering::Acquire);
         let capture = crate::drm_capture()?;
         if !matches!(capture, crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf)
@@ -1210,7 +1228,7 @@ pub fn receive_mode_e(
                     queue_audio(command, current, id, &params.type9_bytes, data, crc);
                 });
                 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-                crate::lionel_sd::drain(&mut services);
+                crate::lionel_sd::drain(&mut services, command);
             }
             let elapsed = started.elapsed().as_micros() as u32;
             decode_us += elapsed;
@@ -1252,7 +1270,7 @@ pub fn receive_mode_e(
                 status = services.status(status);
             }
             #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-            log_reception(&mut reception_log, &services, &status);
+            log_reception(command, &mut reception_log, &services, &status);
             if status != previous {
                 previous = status.clone();
                 REPORT.signal((command, status));

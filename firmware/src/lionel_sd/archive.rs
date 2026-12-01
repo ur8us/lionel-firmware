@@ -3,18 +3,19 @@ use super::{Card, EXPORT_REQUESTED, EXPORT_WAKE, SECTOR_BYTES, export};
 use astra918_firmware::{
     lionel_dmr_directory::{Checksum, HEADER_BYTES, Header, Kind, Table},
     lionel_drm_archive::{Asset, reception::Record, sd_fs::{self, Disk, Sectors}},
+    lionel_drm_schedule::{DreamScheduleParser, MAX_SD_STATIONS, SCHEDULE_FILE, SdStation},
 };
 use core::{alloc::Layout, cell::RefCell, future::Future, sync::atomic::{AtomicBool, AtomicU32, Ordering}};
 use embassy_executor::{Spawner, raw::TaskStorage};
 use embassy_futures::select::{Either, select};
 use embassy_rp::{gpio::Output, peripherals::SPI1, spi::{Async, Spi}};
-use embassy_sync::{blocking_mutex::{Mutex, raw::CriticalSectionRawMutex}, channel::Channel};
+use embassy_sync::{blocking_mutex::{Mutex, raw::CriticalSectionRawMutex}, channel::Channel, signal::Signal};
 use embassy_time::Timer;
 use hadris_fat::r#async::{FatDir, FatVolume};
 use hadris_io::{Result, r#async::{Read, Seek}};
 
 enum Job {
-    File(Asset),
+    File { asset: Asset, generation: u32 },
     Reception(Record),
 }
 
@@ -23,10 +24,66 @@ static JOBS: Channel<CriticalSectionRawMutex, Job, 1> = Channel::new();
 static DRM_SD_READY: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 static DRM_SD_SAVED: AtomicU32 = AtomicU32::new(0);
+static SAVED_GENERATION: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 static DRM_SD_ERRORS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 static DRM_SD_LOGGED: AtomicU32 = AtomicU32::new(0);
+static SCHEDULE_WORKER: AtomicBool = AtomicBool::new(false);
+static SCHEDULE_LOAD: AtomicBool = AtomicBool::new(false);
+pub static SCHEDULE_RESULT: Signal<CriticalSectionRawMutex, Option<&'static [SdStation]>> = Signal::new();
+
+pub fn request_schedule() -> bool {
+    if !SCHEDULE_WORKER.load(Ordering::Acquire) { return false; }
+    SCHEDULE_LOAD.store(true, Ordering::Release);
+    EXPORT_WAKE.signal(());
+    true
+}
+
+async fn load_schedule<D: Read + Seek>(root: &FatDir<'_, D>) -> hadris_fat::Result<Option<&'static [SdStation]>> {
+    let Some(entry) = root.find(SCHEDULE_FILE).await? else { return Ok(None); };
+    if entry.is_directory() { return Ok(None); }
+    let mut file = root.open_file(SCHEDULE_FILE).await?;
+    if file.size() > 96 * 1024 { return Ok(None); }
+    let Some(mut rows) = crate::lionel_drm_runtime::psram_vec(MAX_SD_STATIONS) else { return Ok(None); };
+    let mut parser = DreamScheduleParser::default();
+    let mut line = heapless::Vec::<u8, 320>::new();
+    let mut truncated = false;
+    let mut block = [0; SECTOR_BYTES];
+    let mut record = |text: &[u8]| {
+        let value = core::str::from_utf8(text).ok().and_then(|text| parser.line(text));
+        if let Some(value) = value {
+            if rows.len() == MAX_SD_STATIONS { return false; }
+            rows.push(value);
+        }
+        true
+    };
+    loop {
+        if EXPORT_REQUESTED.load(Ordering::Acquire) { return Ok(None); }
+        let count = file.read(&mut block).await?;
+        if count == 0 { break; }
+        for &byte in &block[..count] {
+            if byte == b'\n' {
+                if !truncated && !record(&line) { return Ok(None); }
+                line.clear();
+                truncated = false;
+            } else if line.push(byte).is_err() {
+                truncated = true;
+            }
+        }
+        embassy_futures::yield_now().await;
+    }
+    if !truncated && !record(&line) { return Ok(None); }
+    if let Some(value) = parser.finish_record() {
+        if rows.len() == MAX_SD_STATIONS { return Ok(None); }
+        rows.push(value);
+    }
+    if rows.is_empty() { return Ok(None); }
+    rows.sort_unstable_by_key(|row| (row.start, row.hz, row.end));
+    // The panel shares this immutable cache for the lifetime of the boot.
+    defmt::info!("DRM schedule from microSD: {} rows", rows.len());
+    Ok(Some(rows.leak()))
+}
 
 static DMR_DIRECTORY: Mutex<CriticalSectionRawMutex, RefCell<[Option<Table>; 2]>> =
     Mutex::new(RefCell::new([None, None]));
@@ -86,13 +143,21 @@ pub fn ready() -> bool {
     DRM_SD_READY.load(Ordering::Acquire)
 }
 
-pub fn drain(services: &mut astra918_firmware::lionel_drm::receiver::Services) {
+pub fn asset_saved(generation: u32) -> bool {
+    generation != 0 && SAVED_GENERATION.load(Ordering::Acquire) == generation
+}
+
+pub fn files_saved() -> u32 {
+    DRM_SD_SAVED.load(Ordering::Relaxed)
+}
+
+pub fn drain(services: &mut astra918_firmware::lionel_drm::receiver::Services, generation: u32) {
     // Core 1 never waits for the card. Only its single producer can fill JOBS.
     while !JOBS.is_full() {
         let Some(asset) = services.take_archive() else {
             break;
         };
-        let _ = JOBS.try_send(Job::File(asset));
+        let _ = JOBS.try_send(Job::File { asset, generation });
     }
 }
 
@@ -101,7 +166,7 @@ pub fn log(record: Record) -> bool {
 }
 
 fn active() -> bool {
-    matches!(
+    (!crate::DRM_SCANNING.load(Ordering::Acquire) || crate::lionel_drm_monitor::frequency() != 0) && matches!(
         crate::drm_capture(),
         Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf)
     )
@@ -141,6 +206,7 @@ pub(super) fn start(
     };
     if let Some(task) = storage(&worker) {
         spawner.spawn(task.spawn(worker).unwrap());
+        SCHEDULE_WORKER.store(true, Ordering::Release);
         return true;
     }
     defmt::warn!("DRM microSD worker allocation failed");
@@ -160,15 +226,22 @@ async fn archive_task(spi: Spi<'static, SPI1, Async>, cs: Output<'static>) {
             for count in &DMR_DIRECTORY_COUNTS { count.store(0, Ordering::Release); }
             boot_probe = true;
         }
-        if !boot_probe && !active() {
+        let load_schedule_now = SCHEDULE_LOAD.swap(false, Ordering::AcqRel);
+        if !boot_probe && !active() && !load_schedule_now {
             let _ = select(EXPORT_WAKE.wait(), Timer::after_millis(250)).await;
             continue;
         }
         let load_dmr = core::mem::take(&mut boot_probe);
+        let mut schedule_delivered = false;
         let result = async {
             let sectors = card.initialize().await?;
             let disk = Disk::open(&mut card, sectors).await?;
             let fs = FatVolume::open(disk).await?;
+            if load_schedule_now {
+                let schedule = load_schedule(&fs.root_dir()).await.ok().flatten();
+                SCHEDULE_RESULT.signal(schedule);
+                schedule_delivered = true;
+            }
             if load_dmr {
                 load_dmr_directory(&fs).await;
             }
@@ -190,8 +263,9 @@ async fn archive_task(spi: Spi<'static, SPI1, Async>, cs: Output<'static>) {
                     },
                 };
                 match job {
-                    Job::File(asset) => {
+                    Job::File { asset, generation } => {
                         if sd_fs::save(&fs, &asset).await? {
+                            SAVED_GENERATION.store(generation, Ordering::Release);
                             DRM_SD_SAVED.fetch_add(1, Ordering::Relaxed);
                             defmt::info!(
                                 "DRM SD saved {}/{}/{} ({} bytes)",
@@ -211,6 +285,9 @@ async fn archive_task(spi: Spi<'static, SPI1, Async>, cs: Output<'static>) {
             Ok::<(), hadris_fat::Error>(())
         }
         .await;
+        if load_schedule_now && !schedule_delivered {
+            SCHEDULE_RESULT.signal(None);
+        }
         DRM_SD_READY.store(false, Ordering::Release);
         while JOBS.try_receive().is_ok() {}
         if let Err(error) = result {

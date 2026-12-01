@@ -7,6 +7,7 @@ use embassy_usb::{
 pub struct CatLineObserver {
     interface: u8,
     dtr: bool,
+    baud_1200: bool,
 }
 
 impl CatLineObserver {
@@ -14,12 +15,14 @@ impl CatLineObserver {
         Self {
             interface,
             dtr: false,
+            baud_1200: false,
         }
     }
 }
 
 impl Handler for CatLineObserver {
     fn reset(&mut self) {
+        self.baud_1200 = false;
         self.dtr = false;
         // Reset must wake a CAT write even if the host never asserted DTR.
         crate::cat_line_changed();
@@ -27,6 +30,7 @@ impl Handler for CatLineObserver {
 
     fn configured(&mut self, configured: bool) {
         if !configured {
+            self.baud_1200 = false;
             self.dtr = false;
             crate::cat_line_changed();
         }
@@ -34,24 +38,34 @@ impl Handler for CatLineObserver {
 
     fn enabled(&mut self, enabled: bool) {
         if !enabled {
+            self.baud_1200 = false;
             self.dtr = false;
             crate::cat_line_changed();
         }
     }
 
     fn control_out(&mut self, request: Request, data: &[u8]) -> Option<OutResponse> {
-        if request.request_type == RequestType::Class
-            && request.recipient == Recipient::Interface
-            && request.index == u16::from(self.interface)
-            && request.request == 0x22 // CDC SET_CONTROL_LINE_STATE
-            && request.length == 0
-            && data.is_empty()
+        if request.request_type != RequestType::Class
+            || request.recipient != Recipient::Interface
+            || request.index != u16::from(self.interface)
         {
-            let dtr = request.value & 1 != 0;
-            if self.dtr != dtr {
-                self.dtr = dtr;
-                crate::cat_line_changed();
+            return None;
+        }
+        match request.request {
+            0x20 if request.value == 0 && request.length == 7 && data.len() == 7 => {
+                self.baud_1200 = data[..4] == 1200u32.to_le_bytes();
             }
+            0x22 if request.length == 0 && data.is_empty() => {
+                let dtr = request.value & 1 != 0;
+                if self.dtr != dtr {
+                    self.dtr = dtr;
+                    crate::cat_line_changed();
+                    if self.baud_1200 && !dtr {
+                        crate::request_usb_boot();
+                    }
+                }
+            }
+            _ => {}
         }
         // The CDC handler still owns validation and acknowledgement.
         None

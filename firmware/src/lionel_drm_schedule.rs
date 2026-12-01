@@ -16,24 +16,72 @@ use crate::lionel_ui::{ACCENT, DIM, Panel};
 
 pub const ROWS: usize = 4;
 
-#[derive(Clone, Copy)]
-pub struct Station {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanHit {
     pub hz: u32,
-    pub name: &'static str,
-    pub site: &'static str,
-    pub start: u16,
-    pub end: u16,
-    pub days: &'static str,
+    pub name: heapless::String<24>,
 }
 
-impl Station {
-    fn scheduled_at(&self, minute: u16, weekday: Option<u8>) -> bool {
+impl ScanHit {
+    pub fn new(hz: u32, name: &str) -> Self {
+        Self { hz, name: label(name) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanState {
+    #[default]
+    Preparing,
+    Checking { hz: u32, position: u16, total: u16 },
+    Complete { found: u16, time_valid: bool },
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanBand {
+    #[default]
+    Hf,
+    Mf,
+}
+
+impl ScanBand {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hf => "HF",
+            Self::Mf => "MF",
+        }
+    }
+
+    pub fn includes(self, hz: u32) -> bool {
+        match self {
+            Self::Hf => (3_000_000..30_000_000).contains(&hz),
+            Self::Mf => (300_000..3_000_000).contains(&hz),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Station<'a> {
+    pub hz: u32,
+    pub name: &'a str,
+    pub site: &'a str,
+    pub start: u16,
+    pub end: u16,
+    pub days: &'a str,
+    week: Option<u8>,
+}
+
+impl Station<'_> {
+    pub fn scheduled_at(&self, minute: u16, weekday: Option<u8>) -> bool {
         let overnight = self.end < self.start;
         let carries_over = overnight && minute < self.end;
         if !((minute >= self.start && (overnight || minute < self.end)) || carries_over) {
             return false;
         }
         let weekday = weekday.map(|day| if carries_over { (day + 5) % 7 + 1 } else { day });
+        if let Some(week) = self.week {
+            return week == 0x7f || weekday.is_some_and(|day| week & (1 << (day % 7)) != 0);
+        }
         match self.days {
             "Daily" => true,
             "Sun-Fri" => weekday.is_some_and(|day| matches!(day, 1..=5 | 7)),
@@ -50,7 +98,7 @@ const fn station(
     start: u16,
     end: u16,
     days: &'static str,
-) -> Station {
+) -> Station<'static> {
     Station {
         hz: 1000 * khz,
         name,
@@ -58,10 +106,126 @@ const fn station(
         start,
         end,
         days,
+        week: None,
     }
 }
 
 include!("lionel_drm_schedule_data.rs");
+
+pub const MAX_SD_STATIONS: usize = 256;
+pub const SCHEDULE_FILE: &str = "DRMSchedule.ini";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SdStation {
+    pub hz: u32,
+    pub start: u16,
+    pub end: u16,
+    week: u8,
+    name: heapless::String<40>,
+    site: heapless::String<32>,
+    days: heapless::String<7>,
+}
+
+impl SdStation {
+    fn station(&self) -> Station<'_> {
+        Station {
+            hz: self.hz, name: &self.name, site: &self.site, start: self.start, end: self.end,
+            days: match self.week { 0x7f => "Daily", 0 => "Off air", _ => &self.days },
+            week: Some(self.week),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DreamScheduleParser {
+    in_schedule: bool,
+    window: Option<(u16, u16)>,
+    frequency: Option<u32>,
+    week: Option<u8>,
+    name: heapless::String<40>,
+    site: heapless::String<32>,
+}
+
+impl DreamScheduleParser {
+    pub fn finish_record(&mut self) -> Option<SdStation> {
+        let window = self.window.take();
+        let frequency = self.frequency.take();
+        let week = self.week.take();
+        let name = core::mem::take(&mut self.name);
+        let site = core::mem::take(&mut self.site);
+        let (start, end) = window?;
+        let week = week?;
+        if name.is_empty() { return None; }
+        let mut days = heapless::String::new();
+        for (index, day) in "SMTWTFS".chars().enumerate() {
+            let _ = days.push(if week & (1 << index) != 0 { day } else { '-' });
+        }
+        Some(SdStation { hz: frequency?, start, end, week, name, site, days })
+    }
+
+    // Dream repeats StartStopTimeUTC at the start of each record. Some
+    // publishers concatenate records without a blank separator.
+    pub fn line(&mut self, line: &str) -> Option<SdStation> {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.starts_with('[') {
+            let previous = self.finish_record();
+            self.in_schedule = line.eq_ignore_ascii_case("[DRMSchedule]");
+            return previous;
+        }
+        if !self.in_schedule || line.starts_with([';', '#']) { return None; }
+        let (key, value) = line.split_once('=')?;
+        let value = value.trim();
+        match key.trim() {
+            "StartStopTimeUTC" => {
+                let previous = self.finish_record();
+                self.window = value.split_once('-').and_then(|(a, b)| {
+                    let start = hhmm(a.trim())?;
+                    let end = hhmm(b.trim())?;
+                    (start < 1440 && start != end).then_some((start, end))
+                });
+                return previous;
+            }
+            "Frequency" => self.frequency = frequency(value),
+            "Days[SMTWTFS]" => {
+                self.week = (value.len() == 7).then_some(0).and_then(|_| {
+                    value.bytes().enumerate().try_fold(0, |mask, (index, bit)| match bit {
+                        b'0' => Some(mask), b'1' => Some(mask | 1 << index), _ => None,
+                    })
+                });
+            }
+            "Programme" => self.name = label(value),
+            "Site" => self.site = label(value),
+            _ => {}
+        }
+        None
+    }
+}
+
+fn label<const N: usize>(value: &str) -> heapless::String<N> {
+    let mut result = heapless::String::new();
+    for ch in value.chars().filter(|ch| !ch.is_control()) {
+        if result.push(ch).is_err() { break; }
+    }
+    result
+}
+
+fn hhmm(raw: &str) -> Option<u16> {
+    if raw.len() != 4 || !raw.bytes().all(|d| d.is_ascii_digit()) { return None; }
+    let time: u16 = raw.parse().ok()?;
+    let hour = time / 100;
+    let minute = time % 100;
+    (time == 2400 || hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+fn frequency(khz: &str) -> Option<u32> {
+    let (main, fraction) = khz.split_once('.').unwrap_or((khz, ""));
+    if main.is_empty() || fraction.len() > 3 || !main.bytes().chain(fraction.bytes()).all(|d| d.is_ascii_digit()) {
+        return None;
+    }
+    let hz = main.parse::<u32>().ok()?.checked_mul(1000)?.checked_add(
+        fraction.bytes().fold(0, |n, d| n * 10 + u32::from(d - b'0')) * 10_u32.pow(3 - fraction.len() as u32))?;
+    (crate::lionel::MIN_FREQUENCY..=crate::lionel::MAX_FREQUENCY).contains(&hz).then_some(hz)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Band {
@@ -88,12 +252,21 @@ impl Band {
         }
     }
 
-    pub fn entries(self) -> impl Iterator<Item = &'static Station> {
-        SCHEDULE.iter().filter(move |entry| match self {
-            Self::Shortwave => entry.hz >= 3_000_000,
-            Self::Mediumwave => entry.hz < 3_000_000,
+    fn includes(self, hz: u32) -> bool {
+        match self {
+            Self::Shortwave => hz >= 3_000_000,
+            Self::Mediumwave => hz < 3_000_000,
             Self::All => true,
-        })
+        }
+    }
+
+    pub fn entries(self) -> impl Iterator<Item = &'static Station<'static>> {
+        SCHEDULE.iter().filter(move |entry| self.includes(entry.hz))
+    }
+
+    pub fn effective<'a>(self, cached: Option<&'a [SdStation]>) -> impl Iterator<Item = Station<'a>> + 'a {
+        self.entries().filter(move |_| cached.is_none()).map(|&entry| -> Station<'a> { entry })
+            .chain(cached.unwrap_or(&[]).iter().filter(move |row| self.includes(row.hz)).map(SdStation::station))
     }
 
     pub fn pages(self) -> usize {
@@ -130,7 +303,7 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     portrait: bool,
 ) -> Result<(), D::Error> {
     let (band, page, failed, favorites) = panel.drm_station_view();
-    let pages = if favorites { panel.drm_favorites_pages() } else { band.pages() };
+    let pages = if favorites { panel.drm_favorites_pages() } else { panel.drm_schedule_pages() };
     let now = panel.drm_schedule_time();
     let small = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
     let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
@@ -139,6 +312,8 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         "Tune failed"
     } else if favorites {
         "Favorites"
+    } else if panel.drm_schedule_loading {
+        "Reading microSD"
     } else {
         "DRM stations"
     };
@@ -151,7 +326,8 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     if favorites {
         let _ = write!(line, "{}/{}", page + 1, pages);
     } else {
-        let _ = write!(line, "{EDITION} {}/{}", page + 1, pages);
+        let source = if panel.drm_schedule_loaded() { "SD" } else { EDITION };
+        let _ = write!(line, "{source} {}/{}", page + 1, pages);
     }
     let page_origin = if portrait {
         Point::new((172 - line.len() as i32 * 7) / 2, 145)
@@ -164,7 +340,8 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         .map_or(text.len(), |(i, _)| i);
     for (i, (hz, name, station, vhf)) in panel.drm_favorites()
         .filter(|_| favorites).map(|entry| (entry.hz, entry.name(), None, entry.vhf))
-        .chain(band.entries().filter(|_| !favorites).map(|entry| (entry.hz, entry.name, Some(entry), false)))
+        .chain(panel.drm_schedule_entries(band).filter(|_| !favorites && !panel.drm_schedule_loading)
+            .map(|entry| (entry.hz, entry.name, Some(entry), false)))
         .skip(page * ROWS).take(ROWS).enumerate()
     {
         let rect = bounds(portrait, i as u8 + 1).unwrap();
@@ -246,9 +423,88 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+pub(crate) fn draw_scan<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, panel: &Panel, portrait: bool,
+) -> Result<(), D::Error> {
+    let style = MonoTextStyle::new(&FONT_7X13, Rgb565::WHITE);
+    let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
+    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
+    let mut line = heapless::String::<48>::new();
+    let (page, pages) = panel.drm_scan_page();
+    let origin = if portrait { Point::new(6, 70) } else { Point::new(133, 21) };
+    let band = panel.drm_scan_band.label();
+    match (panel.drm_scan_tune_label(), panel.drm_scan_state) {
+        (Some(message), _) => { let _ = line.push_str(message); }
+        (_, ScanState::Preparing) => { let _ = write!(line, "Preparing {}", band); }
+        (_, ScanState::Checking { hz, position, total }) => {
+            let _ = write!(line, "{} {}/{}", band, position, total);
+            let info = if portrait { Point::new(6, 145) } else { Point::new(270, 21) };
+            let mut tuning = heapless::String::<32>::new();
+            let _ = write!(tuning, "{} kHz  Found {}", hz / 1000, panel.drm_scan_found);
+            Text::new(&tuning, info, style).draw(target)?;
+        }
+        (_, ScanState::Complete { found, time_valid }) => {
+            let _ = write!(line, "{} found {}", band, found);
+            let mut detail = heapless::String::<32>::new();
+            if !time_valid { let _ = detail.push_str("Clock unset  "); }
+            let _ = write!(detail, "{}/{}", page + 1, pages);
+            Text::new(&detail, if portrait { Point::new(6, 144) } else { Point::new(300, 21) }, style).draw(target)?;
+        }
+        (_, ScanState::Failed) => { let _ = write!(line, "{} scan failed", band); }
+    }
+    Text::new(&line, origin, title).draw(target)?;
+    for (i, hit) in panel.drm_scan_hits.iter().enumerate() {
+        let rect = bounds(portrait, i as u8 + 1).unwrap();
+        rect.into_styled(fill).draw(target)?;
+        let p = rect.top_left + Point::new(6, 21);
+        line.clear();
+        if hit.hz.is_multiple_of(1000) {
+            let _ = write!(line, "{} kHz", hit.hz / 1000);
+        } else {
+            let _ = write!(line, "{}.{:03} kHz", hit.hz / 1000, hit.hz % 1000);
+        }
+        Text::new(&line, p, title).draw(target)?;
+        let end = hit.name.char_indices().nth(if portrait { 21 } else { 25 })
+            .map_or(hit.name.len(), |(i, _)| i);
+        Text::new(&hit.name[..end], p + Point::new(0, 20), style).draw(target)?;
+        if portrait { crate::lionel_portrait::press_outline(target, panel, i as u8 + 1, rect)?; }
+    }
+    let available = matches!(panel.drm_scan_state, ScanState::Complete { .. } | ScanState::Failed);
+    for (key, label, enabled) in [(5, "Scan", available), (6, "Prev", page > 0), (7, "Next", page + 1 < pages)] {
+        let rect = bounds(portrait, key).unwrap();
+        rect.into_styled(fill).draw(target)?;
+        Text::new(label, rect.center() + Point::new(-(label.len() as i32 * 5), 4),
+            MonoTextStyle::new(&FONT_10X20, if enabled { Rgb565::WHITE } else { DIM })).draw(target)?;
+        if portrait { crate::lionel_portrait::press_outline(target, panel, key, rect)?; }
+    }
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dream_records_are_streamed_with_the_published_sunday_first_mask() {
+        let data = "\u{feff}[DRMSchedule]\r\nStartStopTimeUTC=2345-0130\nDays[SMTWTFS]=1000000\nFrequency=5990.25\nProgramme=Overnight\nSite=Station A\nStartStopTimeUTC=0000-2400\nDays[SMTWTFS]=1111111\nFrequency=549\nProgramme=Daylong";
+        let mut parser = DreamScheduleParser::default();
+        let mut rows = heapless::Vec::<_, 2>::new();
+        for line in data.lines() {
+            if let Some(row) = parser.line(line) { rows.push(row).unwrap(); }
+        }
+        rows.push(parser.finish_record().unwrap()).unwrap();
+        let first = rows[0].station();
+        assert_eq!((first.hz, first.name, first.site), (5_990_250, "Overnight", "Station A"));
+        assert!(first.scheduled_at(23 * 60 + 50, Some(7)));
+        assert!(first.scheduled_at(30, Some(1)));
+        assert!(!first.scheduled_at(30, Some(2)));
+        assert!(!first.scheduled_at(30, None));
+        assert_eq!(Band::Mediumwave.effective(Some(&rows)).count(), 1);
+        assert!(rows[1].station().scheduled_at(1439, None));
+        assert!(parser.line("StartStopTimeUTC=2460-0200").is_none());
+        assert!(parser.finish_record().is_none());
+    }
 
     #[test]
     fn online_snapshot_keeps_regional_presets_and_schedule_order() {

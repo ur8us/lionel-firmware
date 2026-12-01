@@ -32,6 +32,9 @@ pub enum DecoderKind {
     FreeDv700d = 13,
     FreeDv1600 = 14,
     FmAnalysis = 15,
+    AudioSpectrum = 16,
+    Ft2 = 17,
+    Mt63 = 18,
     Dcf49 = 20,
     Hga22 = 21,
     Ddh47 = 22,
@@ -74,6 +77,9 @@ impl DecoderKind {
             13 => Some(Self::FreeDv700d),
             14 => Some(Self::FreeDv1600),
             15 => Some(Self::FmAnalysis),
+            16 => Some(Self::AudioSpectrum),
+            17 => Some(Self::Ft2),
+            18 => Some(Self::Mt63),
             20 => Some(Self::Dcf49),
             21 => Some(Self::Hga22),
             22 => Some(Self::Ddh47),
@@ -107,6 +113,9 @@ impl DecoderKind {
             Self::Rds => "RDS",
             Self::Cw => "CW TEXT",
             Self::Ft4 => "FT4",
+            Self::AudioSpectrum => "AUDIO SPC",
+            Self::Ft2 => "FT2",
+            Self::Mt63 => "MT63",
             Self::Wspr => "WSPR",
             Self::DrmHf => "DRM B",
             Self::Fst4w => "FST4W-120",
@@ -175,13 +184,14 @@ impl DecoderKind {
 
     pub const fn drm_capture_mode(self) -> Option<Self> {
         match self {
+            Self::DrmHf | Self::DrmVhf => Some(self),
             _ => None,
         }
     }
 
     pub fn timed_state_words(self) -> Option<usize> {
         Some(match self {
-            Self::Ft8 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::workspace_words(),
+            Self::Ft8 | Self::Ft2 | Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::workspace_words(),
             Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
             Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
             _ => return None,
@@ -189,17 +199,18 @@ impl DecoderKind {
     }
 
     pub const fn uses_message_history(self) -> bool {
-        matches!(self, Self::Ft8 | Self::Ft4 | Self::Wspr)
+        matches!(self, Self::Ft8 | Self::Ft2 | Self::Ft4 | Self::Wspr)
     }
 
     pub const fn timed_audio_allows_lsb(self) -> bool {
-        matches!(self, Self::Ft8 | Self::Ft4)
+        matches!(self, Self::Ft8 | Self::Ft2 | Self::Ft4)
     }
 
     pub fn slot_period_us(self) -> Option<u64> {
         match self {
             Self::Ft8 | Self::Js8 => Some(15_000_000),
             Self::Ft4 => Some(7_500_000),
+            Self::Ft2 => Some(3_750_000),
             Self::Wspr | Self::Fst4w => Some(120_000_000),
             _ => None,
         }
@@ -234,6 +245,32 @@ impl DecoderKind {
     }
 }
 
+/// Counts completed transmissions throughout one visit to a timed decoder.
+pub struct SessionCount {
+    kind: Option<DecoderKind>,
+    total: u32,
+}
+
+impl SessionCount {
+    pub const fn new() -> Self {
+        Self { kind: None, total: 0 }
+    }
+
+    pub fn select(&mut self, kind: Option<DecoderKind>) -> u32 {
+        if self.kind != kind {
+            self.kind = kind;
+            self.total = 0;
+        }
+        self.total
+    }
+
+    pub fn completed(&mut self, kind: DecoderKind, messages: usize) {
+        if self.kind == Some(kind) {
+            self.total = self.total.saturating_add(messages as u32);
+        }
+    }
+}
+
 /// Tune a named station for its decoder or audio monitor.
 pub fn station_receiver_settings(
     mut settings: crate::lionel::Settings,
@@ -249,10 +286,6 @@ pub fn station_receiver_settings(
         return Some(settings);
     }
     let carrier = kind.station_frequency()?;
-    if kind.rtty_shift().is_none() {
-        // Keep the physical input unchanged while receiving time signals.
-        settings.rf_input = settings.controls().input.actual(settings.frequency) as u8;
-    }
     match kind {
         DecoderKind::Dcf77 | DecoderKind::Eczas225 => {
             settings.frequency = carrier;
@@ -276,14 +309,13 @@ pub fn station_receiver_settings(
     Some(settings)
 }
 
-/// Restore tuning and input selection while keeping volume edits.
+/// Restore tuning while keeping the current antenna selection and volume.
 pub fn restore_station_settings(
     mut current: crate::lionel::Settings,
     original: crate::lionel::Settings,
 ) -> crate::lionel::Settings {
     current.frequency = original.frequency;
     current.mode = original.mode;
-    current.rf_input = original.rf_input;
     current
 }
 
@@ -359,15 +391,16 @@ impl DecoderResult {
             DecoderKind::Eczas225 => "AM MONITOR\nTUNE ONLY",
             DecoderKind::Ddh47 | DecoderKind::Ddk2 | DecoderKind::Ddh7
             | DecoderKind::Ddk9 | DecoderKind::Ddh9 | DecoderKind::Ddh8 => "LISTENING FOR RTTY",
-            DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Wspr => "STARTING AUDIO",
+            DecoderKind::Ft8 | DecoderKind::Ft2 | DecoderKind::Ft4 | DecoderKind::Wspr => "STARTING AUDIO",
             DecoderKind::Fst4w => "WAITING FOR UTC SLOT",
             DecoderKind::Cw => "LISTENING FOR CW",
             DecoderKind::DrmHf => "SEARCHING DRM",
             DecoderKind::DrmVhf => "SEARCHING MODE E",
+            DecoderKind::Mt63 => "SEARCHING MT63",
             DecoderKind::Sitor => "SEARCHING SITOR-B",
             DecoderKind::Js8 => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
-            DecoderKind::FmAnalysis | DecoderKind::Spectrum => "MEASURING",
+            DecoderKind::FmAnalysis | DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
             DecoderKind::Dmr => "SEARCHING DMR",
         });
         Self {
@@ -389,6 +422,19 @@ mod tests {
     extern crate std;
 
     use super::*;
+    #[test]
+    fn total_counts_transmissions_in_each_decoder_visit() {
+        let mut count = SessionCount::new();
+        for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
+            assert_eq!(count.select(Some(kind)), 0);
+            for n in [2, 0, 3] { count.completed(kind, n); }
+            assert_eq!(count.select(Some(kind)), 5);
+            assert_eq!(count.select(None), 0);
+            count.completed(kind, 1);
+            assert_eq!(count.select(Some(kind)), 0);
+        }
+    }
+
     #[test]
     fn stream_boundaries_and_queue_loss_are_detected() {
         let mut block = AudioBlock {
@@ -412,7 +458,8 @@ mod tests {
         assert!(!tracker.accept(&block));
     }
     #[test]
-    fn time_receivers_preserve_physical_input_and_expected_tuning() {
+    fn time_receivers_preserve_the_user_selection_and_expected_tuning() {
+        use crate::controls::RfInput;
         let s = crate::lionel::Settings::default();
         let dcf = station_receiver_settings(s, DecoderKind::Dcf77).unwrap();
         assert_eq!(
@@ -424,7 +471,7 @@ mod tests {
             (efr.frequency, efr.mode, efr.rf_input),
             (137_830, crate::lionel::Mode::Usb, 2)
         );
-        let changed = crate::lionel::Settings { volume: 15, ..dcf };
+        let changed = crate::lionel::Settings { volume: 15, rf_input: RfInput::Vhf as u8, ..dcf };
         let restored = restore_station_settings(changed, s);
         assert_eq!(
             (
@@ -433,19 +480,19 @@ mod tests {
                 restored.rf_input,
                 restored.volume
             ),
-            (s.frequency, s.mode, s.rf_input, 15)
+            (s.frequency, s.mode, changed.rf_input, 15)
         );
         assert!(station_receiver_settings(s, DecoderKind::Ft8).is_none());
-        for (frequency, expected_input) in [(100_000, 1), (14_200_000, 2), (100_000_000, 3)] {
-            let auto = crate::lionel::Settings {
-                frequency,
-                rf_input: 0,
+        for input in [RfInput::Auto, RfInput::Lf, RfInput::Hf, RfInput::Vhf] {
+            let selected = crate::lionel::Settings {
+                frequency: 14_200_000,
+                rf_input: input as u8,
                 ..s
             };
             for kind in DCF_STATIONS {
-                let tuned = station_receiver_settings(auto, kind).unwrap();
-                assert_eq!(tuned.rf_input, expected_input);
-                assert_eq!(restore_station_settings(tuned, auto).rf_input, 0);
+                let tuned = station_receiver_settings(selected, kind).unwrap();
+                assert_eq!(tuned.controls().input, input);
+                assert_eq!(restore_station_settings(tuned, selected), selected);
             }
         }
     }
@@ -456,22 +503,22 @@ mod tests {
         use DecoderKind::*;
         let original = Settings { frequency: 7_240_000, rf_input: 0, ..Settings::default() };
         let mut receiver = Receiver::default();
-        for (kind, dial, mode, input) in [
-            (Dcf77, 77_500, Mode::Am, 2),
-            (Dcf39, 137_830, Mode::Usb, 2),
-            (Dcf49, 127_930, Mode::Usb, 2),
-            (Hga22, 134_430, Mode::Usb, 2),
-            (Als162, 162_000, Mode::Nfm, 2),
-            (Eczas225, 225_000, Mode::Am, 2),
-            (Ddh47, 145_800, Mode::Usb, 0),
-            (Ddk2, 4_581_500, Mode::Usb, 0),
-            (Ddh7, 7_644_500, Mode::Usb, 0),
-            (Ddk9, 10_099_300, Mode::Usb, 0),
-            (Ddh9, 11_037_500, Mode::Usb, 0),
-            (Ddh8, 14_465_800, Mode::Usb, 0),
+        for (kind, dial, mode) in [
+            (Dcf77, 77_500, Mode::Am),
+            (Dcf39, 137_830, Mode::Usb),
+            (Dcf49, 127_930, Mode::Usb),
+            (Hga22, 134_430, Mode::Usb),
+            (Als162, 162_000, Mode::Nfm),
+            (Eczas225, 225_000, Mode::Am),
+            (Ddh47, 145_800, Mode::Usb),
+            (Ddk2, 4_581_500, Mode::Usb),
+            (Ddh7, 7_644_500, Mode::Usb),
+            (Ddk9, 10_099_300, Mode::Usb),
+            (Ddh9, 11_037_500, Mode::Usb),
+            (Ddh8, 14_465_800, Mode::Usb),
         ] {
             let tuned = station_receiver_settings(original, kind).unwrap();
-            assert_eq!((tuned.frequency, tuned.mode, tuned.rf_input), (dial, mode, input));
+            assert_eq!((tuned.frequency, tuned.mode, tuned.rf_input), (dial, mode, original.rf_input));
             assert!(receiver.prepare(tuned), "{kind:?}");
             receiver.finish(true);
         }
@@ -524,6 +571,8 @@ mod tests {
             (DecoderKind::Ft8, 7_500_000, 46),
             (DecoderKind::Ft4, 3_750_000, 42),
             (DecoderKind::Wspr, 60_000_000, 50),
+            (DecoderKind::Fst4w, 60_000_000, 50),
+            (DecoderKind::Js8, 7_500_000, 46),
         ] {
             assert_eq!(kind.cycle_percent(0, edge, edge), Some(0));
             assert_eq!(kind.cycle_percent(0, edge, edge + 999_999), Some(0));
