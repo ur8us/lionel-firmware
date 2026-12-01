@@ -12,7 +12,8 @@ unsafe extern "C" {
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
-    fn lionel_ft8_step(decoder: *mut c_void, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
+    fn lionel_ft8_deep_messages(decoder: *const c_void) -> u32;
+    fn lionel_ft8_step(decoder: *mut c_void, allow_deep: bool, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
 }
 
 #[derive(Debug)]
@@ -103,13 +104,21 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub fn deep_messages(&self) -> u32 {
+        unsafe { lionel_ft8_deep_messages(self.state.as_ptr()) }
+    }
+
     /// Run one bounded search or FEC step before servicing incoming PCM again.
     pub fn poll_message(&mut self) -> core::task::Poll<Option<Message>> {
+        self.poll_message_with_depth(true)
+    }
+
+    pub fn poll_message_with_depth(&mut self, allow_deep: bool) -> core::task::Poll<Option<Message>> {
         use core::task::Poll;
         let mut text = [0u8; 44];
         let mut hz = 0i32;
         let mut snr_db = 0i32;
-        match unsafe { lionel_ft8_step(self.state.as_ptr(), text.as_mut_ptr(), &mut hz, &mut snr_db) } {
+        match unsafe { lionel_ft8_step(self.state.as_ptr(), allow_deep, text.as_mut_ptr(), &mut hz, &mut snr_db) } {
             -1 => return Poll::Pending,
             1 => {}
             _ => return Poll::Ready(None),
@@ -288,6 +297,140 @@ mod tests {
             assert!(core::iter::from_fn(|| decoder.next_message()).any(|message|
                 message.text == "KB0VHA KA1YQC R 539 MA" && message.audio_hz.abs_diff(1320) < 22
                 && message.snr_db.is_some()));
+        }
+    }
+
+    #[test]
+    fn ft8_recovers_a_message_with_a_continuous_carrier_on_one_tone() {
+        let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        let mut decoder = Decoder::new(&mut workspace, false).unwrap();
+        let mut rng = 1u32;
+        let mut phase = 0.0f64;
+        let radians = core::f64::consts::TAU / 12000.0;
+        for n in 0..192_000usize {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((rng >> 16) as i32 - 32768) as f64 * (900.0 / 32768.0);
+            let carrier = 250.0 * (radians * (1250.0 + 3.0 * 6.25) * n as f64).cos();
+            let tone = n.checked_sub(16_000).and_then(|pos| tones.get(pos / 1920));
+            let ft8 = tone.map_or(0.0, |tone| {
+                phase += radians * (1250.0 + f64::from(tone - b'0') * 6.25);
+                100.0 * phase.cos()
+            });
+            if decoder.push((ft8 + carrier + noise) as i16) { break; }
+        }
+        decoder.prepare();
+        let decoded = decoder.next_message().expect("FT8 reception under a carrier");
+        assert_eq!(decoded.text, "CQ K1ABC FN42");
+        assert!(decoded.audio_hz.abs_diff(1250) <= 4);
+        assert!(decoder.next_message().is_none());
+    }
+
+    #[test]
+    fn ft8_deep_separates_overlapping_stations_and_can_yield_to_next_slot() {
+        let tones = [
+            b"3140652000000001005476704606021533433140652736011047517007334745455133543140652",
+            b"3140652231056031656275762610563031443140652424564527763622264213305215363140652",
+        ];
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        for (deep, expire_after_first) in [(false, false), (true, false), (true, true)] {
+            let mut decoder = Decoder::new(&mut workspace, false).unwrap();
+            let mut rng = 9u32;
+            let mut phase = [0.0f64; 2];
+            for n in 0..192_000usize {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let mut sample = ((rng >> 16) as i32 - 32768) as f64 * (500.0 / 32768.0);
+                if let Some(i) = n.checked_sub(18_000).map(|p| p / 1920).filter(|&i| i < 79) {
+                    for (j, (hz, amp)) in [(1250.0, 220.0), (1272.0, 52.0)].into_iter().enumerate() {
+                        phase[j] += core::f64::consts::TAU / 12000.0 * (hz + 6.25 * f64::from(tones[j][i] - b'0'));
+                        sample += amp * phase[j].cos();
+                    }
+                }
+                if decoder.push(sample as i16) { break; }
+            }
+            let mut received = heapless::Vec::<String<43>, 4>::new();
+            loop {
+                let allowed = deep && !(expire_after_first && !received.is_empty());
+                match decoder.poll_message_with_depth(allowed) {
+                    core::task::Poll::Ready(Some(m)) => received.push(m.text).unwrap(),
+                    core::task::Poll::Ready(None) => break,
+                    core::task::Poll::Pending => {}
+                }
+            }
+            assert_eq!(received[0], "CQ K1ABC FN42");
+            if deep && !expire_after_first {
+                assert_eq!(received[1], "DL1ABC S55X JN76");
+                assert_eq!(decoder.deep_messages(), 1);
+            } else {
+                assert_eq!(received.len(), 1);
+                assert_eq!(decoder.deep_messages(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ft8_tracks_frequency_drift_in_both_directions() {
+        let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        for drift_hz in [-16.0, 16.0] {
+            let mut decoder = Decoder::new(&mut workspace, false).unwrap();
+            let mut rng = 9u32;
+            let mut phase = 0.0f64;
+            for n in 0..192_000usize {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((rng >> 16) as i32 - 32768) as f64 * (500.0 / 32768.0);
+                let signal = n.checked_sub(18_000).and_then(|i| {
+                    let &tone = tones.get(i / 1920)?;
+                    let elapsed = i as f64 / (tones.len() * 1920) as f64;
+                    let hz = 1250.0 + f64::from(tone - b'0') * 6.25 + drift_hz * (elapsed - 0.5);
+                    phase += core::f64::consts::TAU * hz / 12000.0;
+                    Some(75.0 * phase.cos())
+                });
+                if decoder.push((signal.unwrap_or(0.0) + noise) as i16) { break; }
+            }
+            let message = decoder.next_message().expect("drifting FT8 station");
+            assert_eq!(message.text, "CQ K1ABC FN42");
+            assert!(message.audio_hz.abs_diff(1250) <= 10);
+            assert!(decoder.next_message().is_none());
+        }
+    }
+
+    #[test]
+    fn recovers_ft_messages_outside_the_selected_voice_filter() {
+        use crate::lionel::{Mode, Settings};
+        use crate::lionel_dsp::ReceiveDsp;
+        // WSJT-X channel symbols, including the first ramp symbol for FT4/FT2.
+        let eight = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        let four = b"00132000033100311223001232122222301023133133212030010203302302123232310023013321010022120010111100133201";
+        for (protocol, symbol_len, base, mode, tones, expected) in [
+            (0, 1920, 125.0, Mode::Usb, &eight[..], "CQ K1ABC FN42"),
+            (1, 576, 2875.0, Mode::Lsb, &four[..], "KB0VHA KA1YQC R 539 MA"),
+            (3, 288, 2750.0, Mode::Usb, &four[..], "KB0VHA KA1YQC R 539 MA"),
+        ] {
+            let mut settings = Settings { mode, ..Settings::default() };
+            settings.set_filter(1800);
+            let lower = mode == Mode::Lsb;
+            let mut dsp = ReceiveDsp::new(&settings).unwrap();
+            let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+            let mut decoder = Decoder::with_mode(&mut workspace, protocol).unwrap();
+            assert!(decoder.start_after_silence(15000));
+            let mut phase = 0.0_f64;
+            for &tone in tones {
+                let hz = base + f64::from(tone - b'0') * 12000.0 / symbol_len as f64;
+                let step = core::f64::consts::TAU * hz / 24000.0;
+                for _ in 0..symbol_len * 2 {
+                    let i = (10000.0 * phase.cos()) as i16;
+                    let q = (10000.0 * phase.sin()) as i16;
+                    let frame = dsp.process_ft_sideband(i, if lower { -q } else { q }, lower);
+                    if let Some(sample) = frame.decoder { decoder.push(sample); }
+                    phase += step;
+                }
+            }
+            while !decoder.push(0) {}
+            decoder.prepare();
+            assert!(core::iter::from_fn(|| decoder.next_message()).any(|message|
+                message.text == expected && message.audio_hz.abs_diff(base as u16) <= 22),
+                "protocol {protocol}, {mode:?}, {base} Hz");
         }
     }
 

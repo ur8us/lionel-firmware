@@ -22,6 +22,7 @@ pub enum Command {
     Utc(Option<DateTime>),
     DrmMonitor(Option<u32>),
     TouchStatus,
+    Screenshot,
 }
 
 #[derive(Default)]
@@ -91,6 +92,7 @@ fn parse(input: &[u8]) -> Result<Command, ()> {
         b"SL" => Ok(Command::LowCutoff),
         b"ZZUT" => Ok(Command::Utc(None)),
         b"ZZDR" => Ok(Command::DrmMonitor(None)),
+        b"ZZSC" => Ok(Command::Screenshot),
         b"ZZTP" => Ok(Command::TouchStatus),
         b"ZZDR0" => Ok(Command::DrmMonitor(Some(0))),
         b"AI0" | b"FR0" | b"RX" => Ok(Command::Ack),
@@ -226,7 +228,7 @@ pub fn reply(settings: Settings, command: Command) -> String<64> {
         Command::Width(None) if settings.filter() <= 9999 => {
             let _ = write!(response, "FW{:04};", settings.filter());
         }
-        Command::Width(None) | Command::DrmMonitor(_) | Command::TouchStatus => {
+        Command::Width(None) | Command::DrmMonitor(_) | Command::TouchStatus | Command::Screenshot => {
             let _ = response.push_str("?;");
         }
         Command::Width(Some(value))

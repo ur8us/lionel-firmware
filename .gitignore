@@ -1,5 +1,6 @@
 /target/
 /artifacts/
+/screenshots/
 
 # Local agent and credential configuration
 /.agents/

@@ -63,6 +63,7 @@ typedef struct
 /// Structure that contains the status of various steps during decoding of a message
 typedef struct
 {
+    uint8_t codeword[FTX_LDPC_N_BYTES];
     float freq;
     float time;
     int ldpc_errors;         ///< Number of LDPC errors during decoding
@@ -72,7 +73,7 @@ typedef struct
 } ftx_decode_status_t;
 
 bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t heap[],
-                      int min_score, int slice, int *size);
+                      int min_score, int slice, int *size, const uint8_t *active_bins);
 void ftx_sort_peaks(ftx_candidate_t heap[], int heap_size);
 
 /// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.

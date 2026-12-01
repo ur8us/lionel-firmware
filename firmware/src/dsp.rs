@@ -194,6 +194,31 @@ impl Sideband {
         value += self.coeff[SSB_TAPS / 2].0 * history[SSB_TAPS / 2].0;
         Some(value)
     }
+
+    /// Independent, decimated USB/LSB audio from the most recent 24 ksps I/Q.
+    /// Call on the same half-rate tick as process(). Share its input history,
+    /// never its user-selected audio coefficients. A complex 0..Fs/4 filter
+    /// rejects the opposite sideband and prevents aliasing into the FT bins.
+    pub(crate) fn ft_audio(&self, lower: bool) -> i16 {
+        const HALF: usize = SSB_TAPS / 2;
+        static WEIGHTS: [f32; HALF] =
+            include!(concat!(env!("OUT_DIR"), "/ft_sideband_weights.rs"));
+        let history = &self.history[self.head..self.head + SSB_TAPS];
+        let mut real = 0.25 * history[HALF].0;
+        let mut imag = 0.0;
+        // At Fs/4 the sine and cosine kernels repeat every four taps.
+        // The fourth coefficient is zero in both kernels.
+        for (group, w) in WEIGHTS.chunks_exact(4).enumerate() {
+            let t = group * 4 + 1;
+            let (a, b) = (history[HALF + t], history[HALF - t]);
+            let (c, d) = (history[HALF + t + 1], history[HALF - t - 1]);
+            let (e, f) = (history[HALF + t + 2], history[HALF - t - 2]);
+            real += w[0] * (a.0 + b.0) - w[2] * (e.0 + f.0);
+            imag += w[0] * (a.1 - b.1) + (2.0 * w[1]) * (c.1 - d.1) + w[2] * (e.1 - f.1);
+        }
+        (if lower { real - imag } else { real + imag }) as i16
+    }
+
 }
 
 #[cfg(test)]

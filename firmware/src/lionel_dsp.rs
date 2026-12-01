@@ -310,6 +310,15 @@ impl ReceiveDsp {
         self.process_for_decoder_scaled(i, q, enabled, 1.0)
     }
 
+    /// FT8/4/2 need the selected sideband before the listening filter.
+    pub fn process_ft_sideband(&mut self, i: i16, q: i16, lower: bool) -> AudioFrame {
+        let mut frame = self.process(i, q);
+        if frame.speaker.is_some() {
+            frame.decoder = Some(self.sideband.ft_audio(lower));
+        }
+        frame
+    }
+
     /// ALS162 needs the sub-audible phase modulation before the NFM voice
     /// path removes discriminator DC.
     pub fn process_nfm_discriminator(&mut self, i: i16, q: i16) -> AudioFrame {
@@ -1015,6 +1024,47 @@ impl Cw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ft_tap_passes_both_edges_without_changing_listening_audio() {
+        use crate::lionel::{Mode, Settings};
+        for mode in [Mode::Usb, Mode::Lsb] {
+            let lower = mode == Mode::Lsb;
+            for hz in [125.0, 1500.0, 2975.0, -180.0, -2900.0, 9850.0] {
+                let mut settings = Settings { mode, ..Settings::default() };
+                assert!(settings.set_filter(1800));
+                let mut tapped = ReceiveDsp::new(&settings).unwrap();
+                let mut normal = ReceiveDsp::new(&settings).unwrap();
+                let mut peaks = [0u16; 2];
+                let mut count = 0;
+                for n in 0..4096 {
+                    let phase = core::f64::consts::TAU * hz * f64::from(n) / 24000.0;
+                    let i = (12000.0 * phase.cos()) as i16;
+                    let q = (12000.0 * phase.sin() * if lower { -1.0 } else { 1.0 }) as i16;
+                    let ft = tapped.process_ft_sideband(i, q, lower);
+                    let reference = normal.process(i, q);
+                    assert_eq!((ft.speaker, ft.usb), (reference.speaker, reference.usb));
+                    assert_eq!(ft.decoder.is_some(), ft.speaker.is_some());
+                    if let Some(sample) = ft.decoder {
+                        count += 1;
+                        if n > 1024 {
+                            peaks[0] = peaks[0].max(sample.unsigned_abs());
+                            peaks[1] = peaks[1].max(ft.speaker.unwrap().unsigned_abs());
+                        }
+                    }
+                }
+                assert_eq!(count, 2048);
+                if (0.0..3000.0).contains(&hz) {
+                    assert!(peaks[0] > 11000, "{mode:?} {hz} Hz {peaks:?}");
+                } else {
+                    assert!(peaks[0] < 12, "{mode:?} {hz} Hz {peaks:?}");
+                }
+                if hz == 125.0 || hz == 2975.0 {
+                    assert!(peaks[1] < 12);
+                }
+            }
+        }
+    }
 
     #[test]
     fn narrow_speaker_boosts_weak_audio_and_releases_after_strong_peaks() {

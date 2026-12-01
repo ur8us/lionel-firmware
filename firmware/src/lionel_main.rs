@@ -12,6 +12,7 @@ mod lcd_init;
 mod lionel_cat_usb;
 mod lionel_device_info;
 mod lionel_flash;
+mod lionel_screenshot;
 #[cfg(not(feature = "basic-receiver"))]
 mod lionel_dmr_runtime;
 #[cfg(not(feature = "basic-receiver"))]
@@ -431,6 +432,10 @@ static DECODER_DROPPED: AtomicU32 = AtomicU32::new(0);
 // eviction, paging, queue retries and the antenna or band in use.
 use astra918_firmware::lionel_decoder::LastSlotCount;
 static TIMED_LAST_COUNT: Shared<LastSlotCount> = Mutex::new(RefCell::new(LastSlotCount::new()));
+// Wall time from a completed FT8 input window to delivery of its last result.
+static FT8_DEEP_TOTAL: AtomicU32 = AtomicU32::new(0);
+static FT8_SEARCH_US: AtomicU32 = AtomicU32::new(0);
+static FT8_LATE_SLOTS: AtomicU32 = AtomicU32::new(0);
 static DECODER_PAGE: AtomicU32 = AtomicU32::new(0);
 // 0 = waiting, 1 = RTC updated, 2 = update rejected/failed.
 static DECODER_CLOCK_STATE: AtomicU32 = AtomicU32::new(0);
@@ -857,6 +862,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
     let mut ft_pending = false;
+    let mut ft_search_started = Instant::now();
+    let mut ft_deep_until_us = 0;
     let mut completed_slot = None;
     let mut history_slot = 0;
     let mut timed_wrong_mode = false;
@@ -874,9 +881,13 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
         }
         if let DecoderSession::Timed(timed) = &mut session {
             if ft_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
-                match decoder.poll_message() {
+                match decoder.poll_message_with_depth(Instant::now().as_micros() < ft_deep_until_us) {
                     core::task::Poll::Ready(Some(message)) => { let _ = timed.messages.push(message); }
                     core::task::Poll::Ready(None) => {
+                        if kind == DecoderKind::Ft8 {
+                            FT8_DEEP_TOTAL.fetch_add(decoder.deep_messages(), Ordering::Relaxed);
+                            FT8_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                        }
                         ft_pending = false;
                         completed_slot = timed_slot;
                     }
@@ -1161,21 +1172,30 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     let next_slot = |old| (old + 1) % slots_per_day;
                     // An RTC phase update may briefly put a queued sample back
                     // in the preceding slot near an edge. Keep the active slot.
-                    // FT2 has two seconds of PCM retention. While the previous
-                    // FEC finishes, keep collecting the new slot in that ring.
-                    let finishing_previous = kind == DecoderKind::Ft2 && ft_pending
-                        && timed_slot.map(next_slot) == Some(slot) && phase_us < 1_000_000;
+                    // Let FEC finish across a slot boundary while the ring
+                    // retains the new slot's actual audio. FT8 keeps a second
+                    // of PCM. Leave room for queued blocks at the handoff.
+                    let grace_us = match kind {
+                        DecoderKind::Ft8 => 900_000,
+                        DecoderKind::Ft2 => 1_000_000,
+                        _ => 0,
+                    };
+                    let finishing_previous = ft_pending && timed_slot.map(next_slot) == Some(slot)
+                        && phase_us < grace_us;
                     if timed_slot != Some(slot) && timed_slot != Some(next_slot(slot)) && !finishing_previous {
                         // Give the new slot priority if a very late UTC correction
                         // shortens the time left for processing the previous one.
                         if ft_pending {
+                            if kind == DecoderKind::Ft8 {
+                                FT8_LATE_SLOTS.fetch_add(1, Ordering::Relaxed);
+                            }
                             completed_slot = timed_slot;
                             ft_pending = false;
                         }
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
                         let (missing, replay) = timed_replay_samples(phase_us, timed_len);
-                        timed_collecting = if was_tracking && kind != DecoderKind::Ft2 && timed_len == TIMED_HISTORY_SAMPLES {
+                        timed_collecting = if was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2) && timed_len == TIMED_HISTORY_SAMPLES {
                             decoder.reset();
                             true
                         } else if join_current_slot {
@@ -1217,6 +1237,14 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         if matches!(decoder, TimedDecoder::Ft(_)) {
                             timed_messages.clear();
                             timed_result_ready = false;
+                            // End optional work before the one-second history of
+                            // the next slot is needed. Normal FEC keeps its full budget.
+                            ft_deep_until_us = 0;
+                            if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep))
+                                && let Some((_, phase_us)) = slot {
+                                ft_deep_until_us = block.capture_read_us + (period_us - u64::from(phase_us)) + 650_000;
+                            }
+                            ft_search_started = Instant::now();
                             ft_pending = true;
                         } else {
                             decoder.collect_messages(
@@ -1498,7 +1526,7 @@ async fn diagnostics_task() {
             (q.underruns, q.overruns)
         });
         defmt::info!(
-            "rx stats: iq_blocks={} iq_faults={} max_iq_backlog={} max_dsp_block_us={} dsp_slice_wall_permille={} max_lcd_strip_us={} max_lcd_frame_us={} lcd_faults={}",
+            "rx stats: iq_blocks={} iq_faults={} max_iq_backlog={} max_dsp_block_us={} dsp_slice_wall_permille={} max_lcd_strip_us={} max_lcd_frame_us={} lcd_faults={} ft8_search_us={} ft8_late_slots={} ft8_deep_total={}",
             IQ_BLOCKS.load(Ordering::Relaxed),
             IQ_FAULTS.load(Ordering::Relaxed),
             IQ_BACKLOG_MAX.load(Ordering::Relaxed),
@@ -1506,7 +1534,10 @@ async fn diagnostics_task() {
             slice_permille,
             LCD_STRIP_US_MAX.load(Ordering::Relaxed),
             LCD_FRAME_US_MAX.load(Ordering::Relaxed),
-            LCD_FAULTS.load(Ordering::Relaxed)
+            LCD_FAULTS.load(Ordering::Relaxed),
+            FT8_SEARCH_US.load(Ordering::Relaxed),
+            FT8_LATE_SLOTS.load(Ordering::Relaxed),
+            FT8_DEEP_TOTAL.load(Ordering::Relaxed),
         );
         defmt::info!(
             "audio stats: speaker_fill={} speaker_under={} speaker_over={} correction_ppm={} dma_stalls={} pio_stalls={} usb_under={} usb_over={} speaker_full_scale={} usb_full_scale={}",
@@ -1655,6 +1686,10 @@ async fn cat_task<'d>(mut cdc: CdcAcmClass<'d, UsbDriver<'d>>) {
             for byte in &packet[..count] {
                 if let Some(command) = parser.push(*byte) {
                     let response = match command {
+                        Ok(Command::Screenshot) => {
+                            if !lionel_screenshot::stream(&mut cdc).await { break; }
+                            continue;
+                        }
                         Ok(Command::TouchStatus) => {
                             use core::fmt::Write;
                             let mut result = String::<64>::new();
@@ -1934,6 +1969,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     #[cfg(feature = "drm-hf")]
     let mut drm_status_at = Instant::now();
     'panel: loop {
+        dirty |= lionel_screenshot::pending();
         if !display_ready && Instant::now() >= display_retry_at {
             presented.clear();
             TOUCH_READY.store(false, Ordering::Release);
@@ -3189,6 +3225,8 @@ async fn engine_task(mut capture: capture::Capture) {
                                 dmr_previous = None;
                             }
                             let kind = DecoderKind::from_code(generation & DECODER_MASK);
+                            let ft_sideband = matches!(kind, Some(DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2))
+                                && matches!(settings.mode, Mode::Usb | Mode::Lsb);
                             let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
                             let dmr = kind == Some(DecoderKind::Dmr) && settings.mode == Mode::Nfm;
                             let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
@@ -3289,7 +3327,9 @@ async fn engine_task(mut capture: capture::Capture) {
                                         let i_scaled = i32::from(i) >> 8;
                                         let q_scaled = i32::from(q) >> 8;
                                         block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                        let audio = if kind == Some(DecoderKind::Als162) {
+                                        let audio = if ft_sideband {
+                                            decoder.process_ft_sideband(i, q, settings.mode == Mode::Lsb)
+                                        } else if kind == Some(DecoderKind::Als162) {
                                             decoder.process_nfm_discriminator(i, q)
                                         } else {
                                             decoder.process_for_decoder(i, q, selected)

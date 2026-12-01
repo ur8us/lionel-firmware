@@ -217,6 +217,9 @@ impl Edit {
         if self.base.mt63_short != self.next.mt63_short {
             current.mt63_short = self.next.mt63_short;
         }
+        if self.base.ft8_deep != self.next.ft8_deep {
+            current.ft8_deep = self.next.ft8_deep;
+        }
         if self.base.rf_waterfall != self.next.rf_waterfall {
             current.rf_waterfall = self.next.rf_waterfall;
         }
@@ -301,6 +304,7 @@ pub struct Settings {
     /// Local speaker AGC for LSB, USB, CW and AM, respectively.
     pub mt63_width: u16,
     pub mt63_short: bool,
+    pub ft8_deep: bool,
     pub rf_waterfall: bool,
     pub audio_waterfall: bool,
     pub audio_agc: [AudioAgc; 4],
@@ -330,6 +334,7 @@ impl Default for Settings {
             filter_hz: [2400, 2400, 500, 3500, 2700, 12000],
             mt63_width: 1000,
             mt63_short: false,
+            ft8_deep: true,
             rf_waterfall: false,
             audio_waterfall: false,
             audio_agc: [AudioAgc::Slow, AudioAgc::Slow, AudioAgc::Fast, AudioAgc::Slow],

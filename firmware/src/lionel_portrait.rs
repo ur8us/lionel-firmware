@@ -18,7 +18,7 @@ const AUDIO_SQL_X: i32 = 96;
 const AUDIO_METER_X: i32 = 145;
 const AUDIO_AGC_TOGGLE: Rectangle = Rectangle::new(Point::new(6, 555), Size::new(56, 58));
 const AUDIO_SQL_TOGGLE: Rectangle = Rectangle::new(Point::new(66, 555), Size::new(98, 58));
-const BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 48));
+pub(crate) const BACK: Rectangle = Rectangle::new(Point::new(5, 3), Size::new(162, 48));
 
 fn audio_slider_point(key: u8, y: u16) -> (u16, u16) {
     let position = u32::from(AUDIO_TRACK_BOTTOM - y.clamp(AUDIO_TRACK_TOP, AUDIO_TRACK_BOTTOM));
@@ -111,6 +111,12 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if screen.is_drm_playback() && y >= 522 {
         return None;
     }
+    if screen == Screen::DecoderPresets {
+        use crate::lionel_ui::{decoder_preset_bounds, decoder_preset_key};
+        let key = decoder_preset_key(true, Point::new(i32::from(x), i32::from(y)))?;
+        let center = decoder_preset_bounds(false, key)?.center();
+        return Some((center.x as u16, center.y as u16));
+    }
     if y < 54 {
         return (!screen.is_drm_playback() && BACK.contains(Point::new(i32::from(x), i32::from(y))))
             .then_some((50, if screen == Screen::Frequency { 20 } else { 140 }));
@@ -127,12 +133,6 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if matches!(screen, Screen::DrmStations | Screen::DrmScan) {
         let key = crate::lionel_drm_schedule::key(true, x, y)?;
         let center = crate::lionel_drm_schedule::bounds(false, key)?.center();
-        return Some((center.x as u16, center.y as u16));
-    }
-    if screen == Screen::DecoderPresets {
-        use crate::lionel_ui::{decoder_preset_bounds, decoder_preset_key};
-        let key = decoder_preset_key(true, Point::new(i32::from(x), i32::from(y)))?;
-        let center = decoder_preset_bounds(false, key)?.center();
         return Some((center.x as u16, center.y as u16));
     }
     if screen == Screen::FmAnalysis {
@@ -440,6 +440,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::DecoderHistory {
         return crate::lionel_ui::draw_message_history(target, panel, s, true);
     }
+    if panel.screen == Screen::DecoderPresets {
+        return crate::lionel_ui::draw_decoder_presets(target, panel, s, true);
+    }
     BACK.into_styled(btn).draw(target)?;
     let back_label = match panel.screen { Screen::Frequency => "CANCEL", Screen::UsbDrive => "EXIT", _ => "BACK" };
     crate::lionel_ui::draw_menu_label(target, back_label, BACK, Rgb565::WHITE)?;
@@ -455,9 +458,6 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     if panel.screen == Screen::DeviceInfo {
         return crate::lionel_ui::draw_device_info(target, panel.device_info, true);
-    }
-    if panel.screen == Screen::DecoderPresets {
-        return crate::lionel_ui::draw_decoder_presets(target, panel, s, true);
     }
     if panel.screen == Screen::DecoderStations {
         return crate::lionel_ui::draw_station_options(target, panel, true);

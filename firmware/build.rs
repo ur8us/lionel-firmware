@@ -52,7 +52,19 @@ fn write_tuning_arrow_spans() {
     fs::write(output, spans).expect("write the tuning arrow spans");
 }
 
+// Positive-time windowed 1/(2πt) coefficients for the FT sideband tap.
+fn write_ft_sideband_weights() {
+    let weights: Vec<f32> = (1..=256).map(|t| {
+        let angle = std::f64::consts::PI * f64::from(t) / 256.0;
+        let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos();
+        (window / (std::f64::consts::TAU * f64::from(t))) as f32
+    }).collect();
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ft_sideband_weights.rs");
+    fs::write(output, format!("{weights:?}")).expect("write FT sideband coefficients");
+}
+
 fn main() {
+    write_ft_sideband_weights();
     write_ui_font_rows();
     write_tuning_arrow_spans();
     let dictionary = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("js8_dictionary.bin");

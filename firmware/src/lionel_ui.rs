@@ -48,6 +48,7 @@ pub(crate) fn filter_mode_label(settings: &Settings) -> String<16> {
 const PRESETS_PER_PAGE: usize = 4;
 const PRESET_PREV: u8 = PRESETS_PER_PAGE as u8 + 1;
 const PRESET_NEXT: u8 = PRESET_PREV + 1;
+const FT8_DEPTH: u8 = PRESET_NEXT + 1;
 pub(crate) const MORE_USB_DRIVE: u8 = 7;
 pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(feature = "basic-receiver")));
 const MORE_LANDSCAPE_BACK: Rectangle = Rectangle::new(Point::new(1, 87), Size::new(126, 84));
@@ -524,6 +525,8 @@ impl Panel {
 
     fn preset_key_enabled(&self, key: u8) -> bool {
         match key {
+            0 => true,
+            FT8_DEPTH => self.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8),
             PRESET_PREV => self.preset_page > 0,
             PRESET_NEXT => self.preset_page + 1 < self.decoder_preset_pages(),
             _ => self.preset_for_key(key).is_some(),
@@ -805,6 +808,10 @@ impl Panel {
         if self.screen.is_spectrum() {
             return crate::lionel_analyzer_ui::spectrum_key(self.spectrum_zoom, x, y);
         }
+        if self.screen == Screen::DecoderPresets {
+            return decoder_preset_key(false, Point::new(i32::from(x), i32::from(y)))
+                .filter(|&key| self.preset_key_enabled(key));
+        }
         if x < 128 {
             if self.screen == Screen::More && USB_DRIVE_SUPPORTED {
                 let point = Point::new(i32::from(x), i32::from(y));
@@ -857,9 +864,6 @@ impl Panel {
                 .map(|index| index as u8 + 1);
         }
         let position = Point::new(i32::from(x), i32::from(y));
-        if self.screen == Screen::DecoderPresets {
-            return decoder_preset_key(false, position).filter(|&key| self.preset_key_enabled(key));
-        }
         if self.screen == Screen::FmAnalysis {
             return crate::lionel_analyzer_ui::fm_key(false, position);
         }
@@ -1447,6 +1451,7 @@ impl Panel {
                 Screen::DecoderPresets => {
                     self.preset_failed = false;
                     match key {
+                        FT8_DEPTH if self.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8) => next.ft8_deep = !settings.ft8_deep,
                         PRESET_PREV => self.preset_page = self.preset_page.saturating_sub(1),
                         PRESET_NEXT if self.preset_key_enabled(key) => self.preset_page += 1,
                         _ => self.preset_request = self.preset_for_key(key),
@@ -2402,6 +2407,20 @@ pub(crate) fn draw_device_info<D: DrawTarget<Color = Rgb565>>(
 }
 
 pub(crate) fn decoder_preset_bounds(portrait: bool, key: u8) -> Option<Rectangle> {
+    if key == 0 {
+        return Some(if portrait {
+            crate::lionel_portrait::BACK
+        } else {
+            Rectangle::new(Point::new(4, 112), Size::new(120, 56))
+        });
+    }
+    if key == FT8_DEPTH {
+        return Some(if portrait {
+            Rectangle::new(Point::new(5, 584), Size::new(162, 50))
+        } else {
+            Rectangle::new(Point::new(4, 55), Size::new(120, 49))
+        });
+    }
     let index = i32::from(key.checked_sub(1)?);
     (key <= PRESET_NEXT).then(|| if portrait {
         Rectangle::new(Point::new(5, 60 + index * 80), Size::new(162, 72))
@@ -2442,7 +2461,7 @@ pub(crate) fn draw_usb_drive<D: DrawTarget<Color = Rgb565>>(
 }
 
 pub(crate) fn decoder_preset_key(portrait: bool, point: Point) -> Option<u8> {
-    (1..=PRESET_NEXT).find(|&key| decoder_preset_bounds(portrait, key).unwrap().contains(point))
+    (0..=FT8_DEPTH).find(|&key| decoder_preset_bounds(portrait, key).unwrap().contains(point))
 }
 
 pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
@@ -2451,18 +2470,25 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     settings: &Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    let Some(kind) = panel.decoder else {
-        return Ok(());
-    };
+    let back = decoder_preset_bounds(portrait, 0).unwrap();
+    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
+    back.into_styled(fill).draw(target)?;
+    draw_menu_label(target, "BACK", back, Rgb565::WHITE)?;
+    if portrait { crate::lionel_portrait::press_outline(target, panel, 0, back)?; }
+    let Some(kind) = panel.decoder else { return Ok(()); };
     let pages = panel.decoder_preset_pages();
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
     let accent = MonoTextStyle::new(&FONT_10X20, Rgb565::new(18, 60, 24));
-    let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
     let mut heading = String::<16>::new();
     let _ = write!(heading, "{} USB DIAL", kind.name());
     let mut page = String::<16>::new();
     let _ = write!(page, "{}/{}", panel.preset_page + 1, pages);
-    let (heading_pos, page_pos, error_pos) = if portrait {
+    let ft8 = kind == crate::lionel_decoder::DecoderKind::Ft8;
+    let (heading_pos, page_pos, error_pos) = if portrait && ft8 {
+        heading.clear();
+        let _ = write!(heading, "FT8");
+        (Point::new(10, 565), Point::new(95, 565), Point::new(49, 565))
+    } else if portrait {
         (
             Point::new(10, 567),
             Point::new(10, 596),
@@ -2471,11 +2497,20 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     } else {
         heading.clear();
         let _ = write!(heading, "{} USB", kind.name());
-        (Point::new(10, 29), Point::new(10, 56), Point::new(10, 101))
+        (Point::new(8, 21), Point::new(8, 46), Point::new(8, 95))
     };
     Text::new(&heading, heading_pos, accent).draw(target)?;
-    Text::new(&page, page_pos, text).draw(target)?;
+    if !(ft8 && panel.preset_failed) {
+        Text::new(&page, page_pos, text).draw(target)?;
+    }
+    if ft8 {
+        let bounds = decoder_preset_bounds(portrait, FT8_DEPTH).unwrap();
+        bounds.into_styled(fill).draw(target)?;
+        draw_menu_label(target, if settings.ft8_deep { "DEEP" } else { "NORMAL" }, bounds, Rgb565::WHITE)?;
+        if portrait { crate::lionel_portrait::press_outline(target, panel, FT8_DEPTH, bounds)?; }
+    }
     if panel.preset_failed {
+        let error_pos = if ft8 && !portrait { page_pos } else { error_pos };
         Text::new("TUNE FAILED", error_pos, text).draw(target)?;
     }
     for key in 1..=PRESET_NEXT {
@@ -2903,6 +2938,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::StationDecoder {
         return draw_station_decoder(target, panel, settings, false);
     }
+    if screen == Screen::DecoderPresets {
+        return draw_decoder_presets(target, panel, settings, false);
+    }
     if screen == Screen::DecoderHistory {
         return draw_message_history(target, panel, settings, false);
     }
@@ -2942,9 +2980,6 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     }
     if screen == Screen::DeviceInfo {
         return draw_device_info(target, panel.device_info, false);
-    }
-    if screen == Screen::DecoderPresets {
-        return draw_decoder_presets(target, panel, settings, false);
     }
     if screen == Screen::DecoderStations {
         return draw_station_options(target, panel, false);
@@ -3211,7 +3246,7 @@ impl Panel {
             return history_controls(false).into_iter()
                 .find_map(|(control, bounds)| (control == key).then_some(bounds));
         }
-        if screen == Screen::DecoderPresets && key != 0 {
+        if screen == Screen::DecoderPresets {
             return decoder_preset_bounds(false, key);
         }
         if screen == Screen::More && USB_DRIVE_SUPPORTED {
@@ -3937,6 +3972,62 @@ mod tests {
                 tap(&mut panel, 0);
                 assert_eq!(panel.message_history.count, 0);
             }
+        }
+    }
+
+    #[test]
+    fn ft8_preset_back_and_depth_only_capture_their_visible_buttons() {
+        let mut panel = Panel {
+            screen: Screen::DecoderPresets,
+            decoder: Some(crate::lionel_decoder::DecoderKind::Ft8),
+            ..Default::default()
+        };
+        for portrait in [false, true] {
+            let back = decoder_preset_bounds(portrait, 0).unwrap();
+            let depth = decoder_preset_bounds(portrait, FT8_DEPTH).unwrap();
+            let x = back.center().x as u16;
+            for y in 0..if portrait { 640 } else { 172 } {
+                let point = Point::new(i32::from(x), i32::from(y));
+                let mapped = if portrait {
+                    crate::lionel_portrait::logical(Screen::DecoderPresets, x, y)
+                } else { Some((x, y)) };
+                let hit = mapped.and_then(|(x, y)| panel.key(x, y));
+                assert_eq!(hit == Some(0), back.contains(point));
+                assert_eq!(hit == Some(FT8_DEPTH), depth.contains(point));
+            }
+        }
+        for key in [FT8_DEPTH, 0] {
+            let bounds = decoder_preset_bounds(false, key).unwrap();
+            let p = bounds.center();
+            panel.down(p.x as u16, p.y as u16);
+            assert_eq!(panel.pressed_bounds(), Some(bounds));
+            let changed = panel.up(p.x as u16, p.y as u16, Settings::default());
+            assert_eq!(changed.is_some(), key == FT8_DEPTH);
+            assert_eq!(panel.screen, if key == FT8_DEPTH { Screen::DecoderPresets } else { Screen::DecoderHistory });
+        }
+    }
+
+    #[test]
+    fn ft8_depth_toggles_from_either_layout_and_round_trips() {
+        let mut panel = Panel {
+            screen: Screen::DecoderPresets,
+            decoder: Some(crate::lionel_decoder::DecoderKind::Ft8),
+            ..Default::default()
+        };
+        let mut settings = Settings::default();
+        for portrait in [false, true] {
+            let point = decoder_preset_bounds(portrait, FT8_DEPTH).unwrap().center();
+            let (x, y) = (point.x as u16, point.y as u16);
+            let (x, y) = if portrait {
+                crate::lionel_portrait::logical(panel.screen, x, y).unwrap()
+            } else { (x, y) };
+            panel.down(x, y);
+            settings = panel.up(x, y, settings).expect("depth toggle");
+            assert_eq!(settings.ft8_deep, portrait);
+            assert!(panel.take_preset().is_none());
+            let record = crate::lionel_persistence::record(settings, 9);
+            let commit = crate::persistence::commit_page(&record);
+            assert_eq!(crate::lionel_persistence::decode(&record, &commit), Some((settings, 9)));
         }
     }
 

@@ -71,6 +71,7 @@ fn stop_and_clear_dma(channel: pac::dma::Channel) {
 }
 
 pub struct Display {
+    screenshot: u32,
     #[cfg(feature = "basic-receiver")]
     frame: &'static mut astra918_firmware::lionel_display::Frame,
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
@@ -152,6 +153,7 @@ impl Display {
         sm0.set_pin_dirs(Direction::Out, &[&clk, &d0, &d1, &d2, &d3]);
         sm0.set_enable(true);
         Self {
+            screenshot: 0,
             #[cfg(feature = "basic-receiver")]
             frame: FRAME.take(),
             #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
@@ -312,8 +314,25 @@ impl Display {
         self.external_frame = Some(unsafe { storage.assume_init_mut() });
     }
 
-    #[cfg(not(feature = "basic-receiver"))]
     pub async fn redraw(
+        &mut self,
+        panel: &astra918_firmware::lionel_ui::Panel,
+        settings: &astra918_firmware::lionel::Settings,
+        level: u8,
+        recording: bool,
+        status: astra918_firmware::lionel_ui::ReceiverStatus,
+        rows: Option<core::ops::Range<usize>>,
+    ) -> bool {
+        self.screenshot = crate::lionel_screenshot::begin(panel.display_orientation()).await;
+        let rows = if self.screenshot != 0 { None } else { rows };
+        let ok = self.redraw_inner(panel, settings, level, recording, status, rows).await;
+        crate::lionel_screenshot::finish(self.screenshot, ok).await;
+        self.screenshot = 0;
+        ok
+    }
+
+    #[cfg(not(feature = "basic-receiver"))]
+    async fn redraw_inner(
         &mut self,
         panel: &astra918_firmware::lionel_ui::Panel,
         settings: &astra918_firmware::lionel::Settings,
@@ -421,6 +440,7 @@ impl Display {
         if end == 0 {
             return true;
         }
+        crate::lionel_screenshot::pixels(self.screenshot, &pixels[..end * NATIVE_WIDTH * 2]).await;
         let transfer = with_timeout(Duration::from_millis(50), async {
             // Restart RAMWR at zero, even when only a prefix changed.
             self.begin_pixels(end).await;
@@ -440,6 +460,7 @@ impl Display {
 
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     async fn send_drm_pixels(&mut self, pixels: &[u8], end: usize, tile: &mut [u8]) -> bool {
+        crate::lionel_screenshot::pixels(self.screenshot, &pixels[..end * NATIVE_WIDTH * 2]).await;
         let half = tile.len() / 2;
         let (mut sending, mut next) = tile.split_at_mut(half);
         let mut strips = pixels[..end * NATIVE_WIDTH * 2].chunks(half);
@@ -657,6 +678,7 @@ impl Display {
                     );
                 }
             }
+            crate::lionel_screenshot::pixels(self.screenshot, &pixels[..bytes]).await;
             let transfer = with_timeout(Duration::from_millis(50), self.send_strip(&pixels[..bytes])).await;
             if !matches!(transfer, Ok(Ok(()))) {
                 defmt::warn!("LCD DMA failed at row={} timeout={}", row, transfer.is_err());
@@ -689,7 +711,7 @@ impl Display {
     }
 
     #[cfg(feature = "basic-receiver")]
-    pub async fn redraw(
+    async fn redraw_inner(
         &mut self,
         panel: &astra918_firmware::lionel_ui::Panel,
         settings: &astra918_firmware::lionel::Settings,
@@ -784,6 +806,7 @@ impl Display {
 
     #[cfg(feature = "basic-receiver")]
     async fn send_frame(&mut self) -> bool {
+        crate::lionel_screenshot::pixels(self.screenshot, self.frame.pixels()).await;
         let _bus = crate::LCD_TOUCH_BUS.lock().await;
         let transfer = with_timeout(Duration::from_millis(100), async {
             self.begin_pixels(640).await;
