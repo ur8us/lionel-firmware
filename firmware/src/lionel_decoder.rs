@@ -238,11 +238,22 @@ impl DecoderKind {
         if self == Self::Ft2 { 2 * TIMED_HISTORY_WORDS } else { TIMED_HISTORY_WORDS }
     }
 
+    pub fn ft_mode(self) -> Option<crate::lionel_ft8::FtMode> {
+        use crate::lionel_ft8::FtMode;
+        match self {
+            Self::Ft8 => Some(FtMode::Ft8),
+            Self::Ft4 => Some(FtMode::Ft4),
+            Self::Ft2 => Some(FtMode::Ft2),
+            _ => None,
+        }
+    }
+
     pub fn timed_state_words(self) -> Option<usize> {
         Some(match self {
             Self::Ft8 => crate::lionel_ft8::Decoder::workspace_words(),
             Self::Ft2 => crate::lionel_ft8::Decoder::ft2_workspace_words(),
-            Self::Ft4 | Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
+            Self::Ft4 => crate::lionel_ft8::Decoder::ft4_workspace_words(),
+            Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
             Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
             Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
             _ => return None,

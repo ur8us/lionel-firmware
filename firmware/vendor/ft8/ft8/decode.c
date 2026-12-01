@@ -1,5 +1,7 @@
 #include "decode.h"
 #include "coherent.h"
+#include "callsigns.h"
+#include <stdlib.h>
 #include "constants.h"
 #include "crc.h"
 #include "ldpc.h"
@@ -433,7 +435,7 @@ static bool check_message(const ftx_waterfall_t *wf, const uint8_t plain174[], f
 
     // Reuse CRC value as a hash for the message (TODO: 14 bits only, should perhaps use full 16 or 32 bits?)
     message->hash = status->crc_calculated;
-    if (wf->protocol == FTX_PROTOCOL_FT8) pack_bits(plain174, FTX_LDPC_N, status->codeword);
+    pack_bits(plain174, FTX_LDPC_N, status->codeword);
 
     if (wf->protocol == FTX_PROTOCOL_FT4)
     {
@@ -722,6 +724,237 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
     llr[74] = llr[75] = -12.0f;
     llr[76] = 12.0f;
     return ftx_try_ldpc(wf, llr, max_iterations, true, message, status);
+}
+
+// A phase search can occasionally produce a CRC-valid false word on noise.
+// Check evidence in each quarter against the original unconditioned FFT.
+bool ft8_broad_support(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate, const uint8_t *word)
+{
+    float raw[FTX_LDPC_N];
+    ft8_extract_likelihood(wf, candidate, raw);
+    for (int start = 0; start < FTX_LDPC_N; start += 44) {
+        float vote = 0, magnitude = 0;
+        for (int i = start; i < start + 44 && i < FTX_LDPC_N; ++i) {
+            vote += (word[i / 8] & (0x80 >> (i % 8))) ? raw[i] : -raw[i];
+            magnitude += fabsf(raw[i]);
+        }
+        if (vote < 0.10f * magnitude || magnitude == 0) return false;
+    }
+    return true;
+}
+
+// A standard type-1 payload starts with two 29-bit callsign fields (including
+// the suffix flag). 4 is plain CQ. Ignore hashed, special and portable type-2
+// calls here rather than guessing the expanded identity.
+static uint32_t payload_field(const uint8_t *bytes, unsigned offset, unsigned length)
+{
+    uint32_t value = 0;
+    for (unsigned i = offset; i < offset + length; ++i)
+        value = (value << 1) | ((bytes[i / 8] >> (7 - i % 8)) & 1);
+    return value;
+}
+
+void ft8_calls_slot(ft8_call_history_t *h, unsigned slot, uint32_t tuning)
+{
+    if (tuning != h->tuning || (5760 + slot - h->slot) % 5760 > 6)
+        h->count = h->next = 0;
+    // Slot numbers wrap at midnight. Retire old entries while time advances
+    // so yesterday's calls cannot become eligible again on a quiet band.
+    for (unsigned i = 0; i < h->count; ++i) {
+        if ((5760 + slot - h->recent[i].slot) % 5760 > 6)
+            h->recent[i].from = 0;
+    }
+    h->tuning = tuning;
+    h->slot = slot;
+}
+
+void ft8_calls_remember(ft8_call_history_t *h, const ftx_message_t *msg, int hz, int half_symbol)
+{
+    if (!h->tuning || ((msg->payload[9] >> 3) & 7) != 1)
+        return;
+    uint32_t to = payload_field(msg->payload, 0, 29);
+    uint32_t from = payload_field(msg->payload, 29, 29);
+    const uint32_t first_standard = 2u * (2063592u + 4194304u);
+    if ((to != 4 && to < first_standard) || from < first_standard || to == from)
+        return;
+    ft8_exchange_t item = {to, from, h->slot, hz, payload_field(msg->payload, 58, 16), half_symbol};
+    for (unsigned i = 0; i < h->count; ++i) {
+        if (h->recent[i].from == from && h->recent[i].to == to) {
+            h->recent[i] = item;
+            return;
+        }
+    }
+    h->recent[h->next] = item;
+    h->next = (h->next + 1) % FT8_RECENT_EXCHANGES;
+    if (h->count < FT8_RECENT_EXCHANGES)
+        ++h->count;
+}
+
+bool ft8_call_target(const ft8_call_history_t *h, unsigned index, const ftx_waterfall_t *wf,
+                     ftx_candidate_t *peak)
+{
+    const ft8_exchange_t *e = &h->recent[(h->next + FT8_RECENT_EXCHANGES - 1 - index) % FT8_RECENT_EXCHANGES];
+    unsigned age = (5760 + h->slot - e->slot) % 5760;
+    if (!e->from || !age || age > 6 || (age & 1))
+        return false;
+    // Search near the last transmission on this audio frequency. Rank on
+    // both the Costas groups and the nine whole tones of the sending call.
+    int best = 0;
+    const int center = (e->hz * 8 + 12) / 25;
+    for (int f = center - 2; f <= center + 2; ++f) {
+        if (f < 0 || f / 2 + 7 >= wf->num_bins)
+            continue;
+        for (int t = e->half_symbol - 5; t <= e->half_symbol + 5; ++t) {
+            ftx_candidate_t c = {
+                .freq_offset = f / 2, .freq_sub = f % 2, .time_offset = (t - (t & 1)) / 2, .time_sub = t & 1};
+            c.score = ft8_costas_score(wf, &c);
+            if (c.score < 4)
+                continue;
+            int votes = 0;
+            for (int k = 10; k <= 18; ++k) {
+                int block = c.time_offset + 7 + k;
+                if (block < 0 || block >= wf->num_blocks)
+                    continue;
+                const uint8_t *row = get_row_mag(wf, &c, block);
+                int tone = kFT8_Gray_map[(e->from >> (55 - 3 * k)) & 7];
+                int total = 0;
+                for (int j = 0; j < 8; ++j)
+                    total += row[j];
+                votes += ft8_tone_contrast(row, tone, total);
+            }
+            int score = 2 * c.score + votes / 36;
+            if (score > best) {
+                best = score;
+                *peak = c;
+            }
+        }
+    }
+    return best > 20;
+}
+
+typedef struct {
+    uint32_t to, from;
+    uint16_t exchange;
+    float rank;
+} ft8_prior_t;
+
+static float call_vote(const float *llr, uint32_t call, float scale)
+{
+    float vote = 0;
+    for (int i = 28; i >= 0; --i, call >>= 1)
+        vote += (call & 1) ? llr[i] : -llr[i];
+    return vote * scale;
+}
+
+static void rank_prior(ft8_prior_t best[3], uint32_t to, uint32_t from, uint16_t exchange, float rank)
+{
+    if (rank <= best[2].rank)
+        return;
+    for (int i = 0; i < 3; ++i) {
+        if (best[i].to == to && best[i].from == from && best[i].rank >= rank)
+            return;
+        if (rank > best[i].rank) {
+            // Remove an older copy before inserting this hypothesis.
+            int end = i;
+            while (end < 2 && !(best[end].to == to && best[end].from == from))
+                ++end;
+            for (int j = end; j > i; --j)
+                best[j] = best[j - 1];
+            best[i] = (ft8_prior_t){to, from, exchange, rank};
+            return;
+        }
+    }
+}
+
+static void apply_field(float *soft, int bits, uint32_t value)
+{
+    for (int i = bits - 1; i >= 0; --i, value >>= 1)
+        soft[i] = (value & 1) ? 14.f : -14.f;
+}
+
+bool ft8_try_calls(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
+                   ftx_message_t *msg, ftx_decode_status_t *status)
+{
+    if (!h->count || !h->tuning)
+        return false;
+    float raw[FTX_LDPC_N];
+    ft8_extract_likelihood(wf, c, raw);
+    if (!ftx_normalize_logl(raw))
+        return false;
+    return ft8_call_soft(h, wf, c, raw, msg, status);
+}
+bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
+                   const float raw[], ftx_message_t *msg, ftx_decode_status_t *status)
+{
+    if (!h || !h->count || !h->tuning)
+        return false;
+    float scale[2] = {0, 0};
+    for (int i = 0; i < 58; ++i)
+        scale[i / 29] += fabsf(raw[i]);
+    for (int i = 0; i < 2; ++i)
+        scale[i] = 1.f / (0.001f + scale[i]);
+    int hz = (2 * c->freq_offset + c->freq_sub) * 25 / 8;
+    ft8_prior_t best[3] = {0};
+    for (unsigned i = 0; i < h->count; ++i) {
+        const ft8_exchange_t *e = &h->recent[i];
+        unsigned age = (5760 + h->slot - e->slot) % 5760;
+        if (!e->from || !age || age > 6)
+            continue;
+        // A sender often keeps its audio offset. A reply can arrive anywhere.
+        bool near = abs(hz - (int)e->hz) <= 12;
+        uint32_t to = age & 1 ? e->from : e->to;
+        uint32_t from = age & 1 ? e->to : e->from;
+        float a = call_vote(raw, to, scale[0]);
+        float b = from == 4 ? -1.f : call_vote(raw + 29, from, scale[1]);
+        float bonus = near && !(age & 1) ? 0.14f : 0.f;
+        if (a > -0.02f && b > -0.02f && a + b > (bonus ? 0.22f : 0.42f))
+            rank_prior(best, to, from, e->exchange, (a + b) * 0.5f + 0.19f + bonus);
+        if (to != 4 && a > 0.38f)
+            rank_prior(best, to, 0, 0, a);
+        if (from != 4 && b > (bonus ? 0.18f : 0.38f))
+            rank_prior(best, 0, from, 0, b + bonus);
+    }
+    for (int k = 0; k < 3 && best[k].rank > 0; ++k) {
+        const ft8_prior_t p = best[k];
+        float soft[FTX_LDPC_N];
+        memcpy(soft, raw, sizeof(soft));
+        if (p.to)
+            apply_field(soft, 29, p.to);
+        if (p.from)
+            apply_field(soft + 29, 29, p.from);
+        apply_field(soft + 74, 3, 1);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (attempt) {
+                if (!p.to || p.to == 4 || !p.from)
+                    break;
+                // For reports assume only the common high grid/report bits.
+                // After an acknowledged report, try the shared RRR/RR73/73
+                // prefix; decode the actual ending from the channel.
+                if (attempt >= 2) {
+                    const uint16_t replies[] = {p.exchange, 32403, 32404, 32402};
+                    apply_field(soft + 58, 16, replies[attempt - 2]);
+                } else if (p.exchange & 0x8000 || (p.exchange >= 32402 && p.exchange <= 32404))
+                    apply_field(soft + 58, 13, 32403 >> 3);
+                else
+                    apply_field(soft + 59, 8, 32435 >> 7);
+            }
+            if (!ftx_try_ldpc(wf, soft, 14, attempt == 0 && k == 0 && p.rank > 0.55f, msg, status))
+                continue;
+            if ((p.to && payload_field(msg->payload, 0, 29) != p.to) ||
+                (p.from && payload_field(msg->payload, 29, 29) != p.from) ||
+                payload_field(msg->payload, 74, 3) != 1)
+                continue;
+            // None of the 14 CRC and 83 parity bits were supplied by a prior.
+            float support = 0, energy = 0;
+            for (int i = 77; i < FTX_LDPC_N; ++i) {
+                support += (status->codeword[i / 8] & (0x80 >> (i % 8))) ? raw[i] : -raw[i];
+                energy += fabsf(raw[i]);
+            }
+            if (support > 0.36f * energy)
+                return true;
+        }
+    }
+    return false;
 }
 
 static float max2(float a, float b)

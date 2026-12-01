@@ -65,6 +65,7 @@ typedef struct
 typedef struct
 {
     uint8_t codeword[FTX_LDPC_N_BYTES];
+    bool phase_tracked;
     float freq;
     float time;
     int ldpc_errors;         ///< Number of LDPC errors during decoding

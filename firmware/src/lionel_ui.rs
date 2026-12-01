@@ -2717,7 +2717,12 @@ fn decoder_cycle_bounds(panel: &Panel, portrait: bool) -> Rectangle {
 pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, portrait: bool,
 ) -> Result<(), D::Error> {
-    if panel.last_slot_decodes == 0 { return Ok(()) }
+    if panel.last_slot_decodes == 0
+        || (panel.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8)
+            && panel.message_history.count == 0)
+    {
+        return Ok(());
+    }
     let mut label = String::<11>::new();
     let _ = write!(label, "+{}", panel.last_slot_decodes);
     let at = if portrait { Point::new(162, 95) }

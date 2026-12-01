@@ -942,6 +942,16 @@ fn timed_decoder_headers_show_the_slot_count_in_both_orientations() {
         for orientation in [0, 1] {
             panel.orientation = orientation;
             frame.set_orientation(orientation);
+            panel.clear_received_messages();
+            if kind == DecoderKind::Ft8 {
+                panel.last_slot_decodes = 0;
+                draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+                let empty = frame.pixels().to_vec();
+                panel.last_slot_decodes = 45;
+                draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+                assert_eq!(frame.pixels().as_slice(), empty.as_slice(), "empty FT8 list, orientation {orientation}");
+                panel.add_received_messages("22:01:00\tCQ K1ABC FN42\t-14 dB");
+            }
             panel.last_slot_decodes = 0;
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             let zero = frame.pixels().to_vec();

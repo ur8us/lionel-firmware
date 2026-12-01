@@ -4,18 +4,21 @@ use heapless::String;
 
 unsafe extern "C" {
     fn lionel_ft8_workspace_bytes() -> usize;
+    fn lionel_ft4_workspace_bytes() -> usize;
     fn lionel_ft2_workspace_bytes() -> usize;
     fn lionel_ftx_other_workspace_bytes() -> usize;
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
-    fn lionel_ft8_hot_bytes() -> usize;
-    fn lionel_ft8_grid_bytes() -> usize;
-    fn lionel_ft8_init_split(memory: *mut c_void, bytes: usize, grid: *mut c_void, grid_bytes: usize) -> *mut c_void;
+    fn lionel_ft_hot_bytes(mode: i32) -> usize;
+    fn lionel_ft_grid_bytes(mode: i32) -> usize;
+    fn lionel_ft8_init_split(memory: *mut c_void, bytes: usize, grid: *mut c_void, grid_bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
     fn lionel_ft8_set_capture_depth(decoder: *mut c_void, deep: bool);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
+    fn lionel_ft8_slot(decoder: *mut c_void, slot: u32, tuning: u32);
+    fn lionel_ft8_assisted_messages(decoder: *const c_void) -> u32;
     fn lionel_ft8_deep_messages(decoder: *const c_void) -> u32;
     fn lionel_ft8_step(decoder: *mut c_void, allow_deep: bool, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
 }
@@ -25,6 +28,14 @@ pub struct Message {
     pub audio_hz: u16,
     pub snr_db: Option<i8>,
     pub text: String<43>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(i32)]
+pub enum FtMode {
+    Ft8 = 0,
+    Ft4 = 1,
+    Ft2 = 3,
 }
 
 pub struct Decoder<'a> {
@@ -38,21 +49,25 @@ impl<'a> Decoder<'a> {
         unsafe { lionel_ft8_workspace_bytes() }.div_ceil(size_of::<u64>())
     }
 
-    pub fn hot_words() -> usize {
-        unsafe { lionel_ft8_hot_bytes() }.div_ceil(size_of::<u64>())
+    pub fn hot_words(mode: FtMode) -> usize {
+        unsafe { lionel_ft_hot_bytes(mode as i32) }.div_ceil(size_of::<u64>())
     }
 
-    pub fn grid_words() -> usize {
-        unsafe { lionel_ft8_grid_bytes() }.div_ceil(size_of::<u64>())
+    pub fn grid_words(mode: FtMode) -> usize {
+        unsafe { lionel_ft_grid_bytes(mode as i32) }.div_ceil(size_of::<u64>())
     }
 
-    pub fn split(hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+    pub fn split(mode: FtMode, hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
         // Both disjoint buffers are exclusively borrowed for the decoder lifetime.
         let state = unsafe {
             lionel_ft8_init_split(hot.as_mut_ptr().cast(), size_of_val(hot),
-                                  grid.as_mut_ptr().cast(), size_of_val(grid))
+                                  grid.as_mut_ptr().cast(), size_of_val(grid), mode as i32)
         };
         Some(Self { state: NonNull::new(state)?, _memory: PhantomData })
+    }
+
+    pub fn ft4_workspace_words() -> usize {
+        unsafe { lionel_ft4_workspace_bytes() }.div_ceil(size_of::<u64>())
     }
 
     pub fn ft2_workspace_words() -> usize {
@@ -128,6 +143,16 @@ impl<'a> Decoder<'a> {
                 return result;
             }
         }
+    }
+
+    /// Start a UTC slot. A different tuning key (dial frequency and sideband)
+    /// invalidates recent calls. A zero key disables callsign assistance.
+    pub fn set_slot_context(&mut self, slot: u32, tuning: u32) {
+        unsafe { lionel_ft8_slot(self.state.as_ptr(), slot, tuning) }
+    }
+
+    pub fn assisted_messages(&self) -> u32 {
+        unsafe { lionel_ft8_assisted_messages(self.state.as_ptr()) }
     }
 
     pub fn deep_messages(&self) -> u32 {
@@ -285,7 +310,7 @@ mod tests {
         ];
         for (ft2, wav, half_symbol, attenuation, expected, hz) in cases {
             let mode = if ft2 { 3 } else { 1 };
-            let words = if ft2 { Decoder::ft2_workspace_words() } else { Decoder::other_workspace_words() };
+            let words = if ft2 { Decoder::ft2_workspace_words() } else { Decoder::ft4_workspace_words() };
             let mut workspace = vec![MaybeUninit::uninit(); words];
             let mut decoder = Decoder::with_mode(&mut workspace, mode).unwrap();
             let mut rng = 1u32;
@@ -302,6 +327,39 @@ mod tests {
             assert_eq!(message.text, expected);
             assert!(message.audio_hz.abs_diff(hz) <= 11);
             assert!(decoder.next_message().is_none());
+        }
+    }
+
+    #[test]
+    fn four_tone_phase_search_recovers_weak_reference_messages_in_both_memory_layouts() {
+        let cases = [
+            (FtMode::Ft4, &include_bytes!("../tests/data/ft4-k1abc.wav")[..], 102_000, 1, 32, "CQ K1ABC FN42"),
+            (FtMode::Ft2, &include_bytes!("../tests/data/ft2-roundup.wav")[..], 57_000, 2, 40, "KB0VHA KA1YQC R 539 MA"),
+        ];
+        for (mode, wave, length, seed, attenuation, expected) in cases {
+            for split in [false, true] {
+                let mut memory = vec![MaybeUninit::uninit(); match mode {
+                    FtMode::Ft4 => Decoder::ft4_workspace_words(),
+                    _ => Decoder::ft2_workspace_words(),
+                }];
+                let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(mode)];
+                let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words(mode)];
+                let mut decoder = if split { Decoder::split(mode, &mut hot, &mut grid) }
+                    else if matches!(mode, FtMode::Ft4) { Decoder::new(&mut memory, true) }
+                    else { Decoder::ft2(&mut memory) }.unwrap();
+                let mut rng: u32 = seed;
+                for i in 0..length {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((rng >> 16) as i32 - 32768) >> 4;
+                    let signal = (i as usize).checked_sub(13_000)
+                        .and_then(|n| wave.get(44 + 2*n..46 + 2*n))
+                        .map_or(0, |bytes| i16::from_le_bytes([bytes[0],bytes[1]]) as i32 / attenuation);
+                    decoder.push((noise + signal) as i16);
+                }
+                decoder.prepare();
+                assert_eq!(decoder.next_message().unwrap().text, expected);
+                assert!(decoder.next_message().is_none());
+            }
         }
     }
 
@@ -398,14 +456,14 @@ mod tests {
     fn ft8_deep_recovers_fractional_carrier_with_multi_symbol_metrics() {
         let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
         let mut memory = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
-        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words()];
-        let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words()];
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(FtMode::Ft8)];
+        let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words(FtMode::Ft8)];
         // The two noise realizations require two- and three-symbol metrics
         // respectively. Both use a carrier between the coarse FFT cells.
         for (seed, amplitude) in [(5u32, 33.0), (2, 33.0)] {
             for (deep, split) in [(false, false), (true, false), (true, true)] {
                 let mut decoder = if split {
-                    Decoder::split(&mut hot, &mut grid)
+                    Decoder::split(FtMode::Ft8, &mut hot, &mut grid)
                 } else {
                     Decoder::new(&mut memory, false)
                 }.unwrap();
@@ -435,6 +493,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ft8_uses_recent_contacts_for_a_weak_reply_and_forgets_them_on_retune() {
+        let first = b"3140652032247523504061147017463336433140652624044724717772530112132027143140652";
+        let ack = b"3140652020355725005476704627461334003140652221127376463374036063133570343140652";
+        let end = b"3140652032247523504061147017426332613140652071301161600346511151226424023140652";
+        let mut memory = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        let mut decoder = Decoder::new(&mut memory, false).unwrap();
+        let mut receive = |slot, dial, tones: &[u8], amplitude, mut seed: u32| {
+            decoder.reset();
+            decoder.set_slot_context(slot, dial);
+            let mut phase = 0.0;
+            for n in 0..192_000usize {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 16) as i32 - 32768) as f64 * (650.0 / 32768.0);
+                let signal = n.checked_sub(18_813).and_then(|i| tones.get(i / 1920)).map_or(0.0, |tone| {
+                    phase += core::f64::consts::TAU / 12_000.0 * (1260.7 + 6.25 * f64::from(tone - b'0'));
+                    amplitude * phase.cos()
+                });
+                if decoder.push((signal + noise) as i16) { break; }
+            }
+            decoder.prepare();
+            let text = decoder.next_message().map(|message| message.text);
+            assert!(decoder.next_message().is_none());
+            (text, decoder.assisted_messages())
+        };
+        let dial = 3_573_000;
+        assert_eq!(receive(50, dial, first, 560.0, 1).0.unwrap(), "K1ABC W9XYZ -10");
+        assert_eq!(receive(51, dial, ack, 560.0, 2).0.unwrap(), "W9XYZ K1ABC R-14");
+        let (reply, assisted) = receive(52, dial, end, 30.0, 6);
+        assert_eq!(reply.unwrap(), "K1ABC W9XYZ RR73");
+        assert_eq!(assisted, 1);
+        assert_eq!(receive(54, dial, b"", 0.0, 6), (None, 0));
+        assert_eq!(receive(56, 7_074_000, end, 30.0, 6), (None, 0));
     }
 
     #[test]

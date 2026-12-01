@@ -1,14 +1,13 @@
 // Coherent FT8 reception and successive interference cancellation for Lionel.
 #include "coherent.h"
+#include "callsigns.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__ARM_FEATURE_DSP) && defined(__GNUC__)
 #include <arm_acle.h>
 #endif
 
-typedef struct {
-    float re, im;
-} ft8_phasor_t;
 
 // Residual carrier phase advances in 1/32 cycle per 160 ms symbol (0.1953125 Hz).
 static const float ft8_cos32[32] = {
@@ -157,7 +156,7 @@ static bool ft8_fine_sync(const ft8_baseband_t *bb, int len, int coarse, int *be
 }
 // Enumerate tone sequences and take the strongest coherent sum for each
 // bit hypothesis. Group symbols within each of the two 29-symbol data runs.
-static bool ft8_block_decode(const ftx_waterfall_t *wf, ft8_phasor_t tones[58][8], int length,
+static bool ft8_block_decode(const ftx_waterfall_t *wf, ft8_phasor_t tones[58][8], int length, const ft8_call_history_t *h, const ftx_candidate_t *c, bool *assisted,
                              ftx_message_t *msg, ftx_decode_status_t *status)
 {
     float llr[FTX_LDPC_N];
@@ -199,7 +198,9 @@ static bool ft8_block_decode(const ftx_waterfall_t *wf, ft8_phasor_t tones[58][8
         }
         start += n;
     }
-    return ft8_decode_soft(wf, llr, msg, status);
+    if(ft8_decode_soft(wf,llr,msg,status)) return true;
+    if(length == 2 && ft8_call_soft(h,wf,c,llr,msg,status)){*assisted=true;return true;}
+    return false;
 }
 
 static int ft8_word_tone(const uint8_t *word, int k)
@@ -247,8 +248,76 @@ float ft8_waveform_support(const ftx_waterfall_t *wf, const ftx_candidate_t *c, 
     return best / (4 * 79 - 10);
 }
 
-bool ft8_decode_coherent(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const uint16_t *scale,
-                         ft8_baseband_t *bb, ftx_message_t *msg, ftx_decode_status_t *status)
+// Each FT8 tone occupies an integer number of cycles per symbol. Estimate
+// channel phase from nearby symbols, anchoring each Costas group to its
+// known tones. Exclude the symbol being tested from its own phase estimate.
+static bool ft8_track_phase(const ftx_waterfall_t *wf, const ft8_refined_t *state,
+                            ft8_phasor_t tones[58][8], const ft8_call_history_t *history,
+                            const ftx_candidate_t *candidate, bool *assisted, ftx_message_t *msg,
+                            ftx_decode_status_t *status)
+{
+    ft8_phasor_t phase[79], next[79];
+    for (int k = 0; k < 79; ++k) {
+        int in_group = k % 36;
+        if (in_group < 7) {
+            ft8_phasor_t p = state->sync[k / 36][in_group];
+            float w = 2.f / sqrtf(1.f + ft8_energy(p));
+            phase[k] = (ft8_phasor_t){p.re * w, p.im * w};
+        } else {
+            ft8_phasor_t sum = {0, 0};
+            int data = k - (k < 36 ? 7 : 14);
+            for (int j = 0; j < 8; ++j) {
+                ft8_phasor_t v = tones[data][j];
+                float w = ft8_energy(v);
+                sum.re += w * w * v.re;
+                sum.im += w * w * v.im;
+            }
+            float w = 1.f / sqrtf(.015f + ft8_energy(sum));
+            phase[k] = (ft8_phasor_t){sum.re * w, sum.im * w};
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        float soft[FTX_LDPC_N];
+        memcpy(next, phase, sizeof(next));
+        for (int data = 0; data < 58; ++data) {
+            int k = data + (data < 29 ? 7 : 14);
+            ft8_phasor_t ref = {0, 0};
+            for (int d = -7; d <= 7; ++d) {
+                if (!d || k + d < 0 || k + d >= 79)
+                    continue;
+                float w = (8 - abs(d)) * (1.f / 8);
+                ref.re += phase[k + d].re * w;
+                ref.im += phase[k + d].im * w;
+            }
+            float confidence = 1.f / sqrtf(1.f + ft8_energy(ref));
+            ref.re *= confidence;
+            ref.im *= confidence;
+            float metrics[8];
+            int best = 0;
+            for (int j = 0; j < 8; ++j) {
+                ft8_phasor_t v = tones[data][j];
+                metrics[j] = ref.re * v.re + ref.im * v.im + .35f * sqrtf(ft8_energy(v));
+                if (metrics[j] > metrics[best])
+                    best = j;
+            }
+            ft8_bit_metrics(metrics, soft + 3 * data);
+            ft8_phasor_t v = tones[data][best];
+            float gain = 1.f / sqrtf(.04f + ft8_energy(v));
+            next[k] = (ft8_phasor_t){v.re * gain, v.im * gain};
+        }
+        if (ft8_decode_soft(wf, soft, msg, status))
+            return true;
+        if (pass == 1 && ft8_call_soft(history, wf, candidate, soft, msg, status)) {
+            *assisted = true;
+            return true;
+        }
+        memcpy(phase, next, sizeof(phase));
+    }
+    return false;
+}
+
+bool ft8_prepare_coherent(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const uint16_t *scale,
+                          ft8_baseband_t *bb, ft8_refined_t *state)
 {
     if (c->score < 9)
         return false;
@@ -293,14 +362,30 @@ bool ft8_decode_coherent(const ftx_waterfall_t *wf, const ftx_candidate_t *c, co
             tones[k][j].im *= gain;
         }
     }
-    for (int n = 1; n <= 3; ++n) {
-        if (ft8_block_decode(wf, tones, n, msg, status)) {
-            status->freq = f * (6.25f / 32);
-            status->time = pos / 125.f;
-            return true;
-        }
+    ft8_phasor_t sync[3][7];
+    for (int g = 0; g < 3; ++g)
+        for (int k = 0; k < 7; ++k)
+            sync[g][k] = ft8_tone(bb, len, pos + 20 * (36 * g + k), kFT8_Costas_pattern[k]);
+    memcpy(state->sync, sync, sizeof(sync));
+    memcpy(state->tones, tones, sizeof(tones));
+    state->frequency_step = f;
+    state->pos = pos;
+    return true;
+}
+
+bool ft8_decode_coherent_pass(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate, ft8_refined_t *state,
+                              unsigned symbols, const ft8_call_history_t *history, bool *assisted,
+                              ftx_message_t *message, ftx_decode_status_t *status)
+{
+    bool tracked = symbols == 4;
+    bool ok = tracked ? ft8_track_phase(wf, state, state->tones, history, candidate, assisted, message, status) :
+                        ft8_block_decode(wf, state->tones, symbols, history, candidate, assisted, message, status);
+    if (ok) {
+        status->phase_tracked = tracked;
+        status->freq = state->frequency_step * (6.25f / 32);
+        status->time = state->pos / 125.f;
     }
-    return false;
+    return ok;
 }
 
 static const int16_t ft8_sin1024[1024] = {
