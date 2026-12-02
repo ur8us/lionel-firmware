@@ -490,8 +490,11 @@ impl Settings {
         // Near the 136 kHz weak-signal dial, the fifteenth LO harmonic
         // puts 80 m FT8 inside the audio passband: 15*(dial+IF)+IF.
         // Shift the IF just across the affected dial frequencies.
-        let image_80m = self.frequency >= 135_600 && self.frequency <= 136_200;
-        if matches!(self.mode, Mode::Wfm) || self.frequency < 87_195 || image_80m {
+        let image_80m = matches!(self.frequency, 135_600..=136_200);
+        // On the 630 m USB dial, a 1 Hz tune moved an unwanted comb by
+        // 15 Hz. The 120 kHz IF suppressed this mixer image on the LF loop.
+        let image_630m = matches!(self.frequency, 473_900..=474_500);
+        if matches!(self.mode, Mode::Wfm) || self.frequency < 87_195 || image_80m || image_630m {
             120_000
         } else {
             96_000
@@ -982,13 +985,21 @@ mod tests {
     #[test]
     fn lf_image_avoidance_preserves_efr_tuning() {
         let settings = |frequency| Settings { frequency, mode: Mode::Usb, ..Settings::default() };
-        for hz in [135_599, 135_600, 136_000, 136_200, 136_201, 137_830, 474_200] {
+        for (hz, expected_if) in [
+            (135_599, 96_000), (135_600, 120_000), (136_000, 120_000),
+            (136_200, 120_000), (136_201, 96_000), (137_830, 96_000),
+            (473_899, 96_000), (473_900, 120_000), (474_200, 120_000),
+            (474_500, 120_000), (474_501, 96_000),
+        ] {
             let state = settings(hz);
-            assert_eq!(state.if_frequency(), if (135_600..=136_200).contains(&hz) {120_000} else {96_000});
+            assert_eq!(state.if_frequency(), expected_if);
             assert!(crate::rx_pll::plan(hz, false, state.if_frequency()).is_ok());
         }
         assert!(!can_live_retune(settings(136_200), settings(136_201)));
         assert!(can_live_retune(settings(136_000), settings(136_100)));
+        assert!(!can_live_retune(settings(473_899), settings(473_900)));
+        assert!(can_live_retune(settings(474_200), settings(474_201)));
+        assert!(!can_live_retune(settings(474_500), settings(474_501)));
     }
 
     #[test]
