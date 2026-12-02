@@ -226,7 +226,9 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
         for (bin_delta, row_delta) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
             let bin = candidate.bin.saturating_add_signed(bin_delta).min(BINS - 7);
             let row = candidate.row.saturating_add_signed(row_delta).min(LAST_ROW);
-            if let Some(message) = self.decode_candidate(row, bin) {
+            if let Some(message) =
+                self.decode_candidate(row, bin, i < 4 && bin_delta == 0 && row_delta == 0)
+            {
                 if !messages.iter().any(|other| {
                     other.audio_hz.abs_diff(message.audio_hz) <= 3 && other.text == message.text
                 }) {
@@ -238,7 +240,7 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
         false
     }
 
-    fn decode_candidate(&self, row: usize, bin: usize) -> Option<Message> {
+    fn decode_candidate(&self, row: usize, bin: usize, refine: bool) -> Option<Message> {
         let mut metrics = [0i16; CODE_BITS];
         for (index, pair) in metrics.chunks_exact_mut(2).enumerate() {
             let symbol = index + 8 * (index / 30 + 1);
@@ -246,7 +248,24 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
             pair[0] = (a.max(b) - c.max(d)) as i16;
             pair[1] = (a.max(d) - b.max(c)) as i16;
         }
-        let payload = decode_bits(metrics)?;
+        let payload = decode_bits(metrics).or_else(|| {
+            if !refine || row == 0 || row + symbol_row(FRAME_SYMBOLS - 1) + 1 >= ROWS {
+                return None;
+            }
+            // The adjacent quarter-symbol windows overlap the same transmission.
+            // One bounded retry combines their energy and both tones for each bit.
+            for (index, pair) in metrics.chunks_exact_mut(2).enumerate() {
+                let symbol = index + 8 * (index / 30 + 1);
+                let before = self.levels(row - 1, bin, symbol);
+                let center = self.levels(row, bin, symbol);
+                let after = self.levels(row + 1, bin, symbol);
+                let [a, b, c, d] =
+                    core::array::from_fn(|j| 5 * center[j] + 2 * (before[j] + after[j]));
+                pair[0] = ((2 * (a.max(b) - c.max(d)) + a + b - c - d) / 9) as i16;
+                pair[1] = ((2 * (a.max(d) - b.max(c)) + a + d - b - c) / 9) as i16;
+            }
+            decode_bits(metrics)
+        })?;
         let audio_hz =
             12_000.0 / PERIOD as f32 + (bin as f32 - (BINS / 2) as f32) * RATE / FFT as f32;
         Some(Message {

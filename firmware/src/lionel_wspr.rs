@@ -226,7 +226,7 @@ impl<
             assert!(MIX_PERIOD > 0);
             assert!(
                 (CELLS == ROWS * BINS && POWER_GROUPS == 0)
-                    || (CELLS == ROWS * BINS.div_ceil(2) && POWER_GROUPS == BINS.div_ceil(8))
+                    || (BINS % 2 == 1 && CELLS == ROWS * BINS.div_ceil(2) && POWER_GROUPS == BINS.div_ceil(8))
             );
         };
         // SAFETY: The exclusive buffer has the size and alignment of Workspace.
@@ -351,22 +351,33 @@ impl<
                 *cell = (160.0 + 20.0 * libm::log10f(powers(bin))).clamp(0.0, 255.0) as u8;
             }
         } else {
-            // The four FST4W tone metrics compare bins at offsets 0, 2, 4 and 6.
-            // Save adjacent log-power differences, so even a loud signal retains
-            // tone contrast in four bits. The absolute row level cancels out.
-            let mut last = 0i32;
+            // The four tones use only within-row contrasts. Follow the row
+            // noise floor and keep the peak in range. The unused high nibble
+            // of the last byte carries the scale without a second allocation.
+            let mut levels = [0u8; BINS];
+            let mut sum = 0u32;
+            let mut peak = 0u8;
             for (bin, power) in (0..BINS).map(powers).enumerate() {
                 self.workspace.power_by_group[bin / 8] += power;
-                let level = (160.0 + 20.0 * libm::log10f(power)).clamp(0.0, 255.0) as i32;
-                let delta = level - last;
-                let code = (8 + (delta + delta.signum()) / 2).clamp(0, 15) as u8;
+                let level = (160.0 + 20.0 * libm::log10f(power)).clamp(0.0, 255.0) as u8;
+                levels[bin] = level;
+                sum += u32::from(level);
+                peak = peak.max(level);
+            }
+            // One level represents 0.5 dB. Nine dB below the logarithmic mean
+            // retains weak-tone contrast without spending codes on deep nulls.
+            let floor = (sum / BINS as u32).saturating_sub(18) as u8;
+            let scale = peak.saturating_sub(floor).div_ceil(15).clamp(1, 15);
+            for (bin, level) in levels.into_iter().enumerate() {
+                let value = u16::from(level.saturating_sub(floor)) + u16::from(scale / 2);
+                let code = (value / u16::from(scale)).min(15) as u8;
                 if bin & 1 == 0 {
                     row[bin / 2] = code;
                 } else {
                     row[bin / 2] |= code << 4;
                 }
-                last = level;
             }
+            row[stride - 1] |= scale << 4;
         }
         self.rows += 1;
     }
@@ -380,17 +391,11 @@ impl<
     pub(crate) fn four_tone_levels(&self, row: usize, base: usize) -> [i32; 4] {
         debug_assert!(row < self.rows && base + 6 < BINS);
         let packed = &self.workspace.spectrum[row * BINS.div_ceil(2)..];
-        let mut result = [0; 4];
-        let mut level = 0;
-        for offset in 1..=6 {
-            let bin = base + offset;
-            let code = (packed[bin / 2] >> (4 * (bin & 1))) & 15;
-            level += (i32::from(code) - 8) * 2;
-            if offset & 1 == 0 {
-                result[offset / 2] = level;
-            }
-        }
-        result
+        let scale = i32::from(packed[BINS / 2] >> 4);
+        core::array::from_fn(|tone| {
+            let bin = base + 2 * tone;
+            i32::from((packed[bin / 2] >> (4 * (bin & 1))) & 15) * scale
+        })
     }
 
     pub(crate) fn tone_power(&self, bin: usize) -> f32 {
