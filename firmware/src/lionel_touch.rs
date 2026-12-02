@@ -147,6 +147,21 @@ impl SingleTouch {
             self.move_candidate = None;
         }
         if self.blocked_at.is_some() {
+            // The controller can omit the secondary lift. Fresh DOWN from a
+            // different ID, alone for two reports, can then start a new tap.
+            // When the secondary is still on the glass the recorded controller
+            // traces show repeated false DOWNs from the original ID.
+            let had_secondary = self.ignored != 0;
+            if had_secondary && active > 1 {
+                self.pending_primary = None;
+            } else if had_secondary && active == 1 && changed && self.pending_primary.is_none() {
+                if let Some(down) = slots.iter().find(|s| s.event == Event::Down
+                    && self.ignored & (1 << s.id) == 0
+                    && slots.iter().filter(|other| other.id == s.id).count() == 1)
+                {
+                    self.pending_primary = Some((down.id, down.point.unwrap(), now));
+                }
+            }
             if let Some((id, origin, started)) = self.pending_primary {
                 if active == 0 || now.saturating_sub(started) > 120_000
                     || slots.iter().any(|slot| slot.id == id && slot.event == Event::Up)
@@ -160,6 +175,7 @@ impl SingleTouch {
                     self.pending_primary = None;
                     self.blocked_at = None;
                     self.confirmed_motion = true;
+                    self.ignored = 0;
                     self.primary = Some((id, origin, now));
                     return Some(Contact::Pressed(origin));
                 }
@@ -167,8 +183,10 @@ impl SingleTouch {
             if active == 0 && (irq || !slots.is_empty() || previous_release) {
                 self.blocked_at = None;
                 self.ignored = 0;
-                self.rearm_at = now + MULTITOUCH_REARM_US;
-                self.orphan_guard_until = self.rearm_at;
+                // Both tracked IDs have lifted. Only an unresolved multi-touch
+                // start needs a quiet interval before accepting a new DOWN.
+                self.rearm_at = if had_secondary { now } else { now + MULTITOUCH_REARM_US };
+                self.orphan_guard_until = now + MULTITOUCH_REARM_US;
             } else if active == 0 {
                 self.release_candidate = true;
             } else if fresh {
@@ -183,7 +201,7 @@ impl SingleTouch {
             slots.iter().filter(|slot| slot.id == id).count() == 1
         }) {
             self.pending_primary = (self.primary.is_none() && self.ignored == 0 && now >= self.rearm_at
-                && now >= self.orphan_guard_until && slots[0].id != slots[1].id
+                && slots[0].id != slots[1].id
                 && slots[0].event == Event::Down)
                 .then(|| (slots[0].id, slots[0].point.unwrap(), now));
             self.primary = None;
@@ -253,6 +271,7 @@ impl SingleTouch {
             for other in slots.iter().filter(|slot| slot.event != Event::Up) {
                 self.ignored |= 1 << other.id;
             }
+            self.blocked_at = Some(now);
             return Some(Contact::Invalid);
         }
         if !fresh {
@@ -349,18 +368,26 @@ pub async fn read<I: I2c>(bus: &mut I) -> Result<Contact, I::Error> {
 pub struct PresentedView {
     shown: Option<(Screen, u8, u64)>,
     navigation_lift: Option<(Screen, Point, u64)>,
+    home_entry: Option<(u8, u64)>,
+    verify_press_at: Option<u64>,
 }
 
 impl PresentedView {
     pub fn show(&mut self, screen: Screen, rotation: u8, at: u64) {
         if self.shown.is_none_or(|(shown, view, _)| (shown, view) != (screen, rotation)) {
-            self.shown = Some((screen, rotation, at));
+            let accepts_from = self.home_entry.take()
+                .filter(|&(view, _)| screen == Screen::Home && view == rotation
+                    && self.shown.is_some_and(|(_, old_view, _)| old_view == rotation))
+                .map_or(at, |(_, entered)| entered);
+            self.shown = Some((screen, rotation, accepts_from));
         }
     }
 
     pub fn clear(&mut self) {
         self.shown = None;
         self.navigation_lift = None;
+        self.home_entry = None;
+        self.verify_press_at = None;
     }
 
     pub fn is_current(&self, screen: Screen, rotation: u8) -> bool {
@@ -373,11 +400,37 @@ impl PresentedView {
         })
     }
 
-    pub fn left_view_at(&mut self, screen: Screen, point: Point, lifted_at: u64) {
-        self.navigation_lift = Some((screen, point, lifted_at));
+    pub fn navigated(&mut self, previous: Screen, next: Screen, rotation: u8, contact: Contact, at: u64) {
+        self.home_entry = (next == Screen::Home).then_some((rotation, at + 1));
+        self.navigation_lift = match contact {
+            Contact::Lifted(point) => Some((previous, point, at)),
+            _ => None,
+        };
+        self.verify_press_at = None;
     }
 
-    pub fn is_navigation_rebound(&self, screen: Screen, point: Point, pressed_at: u64) -> bool {
+    // Give a rapid re-tap its outline. Before committing an overlapping
+    // navigation key, require time for a distinct controller report. A
+    // duplicate edge or a missing lift alone cannot navigate a second time.
+    pub fn filter_navigation(&mut self, screen: Screen, contact: Contact, at: u64) -> Option<Contact> {
+        if let Contact::Pressed(point) = contact {
+            self.verify_press_at = self.is_navigation_rebound(screen, point, at).then_some(at);
+        } else if let Some(down) = self.verify_press_at {
+            let distinct = at.saturating_sub(down) >= 12_000;
+            match contact {
+                Contact::Single(_) if !distinct => return None,
+                Contact::Single(_) | Contact::Lifted(_) | Contact::Released if distinct => (),
+                _ => {
+                    self.verify_press_at = None;
+                    return Some(Contact::Invalid);
+                }
+            }
+            self.verify_press_at = None;
+        }
+        Some(contact)
+    }
+
+    fn is_navigation_rebound(&self, screen: Screen, point: Point, pressed_at: u64) -> bool {
         self.navigation_lift.is_some_and(|(previous, last, lifted_at)| {
             // Repeated Back taps intentionally use the same coordinates
             // in submenus. Home changes what those coordinates mean.
@@ -1030,13 +1083,151 @@ mod tests {
     #[test]
     fn a_navigation_rebound_does_not_block_a_tap_on_another_button() {
         let mut shown = PresentedView::default();
-        shown.left_view_at(Screen::Home, Point { x: 555, y: 57 }, 1_000_000);
+        shown.navigated(Screen::Home, Screen::Mode, 0, Contact::Lifted(Point { x: 555, y: 57 }), 1_000_000);
         assert!(shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_063_000));
         assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 502, y: 65 }, 1_063_000));
         assert!(!shown.is_navigation_rebound(Screen::Mode, Point { x: 556, y: 59 }, 1_101_000));
         assert!(!shown.is_navigation_rebound(Screen::More, Point { x: 556, y: 59 }, 1_063_000));
-        shown.left_view_at(Screen::Settings, Point { x: 555, y: 57 }, 1_000_000);
+        shown.navigated(Screen::Settings, Screen::More, 0, Contact::Lifted(Point { x: 555, y: 57 }), 1_000_000);
         assert!(!shown.is_navigation_rebound(Screen::More, Point { x: 556, y: 59 }, 1_063_000));
+    }
+
+    #[test]
+    fn recorded_finger_taps_navigate_once_despite_seconds_of_secondary_reports() {
+        use crate::{lionel::Settings, lionel_ui::Panel};
+        for (trace, start, target) in [
+            (include_str!("../tests/data/axs15231b-back.txt"), Screen::Mode, Screen::Home),
+            (include_str!("../tests/data/axs15231b-mode.txt"), Screen::Home, Screen::Mode),
+        ] {
+            let mut reader = SingleTouch::default();
+            let mut tracker = Tracker::default();
+            let mut panel = Panel::default();
+            panel.orientation = 2;
+            panel.screen = start;
+            let mut shown = PresentedView::default();
+            shown.show(start, 2, 0);
+            let mut previous = Contact::Released;
+            let mut changes = heapless::Vec::<(u64, Screen), 8>::new();
+            for line in trace.lines() {
+                // Capture time in us, report IRQ, 32 wire bytes with trailing
+                // 0x36 idle bytes elided. Replay the vendor alignment step too.
+                let mut fields = line.split_whitespace();
+                let t = fields.next().unwrap().parse::<u64>().unwrap();
+                let irq = fields.next() == Some("1");
+                let hex = fields.next().unwrap();
+                let mut raw = [0x36; TRANSFER_BYTES];
+                if hex != "-" {
+                    for (n, byte) in hex.as_bytes().chunks_exact(2).enumerate() {
+                        raw[n] = u8::from_str_radix(core::str::from_utf8(byte).unwrap(), 16).unwrap();
+                    }
+                }
+                align_report(&mut raw);
+                let Some(event) = reader.read(&raw, irq, t).or_else(|| reader.expire(t)) else { continue; };
+                if event == previous && !matches!(event, Contact::Pressed(_)) { continue; }
+                previous = event;
+                let old = panel.screen;
+                if matches!(event, Contact::Pressed(_)) && !shown.accepts(old, 2, t) {
+                    tracker.cancel(&mut panel);
+                    continue;
+                }
+                let Some(event) = shown.filter_navigation(old, event, t) else { continue; };
+                assert!(tracker.update(&mut panel, event, Settings::default()).is_none(),
+                    "a single navigation tap made a settings edit at {t} us");
+                if panel.screen != old {
+                    changes.push((t, panel.screen)).unwrap();
+                    shown.navigated(old, panel.screen, 2, event, t);
+                    shown.show(panel.screen, 2, t + 35_000);
+                }
+            }
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            assert_eq!(panel.screen, target);
+            assert!(changes[0].0 < 80_000);
+        }
+    }
+
+    #[test]
+    fn back_then_mode_at_the_same_spot_during_home_redraw() {
+        use crate::{lionel::Settings, lionel_ui::Panel};
+        for rotation in 0..4 {
+            let native = |portrait_y| match rotation {
+                0 => Point { x: 55, y: 137 },
+                1 => Point { x: 639 - portrait_y, y: 82 },
+                2 => Point { x: 584, y: 34 },
+                _ => Point { x: portrait_y, y: 89 },
+            };
+            let back = native(25);
+            let at = native(310);
+            for gap in [1, 5_000, 17_000, 35_000, 63_000, 105_000] {
+                for up in [Contact::Released, Contact::Lifted(at)] {
+                    let mut view = PresentedView::default();
+                    let mut panel = Panel::default();
+                    panel.screen = Screen::Audio;
+                    panel.orientation = rotation;
+                    let mut tracker = Tracker::default();
+                    let settings = Settings::default();
+                    view.show(Screen::Audio, rotation, 1);
+                    tracker.update(&mut panel, Contact::Pressed(back), settings);
+                    tracker.update(&mut panel, Contact::Lifted(back), settings);
+                    assert_eq!(panel.screen, Screen::Home);
+                    view.navigated(Screen::Audio, Screen::Home, rotation, Contact::Lifted(back), 50_000);
+                    assert!(!view.accepts(Screen::Home, rotation, 50_000 + gap));
+                    view.show(Screen::Home, rotation, 85_000);
+                    assert!(!view.accepts(Screen::Home, rotation, 50_000));
+                    let down_at = 50_000 + gap;
+                    assert!(view.accepts(Screen::Home, rotation, down_at));
+                    for (dt, contact) in [(0, Contact::Pressed(at)), (25_000, up)] {
+                        let event = view.filter_navigation(Screen::Home, contact, down_at + dt).unwrap();
+                        tracker.update(&mut panel, event, settings);
+                    }
+                    assert_eq!(panel.screen, Screen::Mode, "gap={gap} up={up:?}");
+                }
+            }
+        }
+        let mut view = PresentedView::default();
+        let p = Point { x: 55, y: 137 };
+        view.show(Screen::Mode, 0, 1);
+        view.navigated(Screen::Mode, Screen::Home, 0, Contact::Lifted(p), 2);
+        view.show(Screen::Home, 1, 100);
+        assert!(!view.accepts(Screen::Home, 1, 35));
+    }
+
+    #[test]
+    fn overlapping_navigation_rejects_an_echo_or_expired_press() {
+        let p = Point { x: 55, y: 137 };
+        for end in [Contact::Lifted(p), Contact::Released, Contact::Expired] {
+            let mut view = PresentedView::default();
+            view.navigated(Screen::Audio, Screen::Home, 0, Contact::Lifted(p), 100_000);
+            assert_eq!(view.filter_navigation(Screen::Home, Contact::Pressed(p), 120_000),
+                Some(Contact::Pressed(p)));
+            assert_eq!(view.filter_navigation(Screen::Home, Contact::Single(p), 121_000), None);
+            let delay = if end == Contact::Expired { 350_000 } else { 2_000 };
+            assert_eq!(view.filter_navigation(Screen::Home, end, 120_000 + delay), Some(Contact::Invalid));
+        }
+    }
+
+    #[test]
+    fn new_back_then_mode_contact_works_with_a_persistent_secondary_id() {
+        let mut sensor = SingleTouch::default();
+        let p = Point { x: 55, y: 137 };
+        let down = (0, 0, 56, 137);
+        let held = (0, 2, 56, 137);
+        let up = (0, 1, 56, 137);
+        let other = (1, 2, 430, 50);
+        assert_eq!(sensor.read(&report(&[down]), true, 0), Some(Contact::Pressed(p)));
+        assert_eq!(sensor.read(&report(&[up, other]), true, 32_000), Some(Contact::Lifted(p)));
+        for i in 1..=90 {
+            assert_eq!(sensor.read(&report(&[other]), true, 32_000 + 16_000 * i), None);
+        }
+        assert_eq!(sensor.read(&report(&[other, down]), true, 1_500_000), None);
+        assert_eq!(sensor.read(&report(&[other, held]), true, 1_516_000), None);
+        // No secondary UP arrives. A genuine fresh DOWN appears on its own.
+        assert_eq!(sensor.read(&report(&[down]), true, 1_520_000), None);
+        assert_eq!(sensor.read(&report(&[held]), true, 1_536_000), Some(Contact::Pressed(p)));
+        assert_eq!(sensor.read(&report(&[up, other]), true, 1_548_000), Some(Contact::Lifted(p)));
+        assert_eq!(sensor.read(&report(&[(1, 1, 430, 50)]), true, 1_564_000), None);
+        // Immediately tapping again after both identified fingers have lifted.
+        assert_eq!(sensor.read(&report(&[down, other]), true, 1_580_000), Some(Contact::Multiple));
+        assert_eq!(sensor.read(&report(&[held, other]), true, 1_596_000), Some(Contact::Pressed(p)));
     }
 
     #[test]

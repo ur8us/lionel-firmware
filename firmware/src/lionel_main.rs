@@ -2804,7 +2804,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     continue;
                 }
                 PANEL_STAGE.store(3, Ordering::Relaxed);
-                if let Contact::Pressed(point) = contact {
+                if let Contact::Pressed(_) = contact {
                     if let Some(edit) = slider_edit
                         && post_ui_request(&mut pending_ui, UiRequest::Edit(edit), UiCompletion::Redraw)
                     {
@@ -2820,12 +2820,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         tracker.cancel(&mut panel);
                         continue;
                     }
-                    if presented.is_navigation_rebound(panel.screen, point, stamp) {
-                        defmt::info!("touch ignored: navigation rebound event_us={=u64}", stamp);
-                        tracker.cancel(&mut panel);
-                        continue;
-                    }
                 }
+                let Some(contact) = presented.filter_navigation(panel.screen, contact, stamp) else {
+                    continue;
+                };
                 let started = matches!(contact, Contact::Pressed(_));
                 if started && stop_seek_from_touch() {
                     tracker.cancel(&mut panel);
@@ -2922,9 +2920,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     SEEK_CANCEL.signal(());
                 }
                 if screen_changed {
-                    if let Contact::Lifted(point) = contact {
-                        presented.left_view_at(old_screen, point, stamp);
-                    }
+                    presented.navigated(old_screen, panel.screen, panel.display_orientation(), contact, stamp);
                     dirty = true;
                     press_rows = None;
                 }
