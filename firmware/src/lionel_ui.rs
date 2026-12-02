@@ -411,17 +411,6 @@ impl Panel {
         self.rds_data?.alternate_frequencies().frequency(crate::lionel_analyzer_ui::af_slot(key)?)
     }
 
-    // Only these taps can complete when the controller went quiet after
-    // reporting a clean single down. Ambiguous reports still cancel.
-    pub(crate) fn is_immediate_navigation(&self, x: u16, y: u16) -> bool {
-        let Some(key) = self.captured_key() else { return false; };
-        self.key(x, y) == Some(key) && match self.screen {
-            Screen::Home => key == Action::Mode as u8 || key == Action::Settings as u8,
-            Screen::Mode | Screen::More => key == 0,
-            _ => false,
-        }
-    }
-
     pub(crate) fn recovers_unreported_lift(&self) -> bool {
         match self.captured_key() {
             Some(crate::lionel_analyzer_ui::FM_ENVELOPE) if self.screen == Screen::FmAnalysis => true,

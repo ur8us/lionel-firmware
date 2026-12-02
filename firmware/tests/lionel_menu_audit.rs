@@ -129,9 +129,11 @@ fn fast_two_then_four_in_every_physical_orientation() {
             frame[2] = high;
             frame[3] = low;
             frame[5] = y as u8;
-            tracker.update(&mut panel, touch.read(&frame, true, time).unwrap(), settings);
+            assert!(touch.contacts(Some(&frame), Some(time), time).is_empty());
             frame[2] |= 0x40;
-            tracker.update(&mut panel, touch.read(&frame, true, time + 40_000).unwrap(), settings);
+            for (_, contact) in touch.contacts(Some(&frame), Some(time + 40_000), time + 40_000) {
+                tracker.update(&mut panel, contact, settings);
+            }
         }
         assert_eq!(panel.entry(),"24","rotation {}",rotation);
     }

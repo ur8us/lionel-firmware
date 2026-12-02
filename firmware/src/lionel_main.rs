@@ -1941,11 +1941,11 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             report
         };
         let now = Instant::now().as_micros();
-        let contact = match report {
+        let contacts = match report {
             Ok(Ok(report)) => {
                 let was_active = touch.active();
-                let contact = touch.read(&report, edge_at.is_some(), now);
-                if edge_at.is_some() || was_active || contact.is_some() {
+                let contacts = touch.contacts(Some(&report), edge_at, now);
+                if edge_at.is_some() || was_active || !contacts.is_empty() {
                     defmt::info!(
                     "touch I2C: read_us={=u64} irq_us={=u64} raw={=[u8]:x}",
                     now, edge_at.unwrap_or(0), &report[..14],
@@ -1960,67 +1960,64 @@ async fn touch_task(mut bus: touch_bus::Bus) {
                 if lionel_touch::no_new_report(&report) {
                     TOUCH_BUSY.fetch_add(1, Ordering::Relaxed);
                 }
-                contact
+                contacts
             }
             _ => {
-                touch.read_failed();
                 TOUCH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 defmt::info!("touch I2C error: read_us={=u64} irq_us={=u64}", now, edge_at.unwrap_or(0));
-                None
+                touch.contacts(None, edge_at, now)
             }
         };
-        let Some(contact) = contact.or_else(|| touch.expire(now)) else {
-            continue;
-        };
-        if matches!(contact, Contact::Pressed(_)) {
-            TOUCH_PRESSES.fetch_add(1, Ordering::Relaxed);
-            if edge_at.is_none() {
-                TOUCH_POLLED_PRESSES.fetch_add(1, Ordering::Relaxed);
+        for (stamp, contact) in contacts {
+            if matches!(contact, Contact::Pressed(_)) {
+                TOUCH_PRESSES.fetch_add(1, Ordering::Relaxed);
+                if edge_at.is_none() {
+                    TOUCH_POLLED_PRESSES.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if matches!(contact, Contact::Released | Contact::Lifted(_)) {
+                TOUCH_RELEASES.fetch_add(1, Ordering::Relaxed);
             }
-        } else if matches!(contact, Contact::Released | Contact::Lifted(_)) {
-            TOUCH_RELEASES.fetch_add(1, Ordering::Relaxed);
-        }
-        let active_at = if matches!(contact, Contact::Pressed(_) | Contact::Single(_)) {
-            now as u32
-        } else {
-            0
-        };
-        TOUCH_LAST_ACTIVE.store(active_at, Ordering::Relaxed);
-        if matches!(contact, Contact::Pressed(_)) && stop_seek_from_touch() {
-            // Consume the stop tap before the LCD task sees it. A final
-            // retune already sent to the CMX918 may finish, but none starts
-            // once the control task observes the cancellation.
-            consume_until_release = true;
-            continue;
-        }
-        if consume_until_release {
-            if contact.is_release() || contact == Contact::Invalid {
-                consume_until_release = false;
+            let active_at = if matches!(contact, Contact::Pressed(_) | Contact::Single(_)) {
+                now as u32
+            } else {
+                0
+            };
+            TOUCH_LAST_ACTIVE.store(active_at, Ordering::Relaxed);
+            if matches!(contact, Contact::Pressed(_)) && stop_seek_from_touch() {
+                // Consume the stop tap before the LCD task sees it. A final
+                // retune already sent to the CMX918 may finish, but none starts
+                // once the control task observes the cancellation.
+                consume_until_release = true;
+                continue;
             }
-            continue;
-        }
-        // Repeated stationary reports need not fill the gesture queue while
-        // the foreground draws. Preserve every move and every state change.
-        if contact == previous && !matches!(contact,Contact::Pressed(_)) {
-            continue;
-        }
-        // Keep room for transitions if a long redraw has queued many moves.
-        if matches!(contact, Contact::Single(_)) && TOUCH_EVENTS.len() >= 124 {
-            continue;
-        }
-        if core::mem::discriminant(&contact) != core::mem::discriminant(&previous) {
-            defmt::info!("touch transition: {}", defmt::Debug2Format(&contact));
-        }
-        previous = contact;
-        let stamp = edge_at.unwrap_or(now);
-        if TOUCH_EVENTS.try_send((stamp as u32, contact)).is_err() {
-            // Discard the incomplete gesture, retaining a cancellation before
-            // the latest report so an overflow cannot activate a stale key.
-            TOUCH_DROPPED.fetch_add(1, Ordering::Relaxed);
-            defmt::info!("touch queue overflow: event_us={=u64}", stamp);
-            TOUCH_EVENTS.clear();
-            let _ = TOUCH_EVENTS.try_send((stamp as u32, Contact::Invalid));
-            let _ = TOUCH_EVENTS.try_send((stamp as u32, contact));
+            if consume_until_release {
+                if contact.is_release() || contact == Contact::Invalid {
+                    consume_until_release = false;
+                }
+                continue;
+            }
+            // Repeated stationary reports need not fill the gesture queue while
+            // the foreground draws. Preserve every move and every state change.
+            if contact == previous && !matches!(contact,Contact::Pressed(_)) {
+                continue;
+            }
+            // Keep room for transitions if a long redraw has queued many moves.
+            if matches!(contact, Contact::Single(_)) && TOUCH_EVENTS.len() >= 124 {
+                continue;
+            }
+            if core::mem::discriminant(&contact) != core::mem::discriminant(&previous) {
+                defmt::info!("touch transition: {}", defmt::Debug2Format(&contact));
+            }
+            previous = contact;
+            if TOUCH_EVENTS.try_send((stamp as u32, contact)).is_err() {
+                // Discard the incomplete gesture, retaining a cancellation before
+                // the latest report so an overflow cannot activate a stale key.
+                TOUCH_DROPPED.fetch_add(1, Ordering::Relaxed);
+                defmt::info!("touch queue overflow: event_us={=u64}", stamp);
+                TOUCH_EVENTS.clear();
+                let _ = TOUCH_EVENTS.try_send((stamp as u32, Contact::Invalid));
+                let _ = TOUCH_EVENTS.try_send((stamp as u32, contact));
+            }
         }
     }
 }
