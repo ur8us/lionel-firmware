@@ -104,6 +104,9 @@ pub struct SingleTouch {
     primary: Option<(u8, Point, u64)>,
     ignored: u16,
     blocked_at: Option<u64>,
+    // First hardware slot at touchdown. Confirm its identity and position on
+    // an independent report before it can own a two-contact start.
+    pending_primary: Option<(u8, Point, u64)>,
     rearm_at: u64,
     release_candidate: bool,
     move_candidate: Option<(u8, Point, u64)>,
@@ -144,6 +147,23 @@ impl SingleTouch {
             self.move_candidate = None;
         }
         if self.blocked_at.is_some() {
+            if let Some((id, origin, started)) = self.pending_primary {
+                if active == 0 || now.saturating_sub(started) > 120_000
+                    || slots.iter().any(|slot| slot.id == id && slot.event == Event::Up)
+                {
+                    self.pending_primary = None;
+                } else if changed && now.saturating_sub(started) >= 4_000
+                    && slots.iter().filter(|slot| slot.id == id).count() == 1
+                    && slots.iter().any(|slot| slot.id == id && slot.event == Event::Move
+                        && slot.point.is_some_and(|p| origin.x.abs_diff(p.x) <= 12 && origin.y.abs_diff(p.y) <= 12))
+                {
+                    self.pending_primary = None;
+                    self.blocked_at = None;
+                    self.confirmed_motion = true;
+                    self.primary = Some((id, origin, now));
+                    return Some(Contact::Pressed(origin));
+                }
+            }
             if active == 0 && (irq || !slots.is_empty() || previous_release) {
                 self.blocked_at = None;
                 self.ignored = 0;
@@ -162,6 +182,10 @@ impl SingleTouch {
         if active > 1 && !self.primary.is_some_and(|(id, _, _)| {
             slots.iter().filter(|slot| slot.id == id).count() == 1
         }) {
+            self.pending_primary = (self.primary.is_none() && self.ignored == 0 && now >= self.rearm_at
+                && now >= self.orphan_guard_until && slots[0].id != slots[1].id
+                && slots[0].event == Event::Down)
+                .then(|| (slots[0].id, slots[0].point.unwrap(), now));
             self.primary = None;
             self.blocked_at = Some(now);
             return Some(Contact::Multiple);
@@ -274,6 +298,7 @@ impl SingleTouch {
     pub fn expire(&mut self, now: u64) -> Option<Contact> {
         if self.blocked_at.is_some_and(|at| now.saturating_sub(at) >= LOST_CONTACT_US) {
             self.blocked_at = None;
+            self.pending_primary = None;
             self.ignored = 0;
         }
         let (_, _, last) = self.primary?;
@@ -297,7 +322,22 @@ impl SingleTouch {
 pub async fn read_report<I: I2c>(bus: &mut I) -> Result<[u8; TRANSFER_BYTES], I::Error> {
     let mut data = [0; TRANSFER_BYTES];
     bus.write_read(ADDRESS, &READ_COMMAND, &mut data).await?;
+    align_report(&mut data);
     Ok(data)
+}
+
+// A poll can start clocking idle bytes just before a fresh report arrives.
+fn align_report(data: &mut [u8; TRANSFER_BYTES]) {
+    let fill = data[0];
+    if !matches!(fill, 0x16 | 0x36 | 0x76) { return; }
+    let offset = data.iter().take_while(|&&byte| byte == fill).count();
+    let Some(frame) = data.get(offset..offset + REPORT_BYTES + 1) else { return; };
+    if frame[0] == 0 && frame[1] <= MAX_POINTS as u8
+        && frame[..REPORT_BYTES].iter().copied().fold(0u8, u8::wrapping_add) == frame[REPORT_BYTES]
+    {
+        data.copy_within(offset..offset + REPORT_BYTES + 1, 0);
+        data[REPORT_BYTES + 1..].fill(fill);
+    }
 }
 
 pub async fn read<I: I2c>(bus: &mut I) -> Result<Contact, I::Error> {
@@ -450,6 +490,16 @@ impl Tracker {
                     panel.down_with_settings(point.x, point.y, &settings);
                 } else {
                     panel.move_to(point.x, point.y);
+                    // The AXS can report a held finger for seconds. A second
+                    // stationary sample may open these navigation-only keys.
+                    // Consume the remainder until lift so it cannot pick a mode.
+                    if self.last.is_some_and(|p| p.x.abs_diff(point.x) <= 8 && p.y.abs_diff(point.y) <= 8)
+                        && panel.is_immediate_navigation(point.x, point.y)
+                    {
+                        let edit = panel.up(point.x, point.y, settings);
+                        self.cancel(panel);
+                        return edit;
+                    }
                 }
                 self.last = Some(point);
                 if point.x == u16::MAX { None } else { panel.slider_drag(point.x,settings) }
@@ -688,6 +738,48 @@ mod tests {
         assert_eq!(reader.read(&report(&[(0, 1, 557, 61)]), true, 100_000), None);
         assert_eq!(reader.read(&report(&[(0, 0, 557, 61)]), true, 180_000),
             Some(Contact::Pressed(Point { x: 556, y: 61 })));
+    }
+
+    #[test]
+    fn back_tap_with_a_transient_second_down_is_captured_once() {
+        use crate::lionel_ui::{Panel, Screen};
+        // Three consecutive physical reports from the missed Back tap on 2 December.
+        let both = [0,2,2,0x2d,0,0x3b,0x2e,0x2f,1,0xff,0x10,0x40,0x2f,0x30];
+        let first = [0,2,0x82,0x2d,0,0x3b,0x30,0x31,0x41,0xff,0x10,0x40,0x31,0x32];
+        let sole = [0,1,0x82,0x2d,0,0x3b,0x32,0x33,0xff,0xff,0xff,0xff,0xff,0xff];
+        let mut reader = SingleTouch::default();
+        let mut tracker = Tracker::default();
+        let mut panel = Panel::default();
+        panel.screen = Screen::Mode;
+        panel.orientation = 2;
+        let settings = crate::lionel::Settings::default();
+        for (t, raw, expected) in [(0, both, Some(Contact::Multiple)),
+            (17_000, first, Some(Contact::Pressed(Point { x: 556, y: 59 }))),
+            (33_000, sole, Some(Contact::Single(Point { x: 556, y: 59 })))] {
+            let event = reader.read(&raw, true, t);
+            assert_eq!(event, expected);
+            if let Some(event) = event { tracker.update(&mut panel, event, settings); }
+        }
+        assert_eq!(panel.screen, Screen::Home);
+        let up = report(&[(0,1,557,59),(1,2,490,63)]);
+        tracker.update(&mut panel, reader.read(&up, true, 534_000).unwrap(), settings);
+        assert_eq!(panel.screen, Screen::Home);
+        assert_eq!(reader.read(&report(&[(1,2,490,63)]), true, 551_000), None);
+    }
+
+    #[test]
+    fn prefixed_touch_reports_require_the_entire_payload_and_checksum() {
+        let payload = [0,1,0x82,0x2d,0,0x3b,0x32,0x33,0xff,0xff,0xff,0xff,0xff,0xff,0x4a];
+        for offset in [1, 7, 16, 17] {
+            let mut raw = [0x36; 32];
+            raw[offset..offset+payload.len()].copy_from_slice(&payload);
+            let mut bad = raw;
+            bad[offset+14] ^= 1;
+            align_report(&mut bad);
+            assert_eq!(decode(&bad), Contact::Invalid);
+            align_report(&mut raw);
+            assert_eq!(&raw[..15], &payload);
+        }
     }
 
     #[test]
