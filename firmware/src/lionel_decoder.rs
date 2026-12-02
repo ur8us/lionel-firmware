@@ -80,6 +80,7 @@ pub enum DecoderKind {
     AudioSpectrum = 16,
     Ft2 = 17,
     Mt63 = 18,
+    Dpmr = 19,
     Dcf49 = 20,
     Hga22 = 21,
     Ddh47 = 22,
@@ -125,6 +126,7 @@ impl DecoderKind {
             16 => Some(Self::AudioSpectrum),
             17 => Some(Self::Ft2),
             18 => Some(Self::Mt63),
+            19 => Some(Self::Dpmr),
             20 => Some(Self::Dcf49),
             21 => Some(Self::Hga22),
             22 => Some(Self::Ddh47),
@@ -171,6 +173,7 @@ impl DecoderKind {
             Self::FreeDv1600 => "FREEDV 1600",
             Self::FmAnalysis => "FM ANALYSIS",
             Self::Dmr => "DMR",
+            Self::Dpmr => "dPMR",
             Self::Spectrum => "SPECTRUM",
         }
     }
@@ -339,7 +342,11 @@ pub fn station_receiver_settings(
     kind: DecoderKind,
 ) -> Option<crate::lionel::Settings> {
     use crate::lionel::Mode;
-    if kind == DecoderKind::Dmr {
+    if kind.is_freedv() && !matches!(settings.mode, Mode::Usb | Mode::Lsb) {
+        settings.mode = Mode::Usb;
+        return Some(settings);
+    }
+    if matches!(kind, DecoderKind::Dmr | DecoderKind::Dpmr) {
         settings.mode = Mode::Nfm;
         return Some(settings);
     }
@@ -469,6 +476,7 @@ impl DecoderResult {
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
             DecoderKind::FmAnalysis | DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
             DecoderKind::Dmr => "SEARCHING DMR",
+            DecoderKind::Dpmr => "SEARCHING dPMR",
         });
         Self {
             generation,

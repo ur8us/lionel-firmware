@@ -26,29 +26,36 @@ use astra918_firmware::lionel_drm_mode_e::{
 
 struct Storage {
     fast: Heap,
+    sram_end: usize,
     bulk: Heap,
     bulk_base: usize,
     receive: Heap,
     receive_range: Range<usize>,
 }
 
-// I/Q queues and small DRM allocations occupy the beginning of the
-// linker arena only when the PSRAM needed for DRM passed the boot probe.
-const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") {
-    80 * 1024
-} else {
-    90 * 1024
-};
-fn fast_heap_base() -> *mut u8 {
-    (&raw mut crate::__decoder_workspace_start).cast()
-}
+// During DRM the hottest cross-core allocations have access to this SRAM
+// budget, including the capture ring and the always-running SD task.
+const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") { 80 * 1024 } else { 90 * 1024 };
 
-pub fn reserved_workspace_words() -> usize {
-    if SPILL_BASE.load(Ordering::Acquire) == 0 {
-        0
-    } else {
-        FAST_HEAP_BYTES / size_of::<u64>()
-    }
+/// Called only after taking the global workspace lease. The upper SRAM heap
+/// remains live while any core still owns an allocation, even across a switch.
+pub(super) fn workspace_end(drm: bool) -> usize {
+    let end = (&raw const crate::__decoder_workspace_end).addr();
+    critical_section::with(|cs| {
+        let mut storage = HEAP.0.borrow_ref_mut(cs);
+        if storage.sram_end == 0 { return end; }
+        let fast_start = end - (FAST_HEAP_BYTES - IQ_BYTES);
+        if drm {
+            if storage.fast.size() == 0 {
+                let bytes = storage.sram_end - fast_start;
+                // SAFETY: the exclusive workspace ends before this disjoint range.
+                unsafe { storage.fast.init(fast_start as *mut u8, bytes); }
+            }
+        } else if storage.fast.used() == 0 {
+            storage.fast = Heap::empty();
+        }
+        if storage.fast.size() == 0 { storage.sram_end } else { fast_start }
+    })
 }
 
 pub fn allocate_timed_workspace(words: usize) -> Option<Vec<MaybeUninit<u64>>> {
@@ -64,6 +71,7 @@ struct PsramHeap(critical_section::Mutex<RefCell<Storage>>);
 #[global_allocator]
 static HEAP: PsramHeap = PsramHeap(critical_section::Mutex::new(RefCell::new(Storage {
     fast: Heap::empty(),
+    sram_end: 0,
     bulk: Heap::empty(),
     bulk_base: crate::lionel_device_info::PSRAM_BASE,
     receive: Heap::empty(),
@@ -94,7 +102,8 @@ unsafe impl GlobalAlloc for PsramHeap {
             } else {
                 8192
             };
-            if layout.size() <= fast_limit
+            if matches!(mode, Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf))
+                && heap.fast.size() != 0 && layout.size() <= fast_limit
                 && let Ok(ptr) = heap.fast.allocate_first_fit(layout)
             {
                 return ptr.as_ptr();
@@ -168,15 +177,10 @@ pub fn init(base: usize, bytes: u32) {
     // SAFETY: Startup verified this window. The reserved range is exclusive
     // to the allocator and this method runs once, before starting core 1.
     critical_section::with(|cs| unsafe {
-        let fast = fast_heap_base();
         let mut heap = HEAP.0.borrow_ref_mut(cs);
-        // All capture profiles use the SRAM ring. DRM decoding can spill
-        // into a larger PSRAM ring during a processing burst.
-        let heap_base = base + SPILL_BYTES;
-        heap.fast.init(fast.add(IQ_BYTES), FAST_HEAP_BYTES - IQ_BYTES);
-        heap.bulk_base = heap_base;
-        heap.bulk.init(heap_base as *mut u8, bytes as usize - SPILL_BYTES);
-        SPILL_BASE.store(base, Ordering::Release);
+        heap.sram_end = (&raw const crate::__decoder_workspace_end).addr();
+        heap.bulk_base = base;
+        heap.bulk.init(base as *mut u8, bytes as usize);
     });
     defmt::info!("DRM PSRAM heap at {:x}", base);
 }
@@ -251,6 +255,8 @@ const SPILL_BYTES: usize = SPILL_BLOCKS * core::mem::size_of::<Iq>();
 const _: () = assert!(IQ_BYTES < FAST_HEAP_BYTES);
 const _: () = assert!(SPILL_BYTES < MIN_PSRAM_BYTES as usize);
 const _: () = assert!(core::mem::align_of::<Iq>() <= core::mem::align_of::<u64>());
+static CAPTURE_READY: AtomicU32 = AtomicU32::new(0);
+static FAST_RING: AtomicPtr<u8> = AtomicPtr::new(null_mut());
 static SPILL_BASE: AtomicUsize = AtomicUsize::new(0);
 static IQ: CaptureRing<IQ_BLOCKS> = CaptureRing::new();
 static IQ_SPILL: CaptureRing<SPILL_BLOCKS> = CaptureRing::new();
@@ -258,7 +264,17 @@ static MODE_E_READY: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
 pub(crate) fn allocate_sd_task(layout: Layout) -> Option<NonNull<u8>> {
-    critical_section::with(|cs| HEAP.0.borrow_ref_mut(cs).fast.allocate_first_fit(layout).ok())
+    // Called once at boot, before core 1 or any workspace borrower starts.
+    // The card task includes its DMA buffer and can run in every radio mode.
+    critical_section::with(|cs| {
+        let mut heap = HEAP.0.borrow_ref_mut(cs);
+        let end = (&raw const crate::__decoder_workspace_end).addr();
+        if heap.sram_end != end { return None; }
+        let addr = end.checked_sub(layout.size())? & !(layout.align().max(8) - 1);
+        if addr < end - (FAST_HEAP_BYTES - IQ_BYTES) + 32 { return None; }
+        heap.sram_end = addr;
+        NonNull::new(addr as *mut u8)
+    })
 }
 
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
@@ -266,7 +282,6 @@ pub(crate) fn psram_buffer(capacity: usize) -> Option<Vec<u8>> {
     psram_vec(capacity)
 }
 
-#[cfg(not(feature = "basic-receiver"))]
 pub(crate) fn psram_vec<T>(capacity: usize) -> Option<Vec<T>> {
     if capacity == 0 {
         return Some(Vec::new());
@@ -322,7 +337,38 @@ fn log_reception(
     }
 }
 
+/// Both DRM modes share these rings. Core 0 may write only while the
+/// generation is published and it holds the capture lease. The last writer
+/// finishes before either backing allocation is returned.
+#[inline(never)]
+pub fn with_capture(
+    command: u32,
+    memory: &mut [MaybeUninit<u64>],
+    run: impl FnOnce(&mut [MaybeUninit<u64>]),
+) -> bool {
+    let Some((ring, rest)) = memory.split_at_mut_checked(IQ_BYTES.div_ceil(8)) else { return false; };
+    let Some(mut spill) = psram_vec::<MaybeUninit<u64>>(SPILL_BYTES.div_ceil(8)) else { return false; };
+    for (write, read) in [(&IQ.write, &IQ.read), (&IQ_SPILL.write, &IQ_SPILL.read),
+        (&MODE_E_SYMBOLS.write, &MODE_E_SYMBOLS.read), (&MODE_E_SPILL.write, &MODE_E_SPILL.read)] {
+        read.store(write.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    FAST_RING.store(ring.as_mut_ptr().cast(), Ordering::Relaxed);
+    SPILL_BASE.store(spill.as_mut_ptr().addr(), Ordering::Relaxed);
+    CAPTURE_READY.store(command, Ordering::Release);
+    run(rest);
+    CAPTURE_READY.store(0, Ordering::Release);
+    let _writer = loop {
+        if let Some(lease) = ModeELease::try_lock() { break lease; }
+        core::hint::spin_loop();
+    };
+    FAST_RING.store(null_mut(), Ordering::Relaxed);
+    SPILL_BASE.store(0, Ordering::Relaxed);
+    true
+}
+
 pub fn accepting_iq(generation: u32) -> bool {
+    if crate::DecoderKind::from_code(generation & crate::DECODER_MASK).is_some_and(|kind| kind.uses_drm_iq())
+        && CAPTURE_READY.load(Ordering::Acquire) != generation { return false; }
     let mode_e = MODE_E_READY.load(Ordering::Acquire);
     let requested_mode_e = generation & crate::DECODER_MASK == crate::DecoderKind::DrmVhf as u32;
     mode_e == if requested_mode_e { generation } else { 0 }
@@ -392,7 +438,9 @@ pub fn capture_iq<const STRIDE: usize>(
     generation: u32,
     allow_spill: bool,
 ) -> Result<Option<bool>, astra918_firmware::Error> {
-    let fast = IQ.writable(fast_heap_base().cast::<Iq>());
+    let Some(_lease) = ModeELease::try_lock() else { return Ok(None); };
+    if CAPTURE_READY.load(Ordering::Acquire) != generation { return Ok(None); }
+    let fast = IQ.writable(FAST_RING.load(Ordering::Relaxed).cast::<Iq>());
     let slot = fast.or_else(|| {
         if allow_spill {
             IQ_SPILL.writable(SPILL_BASE.load(Ordering::Acquire) as *mut Iq)
@@ -425,7 +473,7 @@ pub fn capture_iq<const STRIDE: usize>(
 }
 
 fn read_iq<T>(process: impl FnOnce(&Iq) -> T) -> Option<T> {
-    let fast = fast_heap_base().cast::<Iq>();
+    let fast = FAST_RING.load(Ordering::Relaxed).cast::<Iq>();
     let spill = SPILL_BASE.load(Ordering::Acquire) as *mut Iq;
     if capture_in_spill(&IQ, fast, &IQ_SPILL, spill, |block| block.order) {
         // Stage the spilled record in SRAM before processing it.
@@ -480,7 +528,7 @@ struct ModeESymbol {
 }
 
 fn read_mode_e_symbol(bins: &mut [Cplx; FFT_BINS]) -> Option<ModeESymbolStamp> {
-    let fast = fast_heap_base().cast::<ModeESymbol>();
+    let fast = FAST_RING.load(Ordering::Relaxed).cast::<ModeESymbol>();
     let spill = SPILL_BASE.load(Ordering::Relaxed) as *mut ModeESymbol;
     let unpack = |symbol: &ModeESymbol| {
         let (positive, negative) = bins.split_at_mut(FFT_BINS - MODE_E_EDGE);
@@ -581,7 +629,8 @@ pub fn capture_mode_e(
     generation: u32,
 ) -> Result<Option<bool>, astra918_firmware::Error> {
     let Some(_lease) = ModeELease::try_lock() else { return Ok(None) };
-    if MODE_E_READY.load(Ordering::Acquire) != generation
+    if CAPTURE_READY.load(Ordering::Acquire) != generation
+        || MODE_E_READY.load(Ordering::Acquire) != generation
         || crate::DECODER_COMMAND.load(Ordering::Acquire) != generation
     {
         return Ok(None);
@@ -617,7 +666,7 @@ pub fn capture_mode_e(
     let mut accepted = true;
     for (i, q) in core::iter::repeat_n((0, 0), padding).chain(block) {
         if input.frontend.push_filtered(i, q) {
-            let fast = MODE_E_SYMBOLS.writable(fast_heap_base().cast::<ModeESymbol>());
+            let fast = MODE_E_SYMBOLS.writable(FAST_RING.load(Ordering::Relaxed).cast::<ModeESymbol>());
             let slot = fast.or_else(|| {
                 MODE_E_SPILL.writable(SPILL_BASE.load(Ordering::Relaxed) as *mut ModeESymbol)
             });
@@ -735,6 +784,7 @@ fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mu
     Some(unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), count) })
 }
 
+#[inline(never)]
 pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 

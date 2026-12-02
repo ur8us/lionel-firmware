@@ -30,10 +30,13 @@ pub struct Status {
     pub voice_frames: u32,
 }
 
-pub struct Decoder {
-    context: NonNull<c_void>,
+pub struct Buffers {
     modem: [i16; MAX_SAMPLES],
     speech: [i16; MAX_SAMPLES],
+}
+
+pub struct Decoder {
+    context: NonNull<c_void>,
     input_phase: u8,
     input_last: i16,
     output_phase: bool,
@@ -48,8 +51,6 @@ impl Decoder {
         let context = NonNull::new(unsafe { freedv_open(mode as i32) })?;
         let mut decoder = Self {
             context,
-            modem: [0; MAX_SAMPLES],
-            speech: [0; MAX_SAMPLES],
             input_phase: 0,
             input_last: 0,
             output_phase: false,
@@ -79,7 +80,7 @@ impl Decoder {
 
     /// Reclock the SSB bandlimited audio at 8 ksps. The SSB filter rejects
     /// energy above 4 kHz before this 3-to-2 interpolation stage.
-    pub fn push(&mut self, pcm: i16, mut voice: impl FnMut(i16)) -> bool {
+    pub fn push(&mut self, buffers: &mut Buffers, pcm: i16, mut voice: impl FnMut(i16)) -> bool {
         let modem_sample = match self.input_phase {
             0 => Some(pcm),
             1 => {
@@ -95,15 +96,20 @@ impl Decoder {
         if self.input_target == 0 {
             return false;
         }
-        self.modem[self.input_len] = modem_sample;
+        buffers.modem[self.input_len] = modem_sample;
         self.input_len += 1;
         if self.input_len < self.input_target {
             return false;
         }
 
         let context = self.context.as_ptr();
-        let count =
-            unsafe { freedv_rx(context, self.speech.as_mut_ptr(), self.modem.as_mut_ptr()) };
+        let count = unsafe {
+            freedv_rx(
+                context,
+                buffers.speech.as_mut_ptr(),
+                buffers.modem.as_mut_ptr(),
+            )
+        };
         self.input_len = 0;
         self.input_target = valid_count(unsafe { freedv_nin(context) }).unwrap_or(0);
         let mut sync = 0;
@@ -113,7 +119,7 @@ impl Decoder {
         if count != 0 && self.status.locked {
             self.status.voice_frames = self.status.voice_frames.saturating_add(1);
             // Interpolate speech to 12 ksps. The state spans codec frames.
-            for &sample in &self.speech[..count] {
+            for &sample in &buffers.speech[..count] {
                 let a = i32::from(self.output_last);
                 let b = i32::from(sample);
                 if self.output_phase {
@@ -159,12 +165,18 @@ mod tests {
         ] {
             let bytes = std::fs::read(std::env::var_os(env).unwrap()).unwrap();
             let mut rx = Decoder::new(mode).unwrap();
+            let mut buffers = Buffers {
+                modem: [0; MAX_SAMPLES],
+                speech: [0; MAX_SAMPLES],
+            };
             let mut output = 0;
             let mut locked_frames = 0;
             for pair in bytes.chunks_exact(2) {
-                if rx.push(i16::from_le_bytes([pair[0], pair[1]]), |sample| {
-                    output += usize::from(sample.unsigned_abs() > 30)
-                }) && rx.status().locked
+                if rx.push(
+                    &mut buffers,
+                    i16::from_le_bytes([pair[0], pair[1]]),
+                    |sample| output += usize::from(sample.unsigned_abs() > 30),
+                ) && rx.status().locked
                 {
                     locked_frames += 1;
                 }

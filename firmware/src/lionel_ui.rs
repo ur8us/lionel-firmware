@@ -29,6 +29,11 @@ pub(crate) fn mt63_labels(settings: &Settings) -> [&'static str; 6] {
     ["500 Hz", "1000 Hz", "2000 Hz", if settings.mt63_short { "INT SHORT" } else { "INT LONG" }, "BANDS", ""]
 }
 
+pub(crate) const EXTRA_DECODER_LABELS: [&str; 6] = [
+    "SITOR-B", "JS8 NORMAL", if cfg!(feature = "freedv") { "FREEDV" } else { "" },
+    "dPMR", "FT2", "MT63",
+];
+
 pub(crate) fn decoder_page_button(kind: crate::lionel_decoder::DecoderKind, page: u8) -> &'static str {
     if kind == crate::lionel_decoder::DecoderKind::Dmr {
         if page == 0 { "SLOT 1" } else { "SLOT 2" }
@@ -1203,6 +1208,7 @@ impl Panel {
                                 | crate::lionel_decoder::DecoderKind::Mt63
                                 | crate::lionel_decoder::DecoderKind::Ft2
                                 | crate::lionel_decoder::DecoderKind::Js8
+                                | crate::lionel_decoder::DecoderKind::Dpmr
                                 | crate::lionel_decoder::DecoderKind::FreeDv700d
                                 | crate::lionel_decoder::DecoderKind::FreeDv1600
                         )
@@ -1398,12 +1404,14 @@ impl Panel {
                         || (screen == Screen::DecodersMore
                             && index < 3)
                         || (screen == Screen::DecodersExtra
-                            && (index < 2 || index >= 4 || cfg!(feature = "freedv") && index < 4)) =>
+                            && (index != 2 || cfg!(feature = "freedv"))) =>
                 {
                     let code = if screen == Screen::Decoders {
                         index as u32 + 1
                     } else if screen == Screen::DecodersExtra && index == 5 {
                         crate::lionel_decoder::DecoderKind::Mt63 as u32
+                    } else if screen == Screen::DecodersExtra && index == 3 {
+                        crate::lionel_decoder::DecoderKind::Dpmr as u32
                     } else if screen == Screen::DecodersExtra && index == 4 {
                         crate::lionel_decoder::DecoderKind::Ft2 as u32
                     } else if screen == Screen::DecodersExtra {
@@ -1435,6 +1443,12 @@ impl Panel {
                     self.decoder_page = (self.decoder_page + 1) % self.decoder_page_count.max(1);
                     self.decoder_text.clear();
                     let _ = self.decoder_text.push_str("LOADING");
+                }
+                Screen::Decoder if index == 2 && self.decoder.is_some_and(|k| k.is_freedv()) => {
+                    use crate::lionel_decoder::DecoderKind::{FreeDv1600, FreeDv700d};
+                    self.decoder = Some(if self.decoder == Some(FreeDv700d) { FreeDv1600 } else { FreeDv700d });
+                    self.decoder_text.clear();
+                    let _ = self.decoder_text.push_str("SEARCHING FREEDV");
                 }
                 Screen::Decoder if index == 2 && self.decoder == Some(crate::lionel_decoder::DecoderKind::Mt63) => {
                     self.screen = Screen::Mt63Settings;
@@ -3050,14 +3064,15 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
                 draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
             }
             let presets = !panel.decoder_presets().is_empty();
-            if presets || kind == crate::lionel_decoder::DecoderKind::Dmr {
+            if presets || matches!(kind, crate::lionel_decoder::DecoderKind::Dmr | crate::lionel_decoder::DecoderKind::Dpmr) || kind.is_freedv() {
                 draw_decoder_frequency(target, settings.frequency, Point::new(300, heading_y), text)?;
             }
-            if presets {
+            if presets || kind.is_freedv() {
+                let label = if kind.is_freedv() { "MODE" } else { "SETTINGS" };
                 Rectangle::new(Point::new(470, 2), Size::new(168, 82))
                     .into_styled(button)
                     .draw(target)?;
-                Text::new("SETTINGS", Point::new(490, 49), text).draw(target)?;
+                Text::new(label, Point::new(490, 49), text).draw(target)?;
             }
             if panel.decoder_page_count > 1 {
                 Rectangle::new(Point::new(470, 88), Size::new(168, 82))
@@ -3079,22 +3094,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
-        Screen::DecodersExtra => [
-            "SITOR-B",
-            "JS8 NORMAL",
-            if cfg!(feature = "freedv") {
-                "FREEDV 700D"
-            } else {
-                ""
-            },
-            if cfg!(feature = "freedv") {
-                "FREEDV 1600"
-            } else {
-                ""
-            },
-            "FT2",
-            "MT63",
-        ],
+        Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline | Screen::DrmStations | Screen::DrmScan => unreachable!(),
         Screen::Decoder => unreachable!(),
         Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum | Screen::RdsDetails | Screen::Spectrum | Screen::AudioSpectrum => unreachable!(),

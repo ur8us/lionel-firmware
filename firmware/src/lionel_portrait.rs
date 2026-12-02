@@ -510,7 +510,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                 crate::lionel_ui::draw_decoder_text(target, &panel.decoder_text, 10, first_line_y, 15, 12)?;
             }
             let presets = !panel.decoder_presets().is_empty();
-            if presets || kind == crate::lionel_decoder::DecoderKind::Dmr {
+            if presets || matches!(kind, crate::lionel_decoder::DecoderKind::Dmr | crate::lionel_decoder::DecoderKind::Dpmr) || kind.is_freedv() {
                 crate::lionel_ui::draw_decoder_frequency(
                     target,
                     s.frequency,
@@ -518,11 +518,12 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                     text,
                 )?;
             }
-            if presets {
+            if presets || kind.is_freedv() {
+                let label = if kind.is_freedv() { "MODE" } else { "SETTINGS" };
                 Rectangle::new(Point::new(5, 548), Size::new(162, 72))
                     .into_styled(btn)
                     .draw(target)?;
-                Text::new("SETTINGS", Point::new(12, 590), text).draw(target)?;
+                Text::new(label, Point::new(12, 590), text).draw(target)?;
                 press_outline(target, panel, 3, Rectangle::new(Point::new(5, 548), Size::new(162, 72)))?;
             }
             if panel.decoder_page_count > 1 {
@@ -547,22 +548,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             if panel.drm_available { "DRM E" } else { "" },
             "MORE",
         ],
-        Screen::DecodersExtra => [
-            "SITOR-B",
-            "JS8 NORMAL",
-            if cfg!(feature = "freedv") {
-                "FREEDV 700D"
-            } else {
-                ""
-            },
-            if cfg!(feature = "freedv") {
-                "FREEDV 1600"
-            } else {
-                ""
-            },
-            "FT2",
-            "MT63",
-        ],
+        Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Mt63Settings => crate::lionel_ui::mt63_labels(s),
         Screen::Mode => ["LSB", "USB", "CW", s.am_detector.mode_label(), "NFM", "WFM"],
         Screen::Filter => match s.mode {

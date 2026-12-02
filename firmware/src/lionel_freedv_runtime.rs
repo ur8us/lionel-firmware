@@ -1,13 +1,13 @@
 //! Core 1 FreeDV session and allocator hooks for the embedded Codec 2 build.
+use crate::lionel_voice_buffer::VoiceBuffer;
 use core::{cell::RefCell, fmt::Write, mem::MaybeUninit, ptr::NonNull, sync::atomic::Ordering};
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_time::{Duration, Ticker};
 use linked_list_allocator::Heap;
 
 use astra918_firmware::{
     lionel::Mode as RxMode,
     lionel_decoder::{DecoderKind, DecoderResult, StreamTracker},
-    lionel_freedv::{BLOCK_RATE, Decoder, Mode},
+    lionel_freedv::{BLOCK_RATE, Buffers, Decoder, Mode},
 };
 
 static HEAP: critical_section::Mutex<RefCell<Heap>> =
@@ -94,15 +94,10 @@ struct VoiceQueue {
     samples: heapless::Deque<i16, 4096>,
 }
 
-static VOICE: Mutex<CriticalSectionRawMutex, RefCell<VoiceQueue>> =
-    Mutex::new(RefCell::new(VoiceQueue {
-        generation: 0,
-        samples: heapless::Deque::new(),
-    }));
+static VOICE: VoiceBuffer<VoiceQueue> = VoiceBuffer::new();
 
 fn clear_voice(generation: u32) {
-    VOICE.lock(|voice| {
-        let mut voice = voice.borrow_mut();
+    VOICE.with(|voice| {
         if voice.generation == generation {
             voice.samples.clear();
         }
@@ -139,8 +134,7 @@ pub async fn audio_task() {
         }
 
         let mut pcm = [0; SAMPLES];
-        VOICE.lock(|voice| {
-            let mut voice = voice.borrow_mut();
+        VOICE.with(|voice| {
             if voice.generation != command || voice.samples.len() < SAMPLES {
                 primed = false;
                 return;
@@ -173,24 +167,46 @@ fn report(command: u32, kind: DecoderKind, text: heapless::String<96>) {
     });
 }
 
+#[inline(never)]
 pub fn receive(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind) {
+    VOICE.publish(
+        memory,
+        VoiceQueue {
+            generation: command,
+            samples: heapless::Deque::new(),
+        },
+        |arena| receive_voice(arena, command, kind),
+    );
+}
+
+struct Scratch {
+    modem: Buffers,
+    pcm: [i16; 3072],
+}
+
+#[inline(never)]
+fn receive_voice(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind) {
     let mode = if kind == DecoderKind::FreeDv700d {
         Mode::Dv700d
     } else {
         Mode::Dv1600
     };
-    let _arena = Arena::open(memory);
+    const {
+        assert!(align_of::<Scratch>() <= align_of::<u64>());
+    }
+    let (storage, heap) = memory.split_at_mut(size_of::<Scratch>().div_ceil(size_of::<u64>()));
+    // SAFETY: Scratch contains only i16 arrays, so zero initializes every field.
+    // The aligned, exclusive session loan outlives both the modem and output.
+    let scratch = unsafe {
+        let ptr = storage.as_mut_ptr().cast::<Scratch>();
+        ptr.write_bytes(0, 1);
+        &mut *ptr
+    };
+    let _arena = Arena::open(heap);
     let mut decoder = None;
     let mut tracker = StreamTracker::default();
-    let mut pending = heapless::Vec::<i16, 3072>::new();
     let mut previous = heapless::String::<96>::new();
     let _ = crate::DECODER_RESULTS.try_send(DecoderResult::placeholder(command, kind));
-    VOICE.lock(|voice| {
-        let mut voice = voice.borrow_mut();
-        voice.generation = command;
-        voice.samples.clear();
-    });
-
     while command == crate::DECODER_COMMAND.load(Ordering::Acquire) {
         let Ok(block) = crate::DECODER_AUDIO.try_receive() else {
             cortex_m::asm::wfe();
@@ -204,7 +220,6 @@ pub fn receive(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind)
             block.sample_rate == BLOCK_RATE && matches!(block.mode, RxMode::Usb | RxMode::Lsb);
         if !seamless {
             decoder = None;
-            pending.clear();
             clear_voice(command);
         }
         if !supported {
@@ -232,10 +247,13 @@ pub fn receive(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind)
             break;
         };
         let mut updated = false;
-        pending.clear();
+        let mut count = 0;
         for &sample in &block.samples[..usize::from(block.len)] {
-            updated |= decoder.push(sample, |voice| {
-                let _ = pending.push(voice);
+            updated |= decoder.push(&mut scratch.modem, sample, |voice| {
+                if let Some(slot) = scratch.pcm.get_mut(count) {
+                    *slot = voice;
+                    count += 1;
+                }
             });
         }
         if command != crate::DECODER_COMMAND.load(Ordering::Acquire) {
@@ -244,9 +262,9 @@ pub fn receive(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind)
         let status = decoder.status();
         if !status.locked {
             clear_voice(command);
-        } else if !pending.is_empty() {
-            VOICE.lock(|voice| {
-                let mut voice = voice.borrow_mut();
+        } else if count != 0 {
+            let pending = &scratch.pcm[..count];
+            VOICE.with(|voice| {
                 if voice.generation == command {
                     let queue = &mut voice.samples;
                     // When sample-clock correction produces a short burst,
@@ -255,7 +273,7 @@ pub fn receive(memory: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind)
                     for _ in 0..overflow {
                         queue.pop_front();
                     }
-                    for &sample in &pending {
+                    for &sample in pending {
                         let _ = queue.push_back(sample);
                     }
                 }

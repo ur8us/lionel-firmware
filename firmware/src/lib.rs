@@ -41,6 +41,7 @@ pub mod lionel_drm_archive;
 pub mod lionel_drm_audio;
 #[cfg(feature = "drm-hf")]
 pub mod lionel_drm_mode_e;
+pub mod lionel_dpmr;
 pub mod lionel_dsp;
 #[cfg(feature = "freedv")]
 pub mod lionel_freedv;

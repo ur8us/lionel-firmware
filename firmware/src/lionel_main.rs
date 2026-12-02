@@ -16,6 +16,8 @@ mod lionel_screenshot;
 #[cfg(not(feature = "basic-receiver"))]
 mod lionel_dmr_runtime;
 #[cfg(not(feature = "basic-receiver"))]
+mod lionel_voice_buffer;
+#[cfg(not(feature = "basic-receiver"))]
 mod lionel_fm_scope;
 #[cfg(feature = "drm-hf")]
 mod lionel_drm_runtime;
@@ -484,19 +486,25 @@ static WORKSPACE_IN_USE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(any(feature = "basic-receiver", feature = "drm-hf")))]
 static WORKSPACE_FRAME_VALID: AtomicBool = AtomicBool::new(false);
 
-struct Workspace;
+struct Workspace { end: usize }
 
 impl Workspace {
     fn try_acquire() -> Option<Self> {
-        WORKSPACE_IN_USE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok().map(|_| Self)
+        Self::acquire(false)
+    }
+
+    fn acquire(drm: bool) -> Option<Self> {
+        WORKSPACE_IN_USE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        #[cfg(feature = "drm-hf")]
+        let end = lionel_drm_runtime::workspace_end(drm);
+        #[cfg(not(feature = "drm-hf"))]
+        let end = { let _ = drm; (&raw const __decoder_workspace_end).addr() };
+        Some(Self { end })
     }
 
     fn words(&mut self) -> &mut [MaybeUninit<u64>] {
         let start = &raw mut __decoder_workspace_start;
-        #[cfg(feature = "drm-hf")]
-        let start = start.wrapping_add(lionel_drm_runtime::reserved_workspace_words());
-        let end = (&raw const __decoder_workspace_end).addr();
+        let end = self.end;
         let words = (end - start.addr()) / size_of::<MaybeUninit<u64>>();
         // SAFETY: The linker reserves aligned storage below the protected
         // core-0 stack. The guard owns these bytes beyond any DRM reserve.
@@ -747,14 +755,42 @@ fn decoder_core() -> ! {
                 lionel_spectrum_runtime::receive_audio(command);
                 continue;
             }
-            let needs_workspace = kind == DecoderKind::Mt63 || kind.slot_period_us().is_some()
+            if kind == DecoderKind::Dpmr {
+                receive_dpmr(command);
+                continue;
+            }
+            let needs_workspace = matches!(kind, DecoderKind::Mt63 | DecoderKind::Dmr) || kind.slot_period_us().is_some()
                 || kind.is_freedv() || matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf);
             if !needs_workspace {
                 decode_selection(&mut [], command, kind);
                 continue;
             }
-            if let Some(mut workspace) = Workspace::try_acquire() {
-                if kind == DecoderKind::Mt63 {
+            if let Some(mut workspace) = Workspace::acquire(kind.uses_drm_iq()) {
+                #[cfg(feature = "drm-hf")]
+                if kind.uses_drm_iq() {
+                    let started = lionel_drm_runtime::with_capture(command, workspace.decoder(), |memory| {
+                        if kind == DecoderKind::DrmHf {
+                            lionel_drm_runtime::receive(command, &DECODER_COMMAND, memory);
+                        } else {
+                            lionel_drm_runtime::receive_mode_e(command, &DECODER_COMMAND, &DECODER_DROPPED, memory);
+                        }
+                    });
+                    if !started {
+                        let mut result = DecoderResult::placeholder(command, kind);
+                        result.text = String::try_from("DECODER MEMORY UNAVAILABLE").unwrap();
+                        let _ = DECODER_RESULTS.try_send(result);
+                        while command == DECODER_COMMAND.load(Ordering::Acquire) { cortex_m::asm::wfe(); }
+                    }
+                    continue;
+                }
+                #[cfg(feature = "freedv")]
+                if kind.is_freedv() {
+                    lionel_freedv_runtime::receive(workspace.decoder(), command, kind);
+                    continue;
+                }
+                if kind == DecoderKind::Dmr {
+                    lionel_dmr_runtime::receive(workspace.decoder(), command);
+                } else if kind == DecoderKind::Mt63 {
                     receive_mt63(workspace.decoder(), command);
                 } else {
                     decode_selection(workspace.decoder(), command, kind);
@@ -764,6 +800,34 @@ fn decoder_core() -> ! {
         }
         // SIO interrupts still support the flash driver's pause/resume handshake.
         cortex_m::asm::wfe();
+    }
+}
+
+#[cfg(not(feature = "basic-receiver"))]
+#[inline(never)]
+fn receive_dpmr(command: u32) {
+    use astra918_firmware::lionel_dpmr::Decoder;
+    let mut decoder = Decoder::default();
+    let mut stream = StreamTracker::default();
+    let mut previous = String::<96>::new();
+    let mut next_report = Instant::now();
+    while DECODER_COMMAND.load(Ordering::Acquire) == command {
+        if let Ok(block) = DECODER_AUDIO.try_receive() {
+            if block.generation != command { continue; }
+            if !stream.accept(&block) { decoder = Decoder::default(); }
+            if block.sample_rate == astra918_firmware::lionel_dmr::SAMPLE_RATE && block.mode == Mode::Nfm {
+                for &sample in &block.samples[..usize::from(block.len)] { decoder.push(sample); }
+            }
+        } else {
+            cortex_m::asm::wfe();
+        }
+        if Instant::now() >= next_report {
+            let text = decoder.report();
+            if text != previous && DECODER_RESULTS.try_send(DecoderResult {
+                generation: command, kind: DecoderKind::Dpmr, page: 0, page_count: 1, text: text.clone()
+            }).is_ok() { previous = text; }
+            next_report = Instant::now() + Duration::from_millis(250);
+        }
     }
 }
 
@@ -824,35 +888,15 @@ fn receive_mt63(memory: &mut [MaybeUninit<u64>], command: u32) {
 }
 
 #[cfg(not(feature = "basic-receiver"))]
+#[inline(never)]
 fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind) {
     #[cfg(not(feature = "basic-receiver"))]
     if kind == DecoderKind::FmAnalysis {
         lionel_fm_scope::receive(command);
         return;
     }
-    #[cfg(not(feature = "basic-receiver"))]
-    if kind == DecoderKind::Dmr {
-        lionel_dmr_runtime::receive(command);
-        return;
-    }
     if kind == DecoderKind::Spectrum {
         lionel_spectrum_runtime::receive(command);
-        return;
-    }
-    #[cfg(feature = "drm-hf")]
-    if kind.uses_drm_iq() {
-        match kind {
-            DecoderKind::DrmHf => lionel_drm_runtime::receive(command, &DECODER_COMMAND, workspace),
-            DecoderKind::DrmVhf => lionel_drm_runtime::receive_mode_e(
-                command, &DECODER_COMMAND, &DECODER_DROPPED, workspace,
-            ),
-            _ => unreachable!(),
-        }
-        return;
-    }
-    #[cfg(feature = "freedv")]
-    if kind.is_freedv() {
-        lionel_freedv_runtime::receive(workspace, command, kind);
         return;
     }
     let mut announcement_pending = true;
@@ -3329,7 +3373,7 @@ async fn engine_task(mut capture: capture::Capture) {
                             let ft_sideband = matches!(kind, Some(DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2))
                                 && matches!(settings.mode, Mode::Usb | Mode::Lsb);
                             let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
-                            let dmr = kind == Some(DecoderKind::Dmr) && settings.mode == Mode::Nfm;
+                            let digital_fm = matches!(kind, Some(DecoderKind::Dmr | DecoderKind::Dpmr)) && settings.mode == Mode::Nfm;
                             let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
                             if fm_analysis && settings.mode == Mode::Wfm {
                                 lionel_fm_scope::capture_rf(generation, &block);
@@ -3374,7 +3418,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                         let message = AudioBlock {
                                             generation,
                                             sample_index: audio_index,
-                                            sample_rate: if dmr {
+                                            sample_rate: if digital_fm {
                                                 astra918_firmware::lionel_dmr::SAMPLE_RATE
                                             } else if settings.mode == Mode::Wfm {
                                                 240_000
@@ -3398,7 +3442,7 @@ async fn engine_task(mut capture: capture::Capture) {
                                     }
                                 };
                                 let mut phases = [0i16; BATCH.div_ceil(2)];
-                                if dmr {
+                                if digital_fm {
                                     for (i, q) in block {
                                         let i_scaled = i32::from(i) >> 8;
                                         let q_scaled = i32::from(q) >> 8;

@@ -5,11 +5,11 @@ use astra918_firmware::{
     lionel_dmr_voice::{FRAME_SAMPLES, Voice},
 };
 use core::{
-    cell::RefCell,
+    mem::MaybeUninit,
     fmt::Write,
     sync::atomic::{AtomicU32, Ordering},
 };
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use crate::lionel_voice_buffer::VoiceBuffer;
 use embassy_time::{Duration, Instant, Ticker};
 
 struct Audio {
@@ -17,11 +17,7 @@ struct Audio {
     slot: u8,
     samples: heapless::Deque<i16, 1440>,
 }
-static PCM: Mutex<CriticalSectionRawMutex, RefCell<Audio>> = Mutex::new(RefCell::new(Audio {
-    generation: 0,
-    slot: 0,
-    samples: heapless::Deque::new(),
-}));
+static PCM: VoiceBuffer<Audio> = VoiceBuffer::new();
 #[unsafe(no_mangle)]
 static DMR_BURSTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 #[unsafe(no_mangle)]
@@ -63,8 +59,7 @@ pub async fn audio_task() {
             continue;
         }
         let mut out = [0_i16; CHUNK];
-        PCM.lock(|data| {
-            let mut audio = data.borrow_mut();
+        PCM.with(|audio| {
             if audio.generation != generation || audio.slot != slot || audio.samples.len() < CHUNK {
                 primed = false;
                 return;
@@ -84,7 +79,13 @@ pub async fn audio_task() {
     }
 }
 
-pub fn receive(generation: u32) {
+#[inline(never)]
+pub fn receive(memory: &mut [MaybeUninit<u64>], generation: u32) {
+    PCM.publish(memory, Audio { generation, slot: 0, samples: heapless::Deque::new() },
+        |_| receive_slot(generation));
+}
+
+fn receive_slot(generation: u32) {
     let mut decoder = Decoder::default();
     let mut synthesis = Voice::default();
     let mut stream = StreamTracker::default();
@@ -109,8 +110,7 @@ pub fn receive(generation: u32) {
             slot = selection;
             synthesis.reset();
             voice_link = None;
-            PCM.lock(|data| {
-                let mut audio = data.borrow_mut();
+            PCM.with(|audio| {
                 audio.generation = generation;
                 audio.slot = slot;
                 audio.samples.clear();
@@ -164,7 +164,7 @@ pub fn receive(generation: u32) {
                 }
                 if burst.info.activity != Activity::Voice {
                     if burst.info.activity == Activity::Protected {
-                        PCM.lock(|data| data.borrow_mut().samples.clear());
+                        PCM.with(|audio| audio.samples.clear());
                     }
                     if voice_link.is_some() || burst.info.activity == Activity::End {
                         synthesis.reset();
@@ -195,8 +195,7 @@ pub fn receive(generation: u32) {
                         .max()
                         .unwrap_or(0);
                     DMR_AUDIO_PEAK.fetch_max(peak, Ordering::Relaxed);
-                    PCM.lock(|data| {
-                        let mut audio = data.borrow_mut();
+                    PCM.with(|audio| {
                         if audio.samples.len() + pcm.len() > audio.samples.capacity() {
                             for _ in 0..pcm.len() {
                                 audio.samples.pop_front();

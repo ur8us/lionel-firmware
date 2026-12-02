@@ -964,3 +964,33 @@ fn timed_decoder_headers_show_the_slot_count_in_both_orientations() {
         }
     }
 }
+
+#[test]
+fn digital_voice_decoder_menu_selects_modes_and_preserves_tuning() {
+    use astra918_firmware::lionel_decoder::{station_receiver_settings, restore_station_settings, DecoderKind};
+    let mut panel = Panel::default();
+    let mut receiver = Receiver::default();
+    panel.screen = Screen::DecodersExtra;
+    tap(&mut panel, &mut receiver, 200, 125);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Dpmr));
+    let original = receiver.applied();
+    let fm = station_receiver_settings(original, DecoderKind::Dpmr).unwrap();
+    assert_eq!((fm.mode, fm.rf_input, fm.frequency), (Mode::Nfm, original.rf_input, original.frequency));
+    assert_eq!(restore_station_settings(fm, original), original);
+    tap(&mut panel, &mut receiver, 50, 130);
+    assert_eq!(panel.screen, Screen::DecodersExtra);
+    tap(&mut panel, &mut receiver, 550, 40);
+    if cfg!(feature = "freedv") {
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::FreeDv700d));
+        for kind in [DecoderKind::FreeDv1600, DecoderKind::FreeDv700d] {
+            tap(&mut panel, &mut receiver, 550, 40);
+            assert_eq!(panel.active_decoder(), Some(kind));
+        }
+        let ssb = station_receiver_settings(fm, DecoderKind::FreeDv700d).unwrap();
+        assert_eq!((ssb.mode, ssb.rf_input, ssb.frequency), (Mode::Usb, fm.rf_input, fm.frequency));
+        assert!(station_receiver_settings(astra918_firmware::lionel::Settings { mode: Mode::Lsb, ..fm },
+            DecoderKind::FreeDv1600).is_none());
+        tap(&mut panel, &mut receiver, 50, 130);
+    }
+    assert_eq!(panel.screen, Screen::DecodersExtra);
+}
