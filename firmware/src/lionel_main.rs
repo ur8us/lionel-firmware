@@ -724,7 +724,7 @@ impl TimedDecoder<'_> {
         match self {
             Self::Ft(_) => unreachable!("FT decoders publish incrementally"),
             Self::Wspr(decoder) => messages.extend(decoder.decode(active)),
-            Self::Fst4w(decoder) => messages.extend(decoder.decode(active)),
+            Self::Fst4w(_) => unreachable!("FST4W search runs incrementally"),
             Self::Js8(decoder) => messages.extend(decoder.messages(slot, active)),
         }
     }
@@ -968,6 +968,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
     let mut ft_pending = false;
+    let mut fst_search_slot = None;
     let mut ft_search_started = Instant::now();
     let mut ft_deep_until_us = 0;
     let mut completed_slot = None;
@@ -987,6 +988,13 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 .is_err();
         }
         if let DecoderSession::Timed(timed) = &mut session {
+            if let Some(slot) = fst_search_slot
+                && let TimedDecoder::Fst4w(decoder) = &mut timed.decoder
+                && decoder.poll(&mut timed.messages)
+            {
+                completed_slot = Some(slot);
+                fst_search_slot = None;
+            }
             if ft_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
                 let step_started = Instant::now();
                 let result = decoder.poll_message_with_depth(step_started.as_micros() < ft_deep_until_us);
@@ -1329,6 +1337,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             completed_slot = timed_slot;
                             ft_pending = false;
                         }
+                        fst_search_slot = None;
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
                         if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
@@ -1416,6 +1425,10 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             }
                             ft_search_started = Instant::now();
                             ft_pending = true;
+                        } else if matches!(decoder, TimedDecoder::Fst4w(_)) {
+                            timed_messages.clear();
+                            timed_result_ready = false;
+                            fst_search_slot = timed_slot;
                         } else {
                             decoder.collect_messages(
                                 timed_slot.unwrap_or(0),
@@ -1527,7 +1540,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             }
         }
-        if !ft_pending && completed_slot.is_none() {
+        if !ft_pending && fst_search_slot.is_none() && completed_slot.is_none() {
             cortex_m::asm::wfe();
         }
     }

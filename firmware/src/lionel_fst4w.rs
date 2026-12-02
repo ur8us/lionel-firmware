@@ -1,4 +1,4 @@
-//! FST4W-120 receiver. A 12 kHz stream becomes a narrow, quantized spectrogram;
+//! FST4W-120 receiver. A 12 kHz stream feeds 500 Hz and 1,500 Hz search windows;
 //! decoding starts after the slot without retaining the original audio.
 
 use core::{fmt::Write, mem::MaybeUninit};
@@ -19,10 +19,17 @@ const SYNC: [[usize; 8]; 2] = [[0, 1, 3, 2, 1, 0, 2, 3], [2, 3, 1, 0, 3, 2, 0, 1
 const CODE_BITS: usize = 240;
 const PAYLOAD_BITS: usize = 50;
 
-type Spectrum<'a> = Spectrogram<'a, ROWS, BINS, { ROWS * BINS }>;
+type Spectrum<'a, const PERIOD: usize> =
+    Spectrogram<'a, ROWS, BINS, { ROWS * BINS.div_ceil(2) }, PERIOD, { BINS.div_ceil(8) }>;
+
+struct Window<'a, const PERIOD: usize> {
+    spectrum: Spectrum<'a, PERIOD>,
+}
 
 pub struct Decoder<'a> {
-    spectrum: Spectrum<'a>,
+    standard: Window<'a, 8>,
+    low: Window<'a, 24>,
+    search: &'a mut Search,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -32,6 +39,13 @@ struct Candidate {
     score: i32,
 }
 
+#[derive(Default)]
+struct Search {
+    best: [Candidate; 24],
+    cursor: usize,
+    first_low: Option<usize>,
+}
+
 // A 120-second-mode symbol is 8,200 samples. Each spectrogram hop is
 // 2,048 input samples. Round absolute time to avoid accumulating error.
 const fn symbol_row(symbol: usize) -> usize {
@@ -39,25 +53,114 @@ const fn symbol_row(symbol: usize) -> usize {
 }
 
 impl<'a> Decoder<'a> {
-    pub const WORKSPACE_WORDS: usize = Spectrum::WORKSPACE_WORDS;
+    pub const WORKSPACE_WORDS: usize = Spectrum::<8>::WORKSPACE_WORDS
+        + Spectrum::<24>::WORKSPACE_WORDS
+        + size_of::<Search>().div_ceil(size_of::<u64>());
 
     pub fn new(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        let (standard, low) = memory.split_at_mut_checked(Spectrum::<8>::WORKSPACE_WORDS)?;
+        let (low, search) = low.split_at_mut_checked(Spectrum::<24>::WORKSPACE_WORDS)?;
+        let search = search.get_mut(..size_of::<Search>().div_ceil(size_of::<u64>()))?;
+        const { assert!(align_of::<Search>() <= align_of::<u64>()) };
+        // SAFETY: The exclusive, aligned tail holds one fully initialized search.
+        let search = unsafe {
+            let ptr = search.as_mut_ptr().cast::<Search>();
+            ptr.write(Search::default());
+            &mut *ptr
+        };
         Some(Self {
-            spectrum: Spectrum::new(memory)?,
+            search,
+            standard: Window {
+                spectrum: Spectrum::new(standard)?,
+            },
+            low: Window {
+                spectrum: Spectrum::new(low)?,
+            },
         })
     }
 
     pub fn reset(&mut self) {
-        self.spectrum.reset();
+        self.standard.spectrum.reset();
+        self.low.spectrum.reset();
+        *self.search = Search::default();
     }
 
     pub fn push(&mut self, sample: i16) -> bool {
-        self.spectrum.push(sample)
+        let standard_complete = self.standard.spectrum.push(sample);
+        self.low.spectrum.push(sample) && standard_complete
+    }
+
+    pub fn decode(&mut self, mut active: impl FnMut() -> bool) -> heapless::Vec<Message, 16> {
+        let mut messages = heapless::Vec::new();
+        *self.search = Search::default();
+        while active() && !self.poll(&mut messages) {}
+        messages
+    }
+
+    /// Do a bounded amount of work so core 1 can drain the live audio queue.
+    pub fn poll<const N: usize>(&mut self, messages: &mut heapless::Vec<Message, N>) -> bool {
+        if let Some(first_low) = self.search.first_low {
+            if !self.low.search_step(self.search, messages) {
+                return false;
+            }
+            self.reject_images(first_low, messages);
+            true
+        } else {
+            if self.standard.search_step(self.search, messages) {
+                *self.search = Search {
+                    first_low: Some(messages.len()),
+                    ..Search::default()
+                };
+            }
+            false
+        }
+    }
+
+    fn reject_images<const N: usize>(
+        &self,
+        first_low: usize,
+        messages: &mut heapless::Vec<Message, N>,
+    ) {
+        // A very strong signal may survive the stopband and appear again an
+        // integer multiple of the decimated rate away. Compare absolute powers
+        // only for identical payloads at that exact image frequency.
+        let mut reject = [false; N];
+        for i in 0..first_low {
+            for j in first_low..messages.len() {
+                let high = &messages[i];
+                let low = &messages[j];
+                let offset = high.audio_hz.abs_diff(low.audio_hz) % RATE as u16;
+                if high.text != low.text || offset.min(RATE as u16 - offset) > 2 {
+                    continue;
+                }
+                let a = self.standard.power(high.audio_hz);
+                let b = self.low.power(low.audio_hz);
+                if a > 1_000.0 * b {
+                    reject[j] = true;
+                } else if b > 1_000.0 * a {
+                    reject[i] = true;
+                }
+            }
+        }
+        for i in (0..messages.len()).rev() {
+            if reject[i] {
+                messages.remove(i);
+            }
+        }
+    }
+}
+
+impl<const PERIOD: usize> Window<'_, PERIOD> {
+    fn power(&self, audio_hz: u16) -> f32 {
+        let offset = f32::from(audio_hz) - 12_000.0 / PERIOD as f32;
+        let bin = (BINS / 2) as f32 + offset * FFT as f32 / RATE;
+        self.spectrum
+            .tone_power((bin + 0.5).clamp(0.0, (BINS - 7) as f32) as usize)
     }
 
     fn levels(&self, start: usize, base: usize, symbol: usize) -> [i32; 4] {
         let row = start + symbol_row(symbol);
-        core::array::from_fn(|tone| self.spectrum.level(row, base + 2 * tone))
+        self.spectrum.four_tone_levels(row, base)
     }
 
     fn sync_score(&self, row: usize, bin: usize) -> i32 {
@@ -71,63 +174,68 @@ impl<'a> Decoder<'a> {
         score
     }
 
-    pub fn decode(&self, mut active: impl FnMut() -> bool) -> heapless::Vec<Message, 16> {
-        let mut messages = heapless::Vec::new();
-        if !self.spectrum.complete() {
-            return messages;
-        }
+    fn search_step<const N: usize>(
+        &self,
+        search: &mut Search,
+        messages: &mut heapless::Vec<Message, N>,
+    ) -> bool {
         const LAST_ROW: usize = ROWS - 1 - symbol_row(FRAME_SYMBOLS - 1);
-        let mut candidates = [Candidate::default(); BINS - 6];
-        for (bin, candidate) in candidates.iter_mut().enumerate() {
-            if !active() {
-                return messages;
-            }
-            *candidate = (0..=LAST_ROW)
-                .map(|row| Candidate {
-                    bin,
-                    row,
-                    score: self.sync_score(row, bin),
-                })
-                .max_by_key(|c| c.score)
-                .unwrap();
+        const BIN_COUNT: usize = BINS - 6;
+        if !self.spectrum.complete() || messages.len() >= 16 || messages.is_full() {
+            return true;
         }
-        candidates.sort_unstable_by_key(|c| core::cmp::Reverse(c.score));
 
-        for (i, candidate) in candidates.iter().take(24).enumerate() {
-            if !active() || candidate.score < 300 || messages.is_full() {
-                break;
-            }
-            if candidates[..i]
-                .iter()
-                .any(|other| other.bin.abs_diff(candidate.bin) <= 1)
-            {
-                continue;
-            }
-            // At a bin boundary, the strongest sync bin or timing row can
-            // differ from the one that gives the most reliable code bits.
-            let mut message = None;
-            for (bin_delta, row_delta) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
-                if !active() {
-                    return messages;
-                }
-                let bin = candidate.bin.saturating_add_signed(bin_delta).min(BINS - 7);
-                let row = candidate.row.saturating_add_signed(row_delta).min(LAST_ROW);
-                message = self.decode_candidate(row, bin);
-                if message.is_some() {
-                    break;
+        if search.cursor < BIN_COUNT {
+            let end = (search.cursor + 8).min(BIN_COUNT);
+            for bin in search.cursor..end {
+                let peak = (0..=LAST_ROW)
+                    .map(|row| Candidate {
+                        bin,
+                        row,
+                        score: self.sync_score(row, bin),
+                    })
+                    .max_by_key(|candidate| candidate.score)
+                    .unwrap();
+                let pos = search
+                    .best
+                    .partition_point(|other| other.score >= peak.score);
+                if pos < search.best.len() {
+                    search.best[pos..].rotate_right(1);
+                    search.best[pos] = peak;
                 }
             }
-            if let Some(message) = message {
-                let duplicate = messages.iter().any(|previous: &Message| {
-                    previous.audio_hz.abs_diff(message.audio_hz) <= 3
-                        && previous.text == message.text
-                });
-                if !duplicate {
+            search.cursor = end;
+            return false;
+        }
+
+        let i = search.cursor - BIN_COUNT;
+        let Some(&candidate) = search.best.get(i) else {
+            return true;
+        };
+        if candidate.score < 300 {
+            return true;
+        }
+        search.cursor += 1;
+        if search.best[..i]
+            .iter()
+            .any(|other| other.bin.abs_diff(candidate.bin) <= 1)
+        {
+            return false;
+        }
+        // A neighboring sync row or frequency bin can produce more reliable code bits.
+        for (bin_delta, row_delta) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let bin = candidate.bin.saturating_add_signed(bin_delta).min(BINS - 7);
+            let row = candidate.row.saturating_add_signed(row_delta).min(LAST_ROW);
+            if let Some(message) = self.decode_candidate(row, bin) {
+                if !messages.iter().any(|other| {
+                    other.audio_hz.abs_diff(message.audio_hz) <= 3 && other.text == message.text
+                }) {
                     let _ = messages.push(message);
                 }
+                break;
             }
         }
-        messages
+        false
     }
 
     fn decode_candidate(&self, row: usize, bin: usize) -> Option<Message> {
@@ -139,7 +247,8 @@ impl<'a> Decoder<'a> {
             pair[1] = (a.max(d) - b.max(c)) as i16;
         }
         let payload = decode_bits(metrics)?;
-        let audio_hz = 1500.0 + (bin as f32 - (BINS / 2) as f32) * RATE / FFT as f32;
+        let audio_hz =
+            12_000.0 / PERIOD as f32 + (bin as f32 - (BINS / 2) as f32) * RATE / FFT as f32;
         Some(Message {
             text: unpack(payload)?,
             audio_hz: (audio_hz + 0.5) as u16,
@@ -287,7 +396,7 @@ mod tests {
     fn reference_and_empty_slots() {
         let mut memory = std::vec![MaybeUninit::uninit(); Decoder::WORKSPACE_WORDS];
         let mut decoder = Decoder::new(&mut memory).unwrap();
-        for amplitude in [420.0, 0.0] {
+        for (base, amplitude) in [(1542.4, 420.0), (508.2, 420.0), (1542.4, 0.0)] {
             decoder.reset();
             let mut phase = 0.0f64;
             let mut rng = 7u32;
@@ -296,7 +405,7 @@ mod tests {
                     .checked_sub(28_440usize)
                     .and_then(|index| REFERENCE.get(index / 8200));
                 let signal = tone.map_or(0.0, |&tone| {
-                    let hz = 1542.4 + f64::from(tone - b'0') * 12_000.0 / 8200.0;
+                    let hz = base + f64::from(tone - b'0') * 12_000.0 / 8200.0;
                     phase += core::f64::consts::TAU * hz / 12_000.0;
                     phase %= core::f64::consts::TAU;
                     libm::sin(phase) * amplitude
@@ -311,11 +420,12 @@ mod tests {
             if amplitude == 0.0 {
                 assert!(messages.is_empty());
             } else {
+                assert_eq!(messages.len(), 1, "{messages:?}");
                 assert!(
                     messages
                         .iter()
                         .any(|message| message.text == "K1ABC FN42 30DBM"
-                            && message.audio_hz.abs_diff(1542) <= 1),
+                            && message.audio_hz.abs_diff(base as u16) <= 1),
                     "{messages:?}",
                 );
             }

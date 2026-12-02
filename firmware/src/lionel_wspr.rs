@@ -182,43 +182,65 @@ struct Candidate {
     sync: i32,
 }
 
-struct Workspace<const CELLS: usize> {
+struct Workspace<const CELLS: usize, const MIX_PERIOD: usize, const POWER_GROUPS: usize> {
     spectrum: [u8; CELLS],
-    mix: [Iq; 8],
+    power_by_group: [f32; POWER_GROUPS],
+    mix: [Iq; MIX_PERIOD],
+    image_delay: [Iq; 12],
     twiddle: [Iq; FFT / 2],
     filter: [Iq; 2 * LOWPASS.len() - 1],
     symbol: [Iq; SYMBOL_SAMPLES],
     transform: [Iq; FFT],
 }
 
-pub(crate) struct Spectrogram<'a, const ROWS: usize, const BINS: usize, const CELLS: usize> {
-    workspace: &'a mut Workspace<CELLS>,
+pub(crate) struct Spectrogram<
+    'a,
+    const ROWS: usize,
+    const BINS: usize,
+    const CELLS: usize,
+    const MIX_PERIOD: usize = 8,
+    const POWER_GROUPS: usize = 0,
+> {
+    workspace: &'a mut Workspace<CELLS, MIX_PERIOD, POWER_GROUPS>,
     input: usize,
     decimated: usize,
     rows: usize,
 }
 
-impl<'a, const ROWS: usize, const BINS: usize, const CELLS: usize>
-    Spectrogram<'a, ROWS, BINS, CELLS>
+impl<
+    'a,
+    const ROWS: usize,
+    const BINS: usize,
+    const CELLS: usize,
+    const MIX_PERIOD: usize,
+    const POWER_GROUPS: usize,
+> Spectrogram<'a, ROWS, BINS, CELLS, MIX_PERIOD, POWER_GROUPS>
 {
-    pub const WORKSPACE_WORDS: usize = size_of::<Workspace<CELLS>>().div_ceil(size_of::<u64>());
+    pub const WORKSPACE_WORDS: usize =
+        size_of::<Workspace<CELLS, MIX_PERIOD, POWER_GROUPS>>().div_ceil(size_of::<u64>());
 
     pub fn new(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
         let buffer = memory.get_mut(..Self::WORKSPACE_WORDS)?;
         const {
-            assert!(align_of::<u64>() >= align_of::<Workspace<CELLS>>());
-            assert!(CELLS == ROWS * BINS)
+            assert!(align_of::<u64>() >= align_of::<Workspace<CELLS, MIX_PERIOD, POWER_GROUPS>>());
+            assert!(MIX_PERIOD > 0);
+            assert!(
+                (CELLS == ROWS * BINS && POWER_GROUPS == 0)
+                    || (CELLS == ROWS * BINS.div_ceil(2) && POWER_GROUPS == BINS.div_ceil(8))
+            );
         };
         // SAFETY: The exclusive buffer has the size and alignment of Workspace.
         // Its arrays contain only floats and bytes, all valid after zeroing.
         // Initialize in place to keep the workspace off the core-1 stack.
         let workspace = unsafe {
-            let ptr = buffer.as_mut_ptr().cast::<Workspace<CELLS>>();
+            let ptr = buffer
+                .as_mut_ptr()
+                .cast::<Workspace<CELLS, MIX_PERIOD, POWER_GROUPS>>();
             ptr.write_bytes(0, 1);
             &mut *ptr
         };
         for (n, v) in workspace.mix.iter_mut().enumerate() {
-            *v = Iq::angle(-core::f32::consts::TAU * n as f32 / 8.0);
+            *v = Iq::angle(-core::f32::consts::TAU * n as f32 / MIX_PERIOD as f32);
         }
         for (n, v) in workspace.twiddle.iter_mut().enumerate() {
             *v = Iq::angle(-core::f32::consts::TAU * n as f32 / FFT as f32);
@@ -233,6 +255,8 @@ impl<'a, const ROWS: usize, const BINS: usize, const CELLS: usize>
 
     pub fn reset(&mut self) {
         self.workspace.filter.fill(Iq::default());
+        self.workspace.image_delay.fill(Iq::default());
+        self.workspace.power_by_group.fill(0.0);
         self.input = 0;
         self.decimated = 0;
         self.rows = 0;
@@ -245,9 +269,23 @@ impl<'a, const ROWS: usize, const BINS: usize, const CELLS: usize>
         let mixed = self.workspace.mix[self.input % self.workspace.mix.len()];
         let sample = f32::from(sample) / 32768.0;
         let pos = self.input % self.workspace.filter.len();
-        self.workspace.filter[pos] = Iq {
+        let input = Iq {
             i: sample * mixed.i,
             q: sample * mixed.q,
+        };
+        self.workspace.filter[pos] = if CELLS == ROWS * BINS {
+            input
+        } else {
+            // Double zero at ±1 kHz before decimation. A loud station in the
+            // other search window must not alias into this one at n × 375 Hz.
+            let delay = &mut self.workspace.image_delay;
+            let index = self.input % 12;
+            let six = delay[(index + 6) % 12];
+            let twelve = core::mem::replace(&mut delay[index], input);
+            Iq {
+                i: 0.25 * (input.i + 2.0 * six.i + twelve.i),
+                q: 0.25 * (input.q + 2.0 * six.q + twelve.q),
+            }
         };
         self.input += 1;
         if self.input % 32 != 0 {
@@ -302,18 +340,64 @@ impl<'a, const ROWS: usize, const BINS: usize, const CELLS: usize>
             }
         }
 
-        let row = &mut self.workspace.spectrum[self.rows * BINS..][..BINS];
-        for (bin, cell) in row.iter_mut().enumerate() {
+        let powers = |bin: usize| {
             let z = self.workspace.transform[(FFT + bin - BINS / 2) % FFT];
-            let power = (z.i * z.i + z.q * z.q).max(1e-12);
-            *cell = (160.0 + 20.0 * libm::log10f(power)).clamp(0.0, 255.0) as u8;
+            (z.i * z.i + z.q * z.q).max(1e-12)
+        };
+        let stride = CELLS / ROWS;
+        let row = &mut self.workspace.spectrum[self.rows * stride..][..stride];
+        if stride == BINS {
+            for (bin, cell) in row.iter_mut().enumerate() {
+                *cell = (160.0 + 20.0 * libm::log10f(powers(bin))).clamp(0.0, 255.0) as u8;
+            }
+        } else {
+            // The four FST4W tone metrics compare bins at offsets 0, 2, 4 and 6.
+            // Save adjacent log-power differences, so even a loud signal retains
+            // tone contrast in four bits. The absolute row level cancels out.
+            let mut last = 0i32;
+            for (bin, power) in (0..BINS).map(powers).enumerate() {
+                self.workspace.power_by_group[bin / 8] += power;
+                let level = (160.0 + 20.0 * libm::log10f(power)).clamp(0.0, 255.0) as i32;
+                let delta = level - last;
+                let code = (8 + (delta + delta.signum()) / 2).clamp(0, 15) as u8;
+                if bin & 1 == 0 {
+                    row[bin / 2] = code;
+                } else {
+                    row[bin / 2] |= code << 4;
+                }
+                last = level;
+            }
         }
         self.rows += 1;
     }
 
     pub(crate) fn level(&self, row: usize, bin: usize) -> i32 {
         debug_assert!(row < self.rows && bin < BINS);
+        debug_assert_eq!(CELLS, ROWS * BINS);
         i32::from(self.workspace.spectrum[row * BINS + bin])
+    }
+
+    pub(crate) fn four_tone_levels(&self, row: usize, base: usize) -> [i32; 4] {
+        debug_assert!(row < self.rows && base + 6 < BINS);
+        let packed = &self.workspace.spectrum[row * BINS.div_ceil(2)..];
+        let mut result = [0; 4];
+        let mut level = 0;
+        for offset in 1..=6 {
+            let bin = base + offset;
+            let code = (packed[bin / 2] >> (4 * (bin & 1))) & 15;
+            level += (i32::from(code) - 8) * 2;
+            if offset & 1 == 0 {
+                result[offset / 2] = level;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn tone_power(&self, bin: usize) -> f32 {
+        // Four tones occupy about seven adjacent bins. Include each group once.
+        self.workspace.power_by_group[bin / 8..=(bin + 6).min(BINS - 1) / 8]
+            .iter()
+            .sum()
     }
 
     pub(crate) fn complete(&self) -> bool {
