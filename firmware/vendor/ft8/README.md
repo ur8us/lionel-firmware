@@ -14,3 +14,12 @@ of a 91-bit information set. A second attempt can use the standard CQ token
 when the received bits support it. Each emitted word passes LDPC and CRC-14
 checks. The protocol and desktop decoder are described in Franke, Somerville
 and Taylor, [The FT4 and FT8 Communication Protocols](https://wsjt.sourceforge.io/FT4_FT8_QEX.pdf).
+
+FT8 Deep can subtract decoded stations and search the remaining audio up to
+three more times. It reconstructs the Gaussian-shaped transitions between
+tones and fits the amplitude and phase every half symbol. Three- and
+seven-symbol phase windows give weak candidates additional soft-bit estimates.
+On PSRAM-equipped receivers the active FT8 session can retain the 16-bit
+residual at 6 ksample/s and thirteen seconds of incoming audio history. Core 1
+stops optional work at a deadline so it can process the next slot. The
+SRAM-only layout uses four-bit waveform storage and a shorter deadline.

@@ -578,10 +578,20 @@ impl Drop for Workspace {
     }
 }
 
+const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
+const FT8_SRAM_HISTORY: usize = 54_000;
+
+// The search must yield before the history overwrites the next slot's pre-roll.
+fn ft8_search_limits(history_samples: usize) -> (u64, u32) {
+    if history_samples >= FT8_EXTENDED_HISTORY { (11_000_000, 11_400_000) }
+    else if history_samples >= FT8_SRAM_HISTORY { (3_300_000, 3_550_000) }
+    else { (1_600_000, 1_850_000) }
+}
+
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
     history: TimedHistory<'a>,
-    messages: heapless::Vec<lionel_ft8::Message, 32>,
+    messages: heapless::Vec<lionel_ft8::Message, 48>,
 }
 
 impl<'a> TimedSession<'a> {
@@ -589,15 +599,19 @@ impl<'a> TimedSession<'a> {
         memory: &'a mut [MaybeUninit<u64>],
         kind: DecoderKind,
         external_state: Option<&'a mut [MaybeUninit<u64>]>,
+        external_history: Option<&'a mut [MaybeUninit<u64>]>,
     ) -> Option<Self> {
         let mut history_words = kind.timed_history_words();
-        if kind == DecoderKind::Ft8 && external_state.is_some() {
+        if kind == DecoderKind::Ft8 && external_state.is_some() && external_history.is_none() {
             // Reserve the hot FT8 state first. A larger capture ring lets core 1
             // finish the previous slot while core 0 continues to deliver audio.
             let spare = memory.len().saturating_sub(lionel_ft8::Decoder::hot_words(lionel_ft8::FtMode::Ft8));
-            history_words = history_words.max(spare.min(54_000 / size_of::<u64>()));
+            history_words = history_words.max(spare.min(FT8_SRAM_HISTORY / size_of::<u64>()));
         }
-        let (history, state) = memory.split_at_mut_checked(history_words)?;
+        let (history, state) = match external_history {
+            Some(history) => (history, memory),
+            None => memory.split_at_mut_checked(history_words)?,
+        };
         let split = kind.ft_mode().filter(|&mode| external_state.is_some()
             && state.len() >= lionel_ft8::Decoder::hot_words(mode));
         let decoder = if let Some(mode) = split {
@@ -645,6 +659,7 @@ impl<'a> DecoderSession<'a> {
         workspace: &'a mut [MaybeUninit<u64>],
         kind: DecoderKind,
         external_state: Option<&'a mut [MaybeUninit<u64>]>,
+        external_history: Option<&'a mut [MaybeUninit<u64>]>,
     ) -> Self {
         match kind {
             DecoderKind::Dcf77 => Self::TimePulse(Default::default(), None),
@@ -658,7 +673,7 @@ impl<'a> DecoderSession<'a> {
             DecoderKind::Cw => Self::Cw(Default::default()),
             DecoderKind::Sitor => Self::Sitor(Default::default()),
             _ if kind.slot_period_us().is_some() => {
-                TimedSession::new(workspace, kind, external_state).map_or(Self::Idle, Self::Timed)
+                TimedSession::new(workspace, kind, external_state, external_history).map_or(Self::Idle, Self::Timed)
             }
             _ => Self::Idle,
         }
@@ -703,7 +718,7 @@ impl TimedDecoder<'_> {
         &mut self,
         slot: u64,
         active: impl Fn() -> bool,
-        messages: &mut heapless::Vec<lionel_ft8::Message, 32>,
+        messages: &mut heapless::Vec<lionel_ft8::Message, 48>,
     ) {
         messages.clear();
         match self {
@@ -912,20 +927,34 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     #[cfg(feature = "drm-hf")]
     let mut external = kind.timed_state_words()
         .filter(|&words| words + kind.timed_history_words() > workspace.len())
-        .map(|words| {
+        .and_then(|words| {
+            let allocate = lionel_drm_runtime::allocate_timed_workspace;
             if let Some(mode) = kind.ft_mode()
                 && workspace.len() >= kind.timed_history_words() + lionel_ft8::Decoder::hot_words(mode) {
-                lionel_ft8::Decoder::grid_words(mode)
-            } else { words }
-        })
-        .and_then(lionel_drm_runtime::allocate_timed_workspace);
+                let grid_words = lionel_ft8::Decoder::grid_words(mode);
+                allocate(grid_words).or_else(|| {
+                    // A fragmented PSRAM heap may still fit the spectrogram alone.
+                    if kind == DecoderKind::Ft8 { allocate(grid_words / 2) } else { None }
+                })
+            } else { allocate(words) }
+        });
     #[cfg(feature = "drm-hf")]
     let external_state = external.as_deref_mut();
     #[cfg(not(feature = "drm-hf"))]
     let external_state: Option<&mut [MaybeUninit<u64>]> = None;
     let external_bytes = external_state.as_ref().map_or(0, |state| size_of_val(*state));
     let workspace_bytes = size_of_val(workspace);
-    let mut session = DecoderSession::new(workspace, kind, external_state);
+    // Keep the following FT8 slot while core 1 searches the preceding one.
+    // Allocate this buffer only for FT8 and release it on decoder exit.
+    #[cfg(feature = "drm-hf")]
+    let mut extended_history = (kind == DecoderKind::Ft8)
+        .then(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>()))
+        .flatten();
+    #[cfg(feature = "drm-hf")]
+    let history = extended_history.as_deref_mut();
+    #[cfg(not(feature = "drm-hf"))]
+    let history = None;
+    let mut session = DecoderSession::new(workspace, kind, external_state, history);
     if kind.slot_period_us().is_some() {
         defmt::info!(
             "timed decoder {} ready={} workspace={} PSRAM={}",
@@ -1279,9 +1308,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // Preserve one second of pre-roll when the larger ring is
                     // available. The two-second SRAM layout retains its original
                     // deadline and can pad the earliest part of the pre-roll.
-                    let ft8_extension = if timed_history.len() >= 54_000 { 1_700_000 } else { 0 };
                     let grace_us = match kind {
-                        DecoderKind::Ft8 => 1_850_000 + ft8_extension,
+                        DecoderKind::Ft8 => ft8_search_limits(timed_history.len()).1,
                         DecoderKind::Ft2 => 1_000_000,
                         _ => 0,
                     };
@@ -1382,8 +1410,9 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             ft_deep_until_us = 0;
                             if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep))
                                 && let Some((_, phase_us)) = slot {
-                                let deadline = if timed_history.len() >= 54_000 { 3_300_000 } else { 1_600_000 };
-                                ft_deep_until_us = block.capture_read_us + (period_us - u64::from(phase_us)) + deadline;
+                                let deadline = ft8_search_limits(timed_history.len()).0;
+                                ft_deep_until_us = (block.capture_read_us + (period_us - u64::from(phase_us)) + deadline)
+                                    .min(Instant::now().as_micros() + 11_750_000);
                             }
                             ft_search_started = Instant::now();
                             ft_pending = true;

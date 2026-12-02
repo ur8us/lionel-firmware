@@ -18,11 +18,13 @@
 #define OTHER_WATERFALL_BYTES (MAX_BLOCKS * 144 * 4)
 #define FTX_SYNC_PEAKS 192
 #define DECODE_CANDIDATES 64
-#define FT8_MESSAGES 32
+#define FT8_MESSAGES 48
+#define OTHER_MESSAGES 32
+#define FT8_RESIDUAL_PASSES 3
 #define DEEP_CANDIDATES 40
 
 typedef enum {
-    RETRY_IDLE, RETRY_WHITEN, RETRY_PREPARE, RETRY_ONE, RETRY_TWO, RETRY_THREE, RETRY_PHASE, RETRY_CALLS
+    RETRY_IDLE, RETRY_WHITEN, RETRY_PREPARE, RETRY_ONE, RETRY_TWO, RETRY_THREE, RETRY_PHASE, RETRY_WINDOW3, RETRY_WINDOW7, RETRY_CALLS
 } ft8_retry_t;
 
 typedef struct {
@@ -56,7 +58,8 @@ typedef struct {
     int fft_size, symbol_samples;
     int search_slice;
     ft8_retry_t retry;
-    bool ft4, js8, prepared, deep_pass, capture_deep;
+    unsigned deep_pass;
+    bool ft4, js8, prepared, capture_deep;
     int unpacked, suppressed, rebuilt;
     unsigned deep_messages, assisted_messages, call_index, call_targets;
     ft8_call_history_t calls;
@@ -64,7 +67,7 @@ typedef struct {
     ftx_message_t decoded[FT8_MESSAGES];
     ftx_waterfall_t wf;
     float amplitude[256];
-    uint8_t *waterfall, *pcm_nibbles;
+    uint8_t *waterfall, *pcm_nibbles, *residual_pcm;
     uint8_t storage[];
 } lionel_ft8_t;
 
@@ -83,7 +86,7 @@ size_t lionel_ft_grid_bytes(int mode)
 {
     if (mode == 3) return FT2_BLOCKS * 72 * 4;
     if (mode == 1) return OTHER_WATERFALL_BYTES;
-    return FT8_WATERFALL_BYTES;
+    return mode == 0 ? 2 * FT8_WATERFALL_BYTES : FT8_WATERFALL_BYTES;
 }
 
 size_t lionel_ft_hot_bytes(int mode)
@@ -133,7 +136,7 @@ void lionel_ft8_reset(lionel_ft8_t *decoder)
     decoder->next_candidate = decoder->decoded_count = decoder->search_slice = 0;
     decoder->retry = RETRY_IDLE;
     decoder->prepared = false;
-    decoder->deep_pass = false;
+    decoder->deep_pass = 0;
     decoder->unpacked = decoder->suppressed = decoder->rebuilt = 0;
     decoder->deep_messages = decoder->assisted_messages = 0;
     decoder->call_index = decoder->call_targets = 0;
@@ -156,6 +159,7 @@ static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t 
     lionel_ft8_t *decoder = memory;
     decoder->calls = (ft8_call_history_t){0};
     decoder->waterfall = grid ? grid : decoder->storage;
+    decoder->residual_pcm = NULL;
     decoder->pcm_nibbles = grid && mode == 0 ? decoder->storage : NULL;
     decoder->ft4 = mode == 1 || mode == 3;
     decoder->js8 = mode == 2;
@@ -195,12 +199,16 @@ lionel_ft8_t *lionel_ft8_init(void *memory, size_t bytes, int mode)
 }
 
 // On PSRAM-equipped boards DRM reserves part of the linker arena. Keep the
-// FFT, hypotheses and packed audio in the remaining SRAM. Only the large
-// spectrogram is allocated externally and only for this FT8 session.
+// FFT, hypotheses and packed audio in the remaining SRAM. The external
+// grid can also hold the full-resolution residual during the FT8 session.
 lionel_ft8_t *lionel_ft8_init_split(void *memory, size_t bytes, void *grid, size_t grid_bytes, int mode)
 {
-    if ((mode != 0 && mode != 1 && mode != 3) || !grid || grid_bytes < lionel_ft_grid_bytes(mode)) return NULL;
-    return init_decoder(memory, bytes, mode, grid);
+    size_t minimum = mode == 0 ? FT8_WATERFALL_BYTES : lionel_ft_grid_bytes(mode);
+    if ((mode != 0 && mode != 1 && mode != 3) || !grid || grid_bytes < minimum) return NULL;
+    lionel_ft8_t *decoder = init_decoder(memory, bytes, mode, grid);
+    if (decoder && mode == 0 && grid_bytes >= 2 * FT8_WATERFALL_BYTES)
+        decoder->residual_pcm = (uint8_t *)grid + FT8_WATERFALL_BYTES;
+    return decoder;
 }
 
 static void ft8_store_row(lionel_ft8_t *decoder, uint8_t *destination, unsigned hop)
@@ -237,8 +245,8 @@ static void ft8_store_row(lionel_ft8_t *decoder, uint8_t *destination, unsigned 
     }
     if (decoder->capture_deep) {
         // Each half symbol has 480 real samples and 960 magnitude cells.
-        // A block-floating four-bit recording shares the two low bits of
-        // each cell. The remaining six bits cover 126 dB in 2 dB steps.
+        // The SRAM-only layout stores four-bit audio in the low two bits
+        // of each pair of cells. Split storage keeps half-dB grid precision.
         int peak = 1;
         for (int i = 0; i < symbol / 2; ++i) {
             int x = decoder->samples[i];
@@ -248,14 +256,17 @@ static void ft8_store_row(lionel_ft8_t *decoder, uint8_t *destination, unsigned 
                 peak = -x;
         }
 
+        if (decoder->residual_pcm && !decoder->deep_pass)
+            memcpy(decoder->residual_pcm + hop * 2 * NBINS, decoder->samples, 2 * NBINS);
         decoder->capture.ft8.pcm_scale[hop] = peak;
         uint8_t *packed = decoder->pcm_nibbles ? decoder->pcm_nibbles + hop * (NBINS / 2) : NULL;
         int gain = (7 << 16) / peak;
         for (int i = 0; i < symbol / 2; ++i) {
             unsigned q = 8 + ((decoder->samples[i] * gain + 32768) >> 16);
-            row[2 * i] = (row[2 * i] & ~3) | (q & 3);
-            row[2 * i + 1] = (row[2 * i + 1] & ~3) | (q >> 2);
-            if (packed) {
+            if (!packed) {
+                row[2 * i] = (row[2 * i] & ~3) | (q & 3);
+                row[2 * i + 1] = (row[2 * i + 1] & ~3) | (q >> 2);
+            } else {
                 if (i & 1) packed[i / 2] |= q << 4;
                 else packed[i / 2] = q;
             }
@@ -328,6 +339,7 @@ int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
     decoder->phase = rows % decoder->wf.time_osr;
     decoder->used = samples - rows * hop;
     memset(decoder->waterfall, 0, rows * decoder->wf.num_bins * decoder->wf.freq_osr);
+    if (decoder->residual_pcm) memset(decoder->residual_pcm, 0, rows * 2 * NBINS);
     if (decoder->pcm_nibbles) memset(decoder->pcm_nibbles, 0x88, rows * (NBINS / 2));
     if (decoder->four_audio) {
         memset(decoder->four_scales, 0, rows * sizeof(uint16_t));
@@ -445,18 +457,19 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
     allow_deep = allow_deep && decoder->capture_deep;
     if (decoder->deep_pass && !allow_deep)
         return 0;
-    // After the ordinary pass the same bytes become linear PCM, then a
-    // residual spectrogram. Each poll subtracts one verified signal or
-    // reconstructs one overlapping FFT row, yielding to incoming audio.
+    // Each pass removes only newly decoded signals. With a separate PCM
+    // buffer the residual stays at 16 bits across all passes. The compact
+    // fallback reconstructs it from the previous pass before subtraction.
     if (decoder->deep_pass && !decoder->prepared) {
-        if (decoder->unpacked < 2 * decoder->wf.num_blocks) {
+        uint8_t *audio = decoder->residual_pcm ? decoder->residual_pcm : decoder->waterfall;
+        if (!decoder->residual_pcm && decoder->unpacked < 2 * decoder->wf.num_blocks) {
             for (int i = 0; i < 4 && decoder->unpacked < 2 * decoder->wf.num_blocks; ++i)
                 unpack_ft8_hop(decoder, decoder->unpacked++);
             return -1;
         }
         if (decoder->suppressed < decoder->decoded_count) {
             int station = decoder->suppressed++;
-            ft8_subtract(decoder->waterfall, NBINS * 2 * decoder->wf.num_blocks,
+            ft8_subtract(audio, NBINS * 2 * decoder->wf.num_blocks,
                          &decoder->capture.ft8.peaks[station], decoder->capture.ft8.words[station]);
             return -1;
         }
@@ -465,7 +478,7 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
             uint8_t *row = decoder->waterfall + 2 * NBINS * h;
             const size_t hop_bytes = NBINS * sizeof(int16_t);
             size_t n = h + 1 < 2 * decoder->wf.num_blocks ? 2 * hop_bytes : hop_bytes;
-            memcpy(decoder->samples, row, n);
+            memcpy(decoder->samples, audio + h * hop_bytes, n);
             if (n == hop_bytes)
                 memset(decoder->samples + NBINS, 0, hop_bytes);
             ft8_store_row(decoder, row, h);
@@ -483,7 +496,8 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         return -1;
     bool targeted = retry == RETRY_IDLE && allow_deep && !decoder->deep_pass && decoder->next_candidate >= decoder->candidates_count &&
                     decoder->call_index < decoder->calls.count && decoder->call_targets < 20;
-    if ((retry != RETRY_IDLE || targeted || decoder->next_candidate < decoder->candidates_count) && decoder->decoded_count < FT8_MESSAGES) {
+    int message_limit = decoder->wf.protocol == FTX_PROTOCOL_FT8 ? FT8_MESSAGES : OTHER_MESSAGES;
+    if ((retry != RETRY_IDLE || targeted || decoder->next_candidate < decoder->candidates_count) && decoder->decoded_count < message_limit) {
         ftx_candidate_t *candidate;
         if (retry != RETRY_IDLE) {
             candidate = &decoder->candidates[decoder->next_candidate - 1];
@@ -556,7 +570,7 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         if (ftx_message_decode(&message, 0, out, &offsets) != FTX_MESSAGE_RC_OK) {
             return -1;
         }
-        if (decoder->wf.protocol == FTX_PROTOCOL_FT8 && !decoder->deep_pass) {
+        if (decoder->wf.protocol == FTX_PROTOCOL_FT8) {
             decoder->capture.ft8.peaks[decoder->decoded_count] = *candidate;
             memcpy(decoder->capture.ft8.words[decoder->decoded_count], status.codeword, sizeof(status.codeword));
         }
@@ -571,9 +585,10 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
-    if (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && !decoder->deep_pass &&
-        decoder->decoded_count > 0 && decoder->decoded_count < FT8_MESSAGES) {
-        decoder->deep_pass = true;
+    if (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && decoder->deep_pass < FT8_RESIDUAL_PASSES &&
+        decoder->decoded_count > decoder->suppressed && decoder->decoded_count < FT8_MESSAGES) {
+        ++decoder->deep_pass;
+        decoder->unpacked = decoder->rebuilt = 0;
         decoder->prepared = false;
         decoder->search_slice = decoder->next_candidate = decoder->candidates_count = 0;
         return -1;

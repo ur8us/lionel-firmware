@@ -259,6 +259,29 @@ mod tests {
         }
     }
     #[test]
+    fn split_ft8_accepts_a_compact_grid_and_clears_the_residual_on_partial_entry() {
+        let mode = FtMode::Ft8;
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(mode)];
+        let full = Decoder::grid_words(mode);
+        let minimum = full / 2;
+        let mut grid = vec![MaybeUninit::new(u64::MAX); full];
+        assert!(Decoder::split(mode, &mut hot, &mut grid[..minimum - 1]).is_none());
+        for words in [minimum, full] {
+            grid.fill(MaybeUninit::new(u64::MAX));
+            let mut decoder = Decoder::split(mode, &mut hot, &mut grid[..words]).unwrap();
+            assert!(decoder.start_after_silence(12_001));
+            for _ in 0..192_000 {
+                if decoder.push(0) { break; }
+            }
+            assert!(decoder.next_message().is_none());
+            if words == full {
+                // Every residual sample was either padded or supplied as silence.
+                assert!(grid[minimum..].iter().all(|word| unsafe { word.assume_init() } == 0));
+            }
+        }
+    }
+
+    #[test]
     fn recovers_weaker_station_with_receiver_preroll() {
         let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
         // This fixture has extra RIFF metadata. Locate its PCM chunk.
