@@ -560,6 +560,12 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
 
         // Additional hypotheses can occasionally yield a CRC-valid codeword
         // on noise. Confirm marginal matches against the received phase.
+        // A type-4 nonstandard call can contain eleven arbitrary letters and
+        // digits plus an unresolved hash. For a coherent-only recovery, require
+        // soft evidence in every quarter of the transmitted codeword.
+        if (coherent && ftx_message_get_i3(&message) == 4 &&
+            !ft8_broad_support(&decoder->wf, candidate, status.codeword))
+            return -1;
         int support_threshold = (coherent || decoder->deep_pass) ? 28 : 21;
         bool marginal_phase = status.phase_tracked && !ft8_broad_support(&decoder->wf, candidate, status.codeword);
         if (decoder->capture_deep && (assisted || marginal_phase || candidate->score < support_threshold) &&
