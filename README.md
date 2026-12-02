@@ -97,7 +97,17 @@ In Deep mode, Lionel remembers independently decoded calls and their audio frequ
 
 The FT8 history shows the message on the left and its estimated SNR in dB on the right, referenced to 2.5 kHz. CQ, RR73 and other replies have distinct colors. The number at the right of the heading shows the most recent nonempty slot and is hidden whenever the FT8 list is empty. The desktop replay example accepts 16-second PCM files containing one second of pre-roll and a full UTC slot. [Replay example](host/examples/ft8_slot.rs)
 
-With callsign assistance and phase tracking enabled, core 1 recovered 505 messages across the same 50 archived slots, up from 449. Two additional 80 m recordings spanning 21 slots yielded 528 messages, up from 502, with 692 decoded by WSJT-X. A live 3.573 MHz run completed twelve consecutive FT8 slots with no dropped decoder blocks or late slots. Across eleven complete simultaneous slots Lionel displayed 246 messages and WSJT-X 3.0.2 Deep decoded 341 from Lionel’s USB audio. The standalone RF decoder takes its input before the listening filter. On the same stored digital audio, separate weak-signal controls produced zero false messages in 856 FT8 noise/carrier trials and 1,520 such trials each for FT4 and FT2.
+Each distinct FT8 payload counts once per UTC slot in these identical-recording replays. The original port and upstream reference application ran on the PC. The two newer Lionel versions ran on the RP2350B.
+
+| Decoder | 50 archived slots | 21 new 80 m slots |
+|---|---:|---:|
+| Original Lionel ft8_lib port (`e1de1e3`) | 163 | 166 |
+| Upstream ft8_lib reference application (`9fec6ca`) | 310 | 388 |
+| Previous Lionel (`8b88c33`) | 449 | 502 |
+| Lionel Deep with callsign assistance and phase tracking (`3bb0bd9`) | 505 | 528 |
+| WSJT-X 3.0.2 Deep | 697 | 692 |
+
+In an earlier simultaneous live run, Lionel displayed 246 messages over eleven complete slots and WSJT-X recovered 341 from Lionel’s USB audio. The standalone RF decoder receives the sideband before the listening filter. Its dropped-block counter covers only the onboard decoder input. A separate USB continuity check found that the audio queue could empty during FT8 searches. The wide sideband filter routine and its coefficients now run from internal SRAM. On the updated receiver, PC recordings with Deep enabled for 94 seconds through ALSA and 194 seconds through PipeWire had zero queue underruns, overruns or digital silence runs of 1 ms or longer. Controlled noise and carrier trials produced zero messages in 856 FT8 trials and 1,520 trials each for FT4 and FT2.
 
 On 50 archived 40 m and 80 m slots, the previous Deep decoder recovered 389 messages, the coherent decoder recovered 449, and WSJT-X 3.0.2 Deep recovered 697 within the same audio range. On eight fresh 3.573 MHz slots the counts were 161, 175 and 309. The two Lionel builds were replayed on core 1 of the RP2350B at 288 MHz. Median search time on the archive rose from 0.402 s to 1.867 s, and the longest search across all 58 recordings took 2.524 s. These times begin after audio collection. Lionel can still miss individual messages that the previous Deep decoder recovered.
 

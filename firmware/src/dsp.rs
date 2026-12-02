@@ -141,7 +141,7 @@ impl Demodulator {
 /// The 24 kHz channel filter shared by Astra and Lionel.
 pub(crate) struct Sideband {
     history: [(f32, f32); SSB_TAPS * 2],
-    coeff: [(f32, f32); SSB_TAPS],
+    coeff: [(f32, f32); SSB_TAPS / 2 + 1],
     head: usize,
     phase: bool,
 }
@@ -150,7 +150,7 @@ impl Sideband {
     pub(crate) const fn empty() -> Self {
         Self {
             history: [(0., 0.); SSB_TAPS * 2],
-            coeff: [(0., 0.); SSB_TAPS],
+            coeff: [(0., 0.); SSB_TAPS / 2 + 1],
             head: 0,
             phase: false,
         }
@@ -163,7 +163,7 @@ impl Sideband {
         let width = f32::from(high - low);
         let center = f32::from(high + low) / 2.;
         let sign = if mode == Mode::Usb { 1. } else { -1. };
-        for n in 0..SSB_TAPS {
+        for n in 0..self.coeff.len() {
             let t = n as f32 - (SSB_TAPS - 1) as f32 / 2.;
             let amplitude = width / 24_000. * sinc(width * t / 24_000.) * window(n, SSB_TAPS);
             let angle = sign * 2. * PI * center * t / 24_000.;
@@ -199,8 +199,11 @@ impl Sideband {
     /// Call on the same half-rate tick as process(). Share its input history,
     /// never its user-selected audio coefficients. A complex 0..Fs/4 filter
     /// rejects the opposite sideband and prevents aliasing into the FT bins.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.rx_dsp"))]
     pub(crate) fn ft_audio(&self, lower: bool) -> i16 {
         const HALF: usize = SSB_TAPS / 2;
+        #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.rx_dsp_weights"))]
         static WEIGHTS: [f32; HALF] =
             include!(concat!(env!("OUT_DIR"), "/ft_sideband_weights.rs"));
         let history = &self.history[self.head..self.head + SSB_TAPS];
@@ -294,7 +297,9 @@ mod tests {
             return (wide, None);
         }
         let mut value = 0.;
-        for (n, &(re, im)) in ssb.coeff.iter().enumerate() {
+        for n in 0..SSB_TAPS {
+            let (re, im) = ssb.coeff[n.min(SSB_TAPS - 1 - n)];
+            let im = if n > SSB_TAPS / 2 { -im } else { im };
             let (i, q) = ssb.history[(newest + SSB_TAPS - n) % SSB_TAPS];
             value += re * i - im * q;
         }
