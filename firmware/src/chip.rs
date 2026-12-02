@@ -505,31 +505,7 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
         // UM p.65 $A2: LF/MF bit2, HF bit1, VHF bit0. Explicitly restore AUTO
         // selection too, so previous manual selections cannot survive retunes.
         let input_mask = controls.input.mask(config.frequency);
-        self.update(0xa2, 7, input_mask).await?;
-        let actual_input = controls.input.actual(config.frequency);
-        let rf_gc_ctl = if controls.rf_auto {
-            0
-        } else if actual_input == crate::controls::RfInput::Lf {
-            // $0C bits3:1: manual LF attenuator, mixer and LNA.
-            0x0e
-        } else {
-            // $0C bit0: manual HF/VHF LNA.
-            0x01
-        };
-        self.write(0x0c, rf_gc_ctl).await?;
-        if actual_input == crate::controls::RfInput::Lf {
-            // $13 high nibble is mixer, low nibble LNA. The UI deliberately
-            // drives both with one code; see controls::LF_*_GAIN_DB10.
-            self.write(0x13, controls.lf_gain << 4 | controls.lf_gain)
-                .await?;
-            self.write(0x16, controls.lf_attenuator).await?;
-        } else {
-            self.write(0x0f, controls.rf_gain).await?;
-        }
-        self.write(0x20, controls.if_gain).await?;
-        self.write(0x21, controls.if_gain).await?;
-        self.write(0x1a, u8::from(!controls.if_auto)).await?;
-        self.set_lf_mf_capacitor(controls.lf_mf_capacitor).await?;
+        self.apply_input_controls(config, controls).await?;
         if self.read(0xa2).await? & 7 != input_mask || self.read(0x06).await? & 8 == 0 {
             return Err(Error::Readback);
         }
@@ -561,6 +537,61 @@ impl<I: I2c, D: DelayNs> Chip<I, D> {
                 );
                 return Err(Error::Readback);
             }
+        }
+        Ok(())
+    }
+
+    async fn apply_input_controls(&mut self, config: Config, controls: Controls) -> Result<(), Error> {
+        let input_mask = controls.input.mask(config.frequency);
+        self.update(0xa2, 7, input_mask).await?;
+        let actual_input = controls.input.actual(config.frequency);
+        let rf_gc_ctl = if controls.rf_auto {
+            0
+        } else if actual_input == crate::controls::RfInput::Lf {
+            // $0C bits3:1: manual LF attenuator, mixer and LNA.
+            0x0e
+        } else {
+            // $0C bit0: manual HF/VHF LNA.
+            0x01
+        };
+        self.write(0x0c, rf_gc_ctl).await?;
+        if actual_input == crate::controls::RfInput::Lf {
+            // $13 high nibble is mixer, low nibble LNA. The UI deliberately
+            // drives both with one code; see controls::LF_*_GAIN_DB10.
+            self.write(0x13, controls.lf_gain << 4 | controls.lf_gain)
+                .await?;
+            self.write(0x16, controls.lf_attenuator).await?;
+        } else {
+            self.write(0x0f, controls.rf_gain).await?;
+        }
+        self.write(0x20, controls.if_gain).await?;
+        self.write(0x21, controls.if_gain).await?;
+        self.write(0x1a, u8::from(!controls.if_auto)).await?;
+        self.set_lf_mf_capacitor(controls.lf_mf_capacitor).await?;
+        Ok(())
+    }
+
+    /// Switch mixer and antenna-specific gain without interrupting the sample clock.
+    /// Lionel keeps running I/Q compensation enabled and does not use a pilot correction.
+    pub async fn switch_receive_input(
+        &mut self, config: Config, controls: Controls, lo_below: bool, if_hz: u32,
+    ) -> Result<(), Error> {
+        let config = config.validate()?;
+        let controls = controls.validate(config)?;
+        let fc = controls.input.routing_carrier_with(config, config.carrier_with(lo_below, if_hz));
+        for (i, value) in fc.into_iter().enumerate() {
+            self.write(0x08 + i as u8, value).await?;
+        }
+        self.apply_input_controls(config, controls).await?;
+        for (i, value) in fc.into_iter().enumerate() {
+            if self.read(0x08 + i as u8).await? != value {
+                return Err(Error::Readback);
+            }
+        }
+        if self.read(0xa2).await? & 7 != controls.input.mask(config.frequency)
+            || self.read(0x06).await? & 8 == 0
+        {
+            return Err(Error::Readback);
         }
         Ok(())
     }
@@ -1072,6 +1103,35 @@ mod tests {
             flags: 2,
         }
     }
+    #[test]
+    fn live_antenna_switch_matches_full_setup_without_restarting_capture() {
+        use crate::controls::RfInput::{Auto, Hf, Lf, Vhf};
+        futures::executor::block_on(async {
+            let mut live = Chip::new(Bus::new(), Delay);
+            for (frequency, if_hz) in [(474_000, 96_000), (3_573_000, 96_000), (98_300_000, 120_000)] {
+                let config = Config { frequency, ..config() };
+                let below = frequency >= 2_000_000;
+                for input in [Lf, Hf, Vhf, Auto] {
+                    let controls = Controls {
+                        input, rf_auto: input == Vhf, if_auto: input == Hf, if_gain: 19,
+                        lf_gain: 5, rf_gain: 23, lf_attenuator: 7, lf_mf_capacitor: 1234,
+                    };
+                    let mut full = Chip::new(Bus::new(), Delay);
+                    full.configure_controls_clock_with_if(config, controls, ReferenceClock::External, below, if_hz).await.unwrap();
+                    live.bus.writes.clear();
+                    live.switch_receive_input(config, controls, below, if_hz).await.unwrap();
+                    for &(reg, _) in &live.bus.writes {
+                        assert!(matches!(reg, 0x08..=0x0a | 0x0c | 0x0f | 0x13..=0x16 | 0x1a | 0x20 | 0x21 | 0xa2));
+                        assert_eq!(live.bus.regs[reg as usize], full.bus.regs[reg as usize]);
+                    }
+                    assert_eq!(live.bus.regs[0xa2] & 7, input.mask(frequency));
+                }
+            }
+            live.bus.corrupt_read = Some(0x09);
+            assert_eq!(live.switch_receive_input(config(), Controls::default(), true, 96_000).await, Err(Error::Readback));
+        });
+    }
+
     #[test]
     fn gain_and_lf_matching_edits_preserve_stream_and_pll_registers() {
         futures::executor::block_on(async {

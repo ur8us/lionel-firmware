@@ -160,6 +160,8 @@ impl embassy_rp::interrupt::typelevel::Handler<embassy_rp::interrupt::typelevel:
 }
 
 bind_interrupts!(pub struct Irqs {
+    #[cfg(not(feature = "basic-receiver"))]
+    SIO_IRQ_BELL => lionel_flash::park::Interrupt;
     SWI_IRQ_0 => RealtimeInterrupt;
     SWI_IRQ_1 => UsbAudioInterrupt;
     SWI_IRQ_2 => ControlInterrupt;
@@ -734,6 +736,7 @@ fn observe_decoder_utc(clock: Option<astra918_firmware::lionel_rtc::Reading>, re
 
 #[cfg(not(feature = "basic-receiver"))]
 fn decoder_core() -> ! {
+    lionel_flash::park::enable();
     DECODER_CORE_READY.store(true, Ordering::Release);
     loop {
         let command = DECODER_COMMAND.load(Ordering::Acquire);
@@ -3813,6 +3816,13 @@ async fn apply(
         engine(Engine::Retune(next)).await?;
         defmt::info!("live tune hz={} elapsed_us={}", next.frequency, started.elapsed().as_micros());
         return Ok(());
+    }
+    if live_audio && CAPTURE_RUNNING.load(Ordering::Acquire)
+        && next.rf_input != current.rf_input && (Settings { rf_input: next.rf_input, ..current }) == next
+    {
+        return with_timeout(Duration::from_millis(100), chip.switch_receive_input(
+            next.radio_config()?, next.controls(), next.frequency >= 2_000_000, next.if_frequency(),
+        )).await.map_err(|_| Error::Timeout)?;
     }
     if initialized && drm_capture().is_none() && astra918_firmware::lionel::can_live_controls(current,next) {
         with_timeout(Duration::from_millis(100),chip.set_receive_controls_live(next.radio_config()?,current.controls(),next.controls()))

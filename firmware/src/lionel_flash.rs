@@ -34,23 +34,87 @@ impl FlashSupport {
     pub fn supported(self) -> bool { self.supported }
     pub async fn erase(self, offset: u32) -> bool {
         if !self.supported || offset % 4096 != 0 || !settings_address(offset, 4096) { return false; }
-        self.run(Operation::Erase(offset)).await;
-        true
+        self.run(Operation::Erase(offset)).await
     }
     pub async fn program(self, offset: u32, page: &[u8; 256]) -> bool {
         if !self.supported || offset % 256 != 0 || !settings_address(offset, 256) { return false; }
-        self.run(Operation::Program(offset, page)).await;
-        true
+        self.run(Operation::Program(offset, page)).await
     }
-    async fn run(self, operation: Operation<'_>) {
+    async fn run(self, operation: Operation<'_>) -> bool {
         let mut start = true;
         loop {
+            #[cfg(not(feature = "basic-receiver"))]
+            if !park_decoder().await {
+                // A suspended erase/program must finish before the next journal operation.
+                if start { return false; }
+                Timer::after_millis(20).await;
+                continue;
+            }
             let finished = transaction(operation, start) == 0;
-            if finished { break; }
+            #[cfg(not(feature = "basic-receiver"))]
+            {
+                PARK.store(IDLE, Ordering::Release);
+                cortex_m::asm::sev();
+            }
+            if finished { return true; }
             start = false;
             // A real timer yield permits the higher-priority DSP, speaker and
             // USB executors to catch up; a ready future would not suffice.
             Timer::after_millis(4).await;
+        }
+    }
+}
+
+// One flash writer on core 0. Bit 0 of the RP2350 doorbell belongs to it.
+// The first JEDEC probe runs before core 1 starts. The basic build never starts it.
+#[cfg(not(feature = "basic-receiver"))]
+use park::{IDLE, PARK, park_decoder};
+#[cfg(not(feature = "basic-receiver"))]
+pub(crate) mod park {
+    use super::*;
+    use embassy_rp::interrupt::{self, InterruptExt};
+
+    pub(super) const IDLE: u32 = 0;
+    const REQUESTED: u32 = 1;
+    const PARKED: u32 = 2;
+    pub(super) static PARK: AtomicU32 = AtomicU32::new(IDLE);
+
+    pub fn enable() {
+        pac::SIO.doorbell_in_clr().write(|w| w.set_doorbell_in_clr(1));
+        unsafe { interrupt::SIO_IRQ_BELL.enable(); }
+    }
+
+    pub(super) async fn park_decoder() -> bool {
+        PARK.store(REQUESTED, Ordering::Release);
+        pac::SIO.doorbell_out_set().write(|w| w.set_doorbell_out_set(1));
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_millis(5);
+        while PARK.load(Ordering::Acquire) != PARKED {
+            if embassy_time::Instant::now() >= deadline {
+                // If the IRQ won the race it has already disabled interrupts in SRAM.
+                return PARK.compare_exchange(REQUESTED, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    == Err(PARKED);
+            }
+            Timer::after_micros(20).await;
+        }
+        true
+    }
+
+    pub struct Interrupt;
+    impl interrupt::typelevel::Handler<interrupt::typelevel::SIO_IRQ_BELL> for Interrupt {
+        unsafe fn on_interrupt() {
+            pac::SIO.doorbell_in_clr().write(|w| w.set_doorbell_in_clr(1));
+            cortex_m::interrupt::free(|_| wait_in_sram());
+        }
+    }
+
+    #[inline(never)]
+    #[unsafe(link_section = ".data.ram_func")]
+    fn wait_in_sram() {
+        if PARK.compare_exchange(REQUESTED, PARKED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            while PARK.load(Ordering::Acquire) == PARKED {
+                // Inline WFE: calling a flash-resident assembly helper here is unsafe.
+                unsafe { core::arch::asm!("wfe", options(nomem, nostack, preserves_flags)); }
+            }
         }
     }
 }
@@ -62,8 +126,7 @@ fn settings_address(offset: u32, bytes: u32) -> bool {
 
 fn transaction(operation: Operation<'_>, start: bool) -> u32 {
     let rom = Rom::new(); // Resolve ROM pointers while XIP remains available.
-    embassy_rp::multicore::pause_core1();
-    let value = critical_section::with(|_| {
+    critical_section::with(|_| {
         // Like embassy-rp's flash driver, wait for all XIP DMA and stream
         // reads before taking QMI away. Audio/capture/LCD DMA use SRAM.
         for channel in 0..16 {
@@ -79,9 +142,7 @@ fn transaction(operation: Operation<'_>, start: bool) -> u32 {
         SLICE_US_MAX.fetch_max(elapsed, Ordering::Relaxed);
         SLICES.fetch_add(1, Ordering::Relaxed);
         value
-    });
-    embassy_rp::multicore::resume_core1();
-    value
+    })
 }
 
 // Helpers are forced inline into the SRAM function. No formatting, panic,
