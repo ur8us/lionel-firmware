@@ -307,28 +307,28 @@ impl DecoderKind {
     }
 }
 
-/// Last nonempty completed slot in the current decoder visit. Zero hides the field.
+/// Message count from the last completed search in this decoder visit.
 pub struct LastSlotCount {
     kind: Option<DecoderKind>,
-    last: u32,
+    last: Option<u32>,
 }
 
 impl LastSlotCount {
     pub const fn new() -> Self {
-        Self { kind: None, last: 0 }
+        Self { kind: None, last: None }
     }
 
-    pub fn select(&mut self, kind: Option<DecoderKind>) -> u32 {
+    pub fn select(&mut self, kind: Option<DecoderKind>) -> Option<u32> {
         if self.kind != kind {
             self.kind = kind;
-            self.last = 0;
+            self.last = None;
         }
         self.last
     }
 
     pub fn completed(&mut self, kind: DecoderKind, messages: usize) {
-        if self.kind == Some(kind) && messages != 0 {
-            self.last = messages as u32;
+        if self.kind == Some(kind) {
+            self.last = Some(messages as u32);
         }
     }
 }
@@ -521,17 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn last_slot_count_keeps_the_last_nonempty_run_until_exit() {
+    fn last_slot_count_includes_empty_completed_searches() {
         let mut count = LastSlotCount::new();
         for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
-            assert_eq!(count.select(Some(kind)), 0);
-            for (n, expected) in [(2, 2), (0, 2), (2, 2), (3, 3), (0, 3)] {
+            assert_eq!(count.select(Some(kind)), None);
+            for n in [0, 2, 0, 0, 3] {
                 count.completed(kind, n);
-                assert_eq!(count.select(Some(kind)), expected);
+                assert_eq!(count.select(Some(kind)), Some(n as u32));
             }
-            assert_eq!(count.select(None), 0);
+            assert_eq!(count.select(None), None);
             count.completed(kind, 1);
-            assert_eq!(count.select(Some(kind)), 0);
+            assert_eq!(count.select(Some(kind)), None);
         }
     }
 

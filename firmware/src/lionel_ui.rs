@@ -303,7 +303,7 @@ pub struct Panel {
     pub screen: Screen,
     pub decoder: Option<crate::lionel_decoder::DecoderKind>,
     pub decoder_text: String<96>,
-    pub last_slot_decodes: u32,
+    pub last_slot_decodes: Option<u32>,
     pub decoder_page: u8,
     pub decoder_page_count: u8,
     pub decoder_cycle_percent: u8,
@@ -2726,14 +2726,18 @@ fn decoder_cycle_bounds(panel: &Panel, portrait: bool) -> Rectangle {
 pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, portrait: bool,
 ) -> Result<(), D::Error> {
-    if panel.last_slot_decodes == 0
-        || (panel.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8)
-            && panel.message_history.count == 0)
+    let Some(count) = panel.last_slot_decodes else { return Ok(()); };
+    if count > 0 && panel.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8)
+        && panel.message_history.count == 0
     {
         return Ok(());
     }
     let mut label = String::<11>::new();
-    let _ = write!(label, "+{}", panel.last_slot_decodes);
+    if count == 0 {
+        let _ = label.push('0');
+    } else {
+        let _ = write!(label, "+{count}");
+    }
     let at = if portrait { Point::new(162, 95) }
         else if panel.screen == Screen::DecoderHistory { Point::new(568, 22) }
         else { Point::new(458, 22) };

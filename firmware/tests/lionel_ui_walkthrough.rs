@@ -943,19 +943,22 @@ fn timed_decoder_headers_show_the_slot_count_in_both_orientations() {
             panel.orientation = orientation;
             frame.set_orientation(orientation);
             panel.clear_received_messages();
+            panel.last_slot_decodes = None;
+            draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+            let pending = frame.pixels().to_vec();
+            panel.last_slot_decodes = Some(0);
+            draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
+            assert_ne!(frame.pixels().as_slice(), pending.as_slice(), "first empty search, {kind:?}, orientation {orientation}");
             if kind == DecoderKind::Ft8 {
-                panel.last_slot_decodes = 0;
+                panel.last_slot_decodes = Some(45);
                 draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
-                let empty = frame.pixels().to_vec();
-                panel.last_slot_decodes = 45;
-                draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
-                assert_eq!(frame.pixels().as_slice(), empty.as_slice(), "empty FT8 list, orientation {orientation}");
+                assert_eq!(frame.pixels().as_slice(), pending.as_slice(), "empty FT8 list, orientation {orientation}");
                 panel.add_received_messages("22:01:00\tCQ K1ABC FN42\t-14 dB");
             }
-            panel.last_slot_decodes = 0;
+            panel.last_slot_decodes = Some(0);
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             let zero = frame.pixels().to_vec();
-            panel.last_slot_decodes = 45;
+            panel.last_slot_decodes = Some(45);
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             assert_ne!(frame.pixels().as_slice(), zero.as_slice(), "{kind:?} orientation {orientation}");
         }
