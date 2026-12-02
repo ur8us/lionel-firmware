@@ -1121,7 +1121,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         },
                         efr_packets,
                         efr.framing_errors,
-                        efr.framer.errors
+                        efr.frame_errors
                     );
                     if let Some(utc) = last_efr_time {
                         let _ = write!(

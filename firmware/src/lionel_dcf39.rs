@@ -94,111 +94,185 @@ impl Framer {
     }
 }
 
-pub struct Decoder {
-    phase_mark: u32,
-    phase_space: u32,
-    mark_i: f32,
-    mark_q: f32,
-    space_i: f32,
-    space_q: f32,
-    high: bool,
-    in_byte: bool,
-    countdown: u8,
-    bit: u8,
-    value: u8,
-    parity: bool,
-    pub framing_errors: u32,
-    pub packets: u32,
-    pub framer: Framer,
+// Integrate each pair of quadrature tones over one entire 200-baud bit.
+// Twelve staggered symbol clocks acquire independently, without a noise edge
+// committing all following bytes to the wrong sampling instant.
+const PHASES: usize = 12;
+const CHUNK: u8 = (RATE / 200 / PHASES as u32) as u8;
+
+#[derive(Default)]
+struct SymbolClock {
+    bits: u16,
+    until_byte: u8,
+    framer: Framer,
 }
-impl Default for Decoder {
-    fn default() -> Self {
-        Self {
-            phase_mark: 0,
-            phase_space: 0,
-            mark_i: 0.,
-            mark_q: 0.,
-            space_i: 0.,
-            space_q: 0.,
-            high: true,
-            in_byte: false,
-            countdown: 0,
-            bit: 0,
-            value: 0,
-            parity: false,
-            framing_errors: 0,
-            packets: 0,
-            framer: Framer::default(),
+
+impl SymbolClock {
+    fn push(&mut self, mark: bool, uart_errors: &mut u32) -> Option<Telegram> {
+        self.bits = (self.bits >> 1) | (u16::from(mark) << 10);
+        if self.until_byte > 0 {
+            self.until_byte -= 1;
+            if self.until_byte > 0 {
+                return None;
+            }
+        }
+        if self.framer.len != 0 && self.bits & 1 != 0 {
+            return None;
+        }
+        let byte = (self.bits >> 1) as u8;
+        let valid =
+            self.bits & 0x401 == 0x400 && ((self.bits >> 1) & 0x1ff).count_ones().is_multiple_of(2);
+        if !valid {
+            if self.framer.len > 0 {
+                *uart_errors = uart_errors.saturating_add(1);
+                self.framer.len = 0;
+            }
+            return None;
+        }
+        let frame = self.framer.push(byte);
+        if self.framer.len > 0 {
+            self.until_byte = 11;
+        } else if frame.is_none() && byte == 0x68 {
+            // A false header can end just as a genuine header arrives.
+            self.framer.push(byte);
+            self.until_byte = 11;
+        }
+        frame
+    }
+}
+
+// A space lasts 6.7 cycles and a mark lasts exactly five. Accumulate the
+// phase-corrected tone projections across seven bits. The maximum energy
+// for each possible middle bit gives a decision independent of carrier phase.
+const WINDOW: usize = 7;
+type Pair = [f32; 2];
+
+fn rotate([x, y]: Pair, [c, s]: Pair) -> Pair {
+    [x * c - y * s, x * s + y * c]
+}
+
+#[derive(Default)]
+struct CoherentClock {
+    history: [[Pair; 2]; WINDOW],
+    uart: SymbolClock,
+}
+
+impl CoherentClock {
+    fn decide(&mut self, tones: [Pair; 2]) -> bool {
+        self.history.rotate_left(1);
+        self.history[WINDOW - 1] = tones;
+        let mut peaks = [0.0; 2];
+        Self::paths(&self.history, [0.0, 0.0], 0, &mut peaks);
+        peaks[1] > peaks[0]
+    }
+
+    fn paths(bits: &[[Pair; 2]], sum: Pair, middle: usize, best: &mut Pair) {
+        let Some((tones, tail)) = bits.split_first() else {
+            best[middle] = best[middle].max(sum[0] * sum[0] + sum[1] * sum[1]);
+            return;
+        };
+        for (bit, tone) in tones.iter().enumerate() {
+            let v = [sum[0] + tone[0], sum[1] + tone[1]];
+            // Express the accumulated sum in the next bit's reference frame.
+            let v = if bit == 0 {
+                rotate(v, [-0.309016994, -0.951056516])
+            } else {
+                v
+            };
+            Self::paths(
+                tail,
+                v,
+                if bits.len() == WINDOW / 2 + 1 {
+                    bit
+                } else {
+                    middle
+                },
+                best,
+            );
         }
     }
 }
+
+#[derive(Default)]
+pub struct Decoder {
+    phase_mark: u32,
+    phase_space: u32,
+    chunks: [[f32; 4]; PHASES],
+    partial: [f32; 4],
+    samples: u8,
+    clock: usize,
+    clocks: [SymbolClock; PHASES],
+    coherent: [CoherentClock; PHASES],
+    duplicate_window: u8,
+    pub framing_errors: u32,
+    pub frame_errors: u32,
+    pub packets: u32,
+}
+
 impl Decoder {
     /// Feed 12 ksample/s audio; return a fully checked telegram when available.
     pub fn push(&mut self, value: i16) -> Option<Telegram> {
-        let x = f32::from(value) / 32768.0;
         self.phase_mark = self
             .phase_mark
             .wrapping_add(((1000u64 << 32) / u64::from(RATE)) as u32);
         self.phase_space = self
             .phase_space
             .wrapping_add(((1340u64 << 32) / u64::from(RATE)) as u32);
-        let alpha = 0.08;
-        self.mark_i += alpha * (x * sine(self.phase_mark.wrapping_add(1 << 30)) - self.mark_i);
-        self.mark_q += alpha * (x * sine(self.phase_mark) - self.mark_q);
-        self.space_i += alpha * (x * sine(self.phase_space.wrapping_add(1 << 30)) - self.space_i);
-        self.space_q += alpha * (x * sine(self.phase_space) - self.space_q);
-        let mark = self.mark_i * self.mark_i + self.mark_q * self.mark_q;
-        let space = self.space_i * self.space_i + self.space_q * self.space_q;
-        let old = self.high;
-        if mark > space * 1.15 {
-            self.high = true;
-        } else if space > mark * 1.15 {
-            self.high = false;
+        let x = f32::from(value);
+        for (sum, phase) in self.partial.iter_mut().zip([
+            self.phase_mark.wrapping_add(1 << 30),
+            self.phase_mark,
+            self.phase_space.wrapping_add(1 << 30),
+            self.phase_space,
+        ]) {
+            *sum += x * sine(phase);
         }
-        if !self.in_byte {
-            if old && !self.high {
-                self.in_byte = true;
-                self.countdown = 30;
-                self.bit = 0;
-                self.value = 0;
-                self.parity = false;
-            }
+        self.samples += 1;
+        if self.samples < CHUNK {
             return None;
         }
-        self.countdown -= 1;
-        if self.countdown != 0 {
-            return None;
+        self.samples = 0;
+        self.chunks[self.clock] = core::mem::take(&mut self.partial);
+        // Sum the short history afresh to avoid long-term floating point drift.
+        let mut v = [0.0; 4];
+        for chunk in &self.chunks {
+            for (sum, x) in v.iter_mut().zip(chunk) {
+                *sum += x;
+            }
         }
-        self.countdown = 60;
-        match self.bit {
-            0 => {
-                if self.high {
-                    self.in_byte = false;
-                }
-            } // start bit
-            1..=8 => {
-                if self.high {
-                    self.value |= 1 << (self.bit - 1);
-                    self.parity = !self.parity;
-                }
-            }
-            9 => {
-                if self.high {
-                    self.parity = !self.parity;
-                }
-            }
-            10 => {
-                self.in_byte = false;
-                if !self.high || self.parity {
-                    self.framing_errors += 1;
-                } else if let Some(frame) = self.framer.push(self.value) {
-                    self.packets += 1;
-                    return Some(frame);
-                }
-            }
-            _ => unreachable!(),
+        let mark = v[0] * v[0] + v[1] * v[1] > v[2] * v[2] + v[3] * v[3];
+        let decoder = &mut self.clocks[self.clock];
+        let errors = decoder.framer.errors;
+        let frame = decoder.push(mark, &mut self.framing_errors);
+        self.frame_errors = self
+            .frame_errors
+            .saturating_add(decoder.framer.errors - errors);
+        let referenced = |real, imag: f32, phase: u32, hz: u64| {
+            let step = ((hz << 32) / u64::from(RATE)) as u32;
+            let phase = phase.wrapping_sub(step.wrapping_mul(RATE / 200 - 1));
+            rotate(
+                [real, -imag],
+                [sine(phase.wrapping_add(1 << 30)), sine(phase)],
+            )
+        };
+        let clock = &mut self.coherent[self.clock];
+        let decision = clock.decide([
+            referenced(v[2], v[3], self.phase_space, 1340),
+            referenced(v[0], v[1], self.phase_mark, 1000),
+        ]);
+        let errors = clock.uart.framer.errors;
+        let coherent = clock.uart.push(decision, &mut self.framing_errors);
+        self.frame_errors = self
+            .frame_errors
+            .saturating_add(clock.uart.framer.errors - errors);
+        let frame = frame.or(coherent);
+        self.clock = (self.clock + 1) % PHASES;
+        self.duplicate_window = self.duplicate_window.saturating_sub(1);
+        if frame.is_some() && self.duplicate_window == 0 {
+            self.duplicate_window = PHASES as u8 * (WINDOW as u8 / 2 + 2);
+            self.packets = self.packets.saturating_add(1);
+            return frame;
         }
-        self.bit += 1;
         None
     }
 }
@@ -252,7 +326,10 @@ mod tests {
         for _ in 0..20 {
             bits.push(true).unwrap();
         }
-        for byte in bytes {
+        for (index, byte) in bytes.into_iter().enumerate() {
+            for _ in 0..index % 3 {
+                bits.push(true).unwrap();
+            }
             bits.push(false).unwrap();
             for i in 0..8 {
                 bits.push(byte & (1 << i) != 0).unwrap();
@@ -274,5 +351,6 @@ mod tests {
             }
         }
         assert_eq!(out.unwrap().bytes[..9], bytes);
+        assert_eq!(d.packets, 1);
     }
 }

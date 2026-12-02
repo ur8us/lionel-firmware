@@ -487,7 +487,11 @@ impl Settings {
         // With the 96 kHz high-side IF, the minimum LO allowed by the
         // 11-bit PLL divider is 183195 Hz. Use the 120 kHz IF below that
         // crossover so the full 70 kHz advertised dial range is tunable.
-        if matches!(self.mode, Mode::Wfm) || self.frequency < 87_195 {
+        // Near the 136 kHz weak-signal dial, the fifteenth LO harmonic
+        // puts 80 m FT8 inside the audio passband: 15*(dial+IF)+IF.
+        // Shift the IF just across the affected dial frequencies.
+        let image_80m = self.frequency >= 135_600 && self.frequency <= 136_200;
+        if matches!(self.mode, Mode::Wfm) || self.frequency < 87_195 || image_80m {
             120_000
         } else {
             96_000
@@ -973,6 +977,18 @@ mod tests {
         assert_eq!(narrow.if_frequency(), 120_000);
         narrow.frequency += 1;
         assert_eq!(narrow.if_frequency(), 96_000);
+    }
+
+    #[test]
+    fn lf_image_avoidance_preserves_efr_tuning() {
+        let settings = |frequency| Settings { frequency, mode: Mode::Usb, ..Settings::default() };
+        for hz in [135_599, 135_600, 136_000, 136_200, 136_201, 137_830, 474_200] {
+            let state = settings(hz);
+            assert_eq!(state.if_frequency(), if (135_600..=136_200).contains(&hz) {120_000} else {96_000});
+            assert!(crate::rx_pll::plan(hz, false, state.if_frequency()).is_ok());
+        }
+        assert!(!can_live_retune(settings(136_200), settings(136_201)));
+        assert!(can_live_retune(settings(136_000), settings(136_100)));
     }
 
     #[test]
