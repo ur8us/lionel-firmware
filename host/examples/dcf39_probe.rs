@@ -13,7 +13,7 @@ fn main() {
         }
     }
     println!(
-        "packets={} framing_errors={} checksum_errors={}",
-        d.packets, d.framing_errors, d.framer.errors
+        "packets={} framing_errors={} frame_errors={}",
+        d.packets, d.framing_errors, d.frame_errors
     );
 }
