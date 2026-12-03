@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 //! DecDRM core: the DRM30 (ETSI ES 201 980) physical layer, channel coding,
 //! multiplex handling and the transmitter chain, in pure Rust.
 //!

@@ -1,7 +1,7 @@
 FT8 and FT4 decoding code is derived from https://github.com/kgoba/ft8_lib, commit
 9fec6ca39886edbf96f4f5e71edc76da5074e871, MIT license (LICENSE-ft8-lib).
-It includes KISS FFT by Mark Borgerding, BSD-3-Clause (LICENSE-kissfft and
-LICENSE-BSD-3-Clause). Source was modified to suppress logging and heap
+It includes KISS FFT by Mark Borgerding, BSD-3-Clause. See the [KISS FFT notice](../../src/third_party/kissfft/LICENSE-kissfft)
+and [BSD-3-Clause text](../../src/third_party/kissfft/LICENSE-BSD-3-Clause). Source was modified to suppress logging and heap
 allocation on this bare-metal target. bridge.c borrows its workspace from the active decoder session and supplies
 a 12 ksample/s incremental spectrogram, candidate search and message unpacking.
 

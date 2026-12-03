@@ -568,7 +568,7 @@ impl Tracker {
                 };
                 let logical = captured
                     .and_then(|key| crate::lionel_portrait::audio_gesture(x, y, key))
-                    .or_else(|| crate::lionel_portrait::fm_rds_point(panel, x, y))
+                    .or_else(|| crate::lionel_portrait::rds_af_point(panel, x, y))
                     .or_else(|| {
                         if panel.is_dmr_view() && y >= 548 {
                             crate::lionel_portrait::dmr_volume_point(x, y)

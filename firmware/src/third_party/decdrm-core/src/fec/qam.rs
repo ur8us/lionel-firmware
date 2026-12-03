@@ -307,6 +307,11 @@ impl Mapping {
                 known_count += 1;
             }
         }
+        if self == Self::Qam16 && kind == MetricKind::Euclidean
+            && write_euclidean_16(cells, order, out, 1 << target_bit, &known_levels[..known_count])
+        {
+            return;
+        }
         if self == Self::Qam64Sm
             && kind == MetricKind::Euclidean
             && known_levels[..known_count].iter().all(|(_, bits)| bits.len() >= count)
@@ -468,6 +473,32 @@ fn point_pair(value: f32, weight: f32, points: [f32; 2]) -> BitMetric {
     }
 }
 
+// Keep the Mode B specialization in flash. The shared Mode E demapper resides in SRAM.
+#[inline(never)]
+fn write_euclidean_16(
+    cells: &[EqCell], order: Option<&BitInterleaver>, out: &mut [BitMetric],
+    target: usize, known: &[(usize, &[u8])],
+) -> bool {
+    if !cells.iter().all(|cell| cell.chan >= 0.0) {
+        return false;
+    }
+    let table = tables::QAM16;
+    if let &[(bit, decisions)] = known {
+        if decisions.len() < out.len() { return false; }
+        let points = [0, bit].map(|i| [[table[i]], [table[i | target]]]);
+        write_axes(cells, order, out, |power| power, |value, weight, index| {
+            euclidean_pair(value, weight, &points[usize::from(decisions[index] & 1)])
+        });
+    } else {
+        debug_assert!(known.is_empty());
+        let points = [[table[0], table[target ^ 3]], [table[target], table[3]]];
+        write_axes(cells, order, out, |power| power, |value, weight, _| {
+            euclidean_pair(value, weight, &points)
+        });
+    }
+    true
+}
+
 fn qam64_subsets<const N: usize>(target: usize, mask: usize, known: usize) -> [[f32; N]; 2] {
     let mut points = [[0.0; N]; 2];
     let mut index = [0; 2];
@@ -527,7 +558,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn euclidean_64_qam_matches_exhaustive_hypotheses() {
+    fn euclidean_square_qam_matches_exhaustive_hypotheses() {
         let cells: Vec<_> = (0..32)
             .map(|i| EqCell {
                 sig: Cplx::new(i as f32 * 0.097 - 1.3, i as f32 * 0.068 - 1.5),
@@ -539,27 +570,28 @@ mod tests {
             .map(|level| (0..count).map(|i| ((i >> level) & 1) as u8).collect())
             .collect();
         let mut output = Vec::new();
-        let mapping = Mapping::Qam64Sm;
-        for level in 0..3 {
-            let target = 1 << (2 - level);
-            for iteration in [false, true] {
-                mapping.metrics(&cells, level, &decisions, iteration, MetricKind::Euclidean, &mut output);
-                for (index, metric) in output.iter().enumerate() {
-                    let cell = cells[index / 2];
-                    let sample = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
-                    let mut expected = [f32::INFINITY; 2];
-                    for (label, &point) in tables::QAM64_SM.iter().enumerate() {
-                        if decisions.iter().enumerate().any(|(j, bits)| {
-                            (j < level || iteration && j != level)
-                                && usize::from(bits[index]) != ((label >> (2 - j)) & 1)
-                        }) {
-                            continue;
+        for mapping in [Mapping::Qam16, Mapping::Qam64Sm] {
+            for level in 0..mapping.levels() {
+                let target = 1 << mapping.level_bit(level);
+                for iteration in [false, true] {
+                    mapping.metrics(&cells, level, &decisions, iteration, MetricKind::Euclidean, &mut output);
+                    for (index, metric) in output.iter().enumerate() {
+                        let cell = cells[index / 2];
+                        let sample = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
+                        let mut expected = [f32::INFINITY; 2];
+                        for (label, &point) in mapping.pam(0).iter().enumerate() {
+                            if decisions.iter().take(mapping.levels()).enumerate().any(|(j, bits)| {
+                                (j < level || iteration && j != level)
+                                    && usize::from(bits[index]) != ((label >> mapping.level_bit(j)) & 1)
+                            }) {
+                                continue;
+                            }
+                            let distance = sample - point;
+                            let bit = usize::from(label & target != 0);
+                            expected[bit] = expected[bit].min(distance * distance * cell.chan);
                         }
-                        let distance = sample - point;
-                        let bit = usize::from(label & target != 0);
-                        expected[bit] = expected[bit].min(distance * distance * cell.chan);
+                        assert_eq!([metric.to0, metric.to1], expected, "level {level}, axis {index}");
                     }
-                    assert_eq!([metric.to0, metric.to1], expected, "level {level}, axis {index}");
                 }
             }
         }
@@ -689,7 +721,7 @@ mod tests {
             let n = 1 << m.axis_bits();
             let pr: f32 = m.pam(0).iter().map(|x| x * x).sum::<f32>() / n as f32;
             let pi: f32 = m.pam(1).iter().map(|x| x * x).sum::<f32>() / n as f32;
-            assert!((pr + pi - 1.0).abs() < 1e-8, "{m:?}");
+            assert!((pr + pi - 1.0).abs() <= 2.0 * f32::EPSILON, "{m:?}");
         }
     }
 

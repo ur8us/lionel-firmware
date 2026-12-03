@@ -7,3 +7,6 @@ The embedded port uses alloc without std, single-precision arithmetic,
 a mixed-radix FFT, and removes the spectrum display path.
 
 The drm_data subset adapts the upstream decdrm-data packet, data-group and Journaline NML modules from the same revision.
+
+The [standalone Cargo manifest](../../../../third_party/decdrm-core/Cargo.toml)
+points to these sources and keeps the embedded core outside the receiver workspace.

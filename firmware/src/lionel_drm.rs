@@ -191,6 +191,7 @@ pub mod receiver {
         config: Option<MscConfig>,
         pub services: Services,
         metadata_only: bool,
+        allow_refinement: bool,
     }
 
     impl Default for Decoder {
@@ -215,6 +216,7 @@ pub mod receiver {
                 config: None,
                 services: Services::default(),
                 metadata_only: false,
+                allow_refinement: true,
             }
         }
     }
@@ -637,12 +639,23 @@ pub mod receiver {
             self.push_with_metrics(input, None, audio);
         }
 
+        /// The live receiver yields the optional MSC pass to pending capture work.
+        pub fn allow_msc_refinement(&mut self, allowed: bool) {
+            self.allow_refinement = allowed;
+        }
+
         pub fn push_with_metrics(
             &mut self,
             input: &[f32],
             metrics: Option<&mut [decdrm_embedded_core::fec::BitMetric]>,
             mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
+            let refine = self.allow_refinement && !self.metadata_only
+                && self.rx.status().mode == Some(decdrm_embedded_core::params::RobustnessMode::B)
+                && self.services.ensemble.channel().is_some_and(|channel| {
+                    matches!(channel.msc_mode, MscMode::Qam16Sm | MscMode::Qam64Sm)
+                });
+            self.rx.set_msc_iterations(usize::from(refine));
             for event in self.rx.push_with_metrics(input, metrics) {
                 match event {
                     ReceiverEvent::Fac(fac) => {
@@ -1060,11 +1073,7 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
     let mut volume_label = String::<12>::new();
     let _ = write!(volume_label, "VOL {volume}%");
     let dmr_portrait = portrait && panel.is_dmr_view();
-    let fm_portrait = portrait && panel.is_fm_test_view();
-    let label_position = if fm_portrait {
-        let bounds = crate::lionel_analyzer_ui::fm_volume_bounds(panel.screen, VOLUME_DOWN).unwrap();
-        Point::new(86, bounds.top_left.y - 9)
-    } else if dmr_portrait {
+    let label_position = if dmr_portrait {
         Point::new(86, 576)
     } else if portrait {
         Point::new(86, 587)
@@ -1084,9 +1093,7 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
         (VOLUME_UP, "+", volume < 100),
         (0, "BACK", true),
     ] {
-        let bounds = if fm_portrait {
-            crate::lionel_analyzer_ui::fm_volume_bounds(panel.screen, key)
-        } else if dmr_portrait {
+        let bounds = if dmr_portrait {
             dmr_portrait_volume_bounds(key)
         } else {
             playback_control_bounds(portrait, key)

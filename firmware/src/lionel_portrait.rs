@@ -51,20 +51,14 @@ pub(crate) fn dmr_volume_point(x: u16, y: u16) -> Option<(u16, u16)> {
 }
 
 /// Map portrait controls onto the existing shared landscape state machine.
-pub(crate) fn fm_rds_point(panel: &Panel, x: u16, y: u16) -> Option<(u16, u16)> {
-    use crate::lionel_analyzer_ui::{af_bounds, af_key, fm_volume_bounds};
-    use crate::lionel_drm::{VOLUME_DOWN, VOLUME_UP, playback_control_bounds};
-    let point = Point::new(i32::from(x), i32::from(y));
-    let logical = if panel.is_rds_af_page() && let Some(key) = af_key(true, point) {
-        af_bounds(false, key)?.center()
-    } else if panel.is_fm_test_view() {
-        let key = [VOLUME_DOWN, VOLUME_UP].into_iter().find(|&key|
-            fm_volume_bounds(panel.screen, key).is_some_and(|bounds| bounds.contains(point))
-        )?;
-        playback_control_bounds(false, key)?.center()
-    } else {
+pub(crate) fn rds_af_point(panel: &Panel, x: u16, y: u16) -> Option<(u16, u16)> {
+    use crate::lionel_analyzer_ui::{af_bounds, af_key};
+    if !panel.is_rds_af_page() {
         return None;
-    };
+    }
+    let point = Point::new(i32::from(x), i32::from(y));
+    let key = af_key(true, point)?;
+    let logical = af_bounds(false, key)?.center();
     Some((logical.x as u16, logical.y as u16))
 }
 
@@ -133,12 +127,6 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if matches!(screen, Screen::DrmStations | Screen::DrmScan) {
         let key = crate::lionel_drm_schedule::key(true, x, y)?;
         let center = crate::lionel_drm_schedule::bounds(false, key)?.center();
-        return Some((center.x as u16, center.y as u16));
-    }
-    if screen == Screen::FmAnalysis {
-        use crate::lionel_analyzer_ui::{fm_bounds, fm_key};
-        let key = fm_key(true, Point::new(i32::from(x), i32::from(y)))?;
-        let center = fm_bounds(false, key)?.center();
         return Some((center.x as u16, center.y as u16));
     }
     if screen == Screen::RdsDetails {
@@ -484,13 +472,8 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if panel.is_fm_test_view() {
-        crate::lionel_drm::draw_playback_volume(target, panel, s, true)?;
-    }
-    match panel.screen {
-        Screen::FmAnalysis => return crate::lionel_analyzer_ui::draw_fm(target, panel, s, true),
-        Screen::RdsDetails => return crate::lionel_analyzer_ui::draw_rds_details(target, panel, s, true),
-        _ => {}
+    if panel.screen == Screen::RdsDetails {
+        return crate::lionel_analyzer_ui::draw_rds_details(target, panel, s, true);
     }
     if panel.screen == Screen::Decoder {
         if panel.is_dmr_view() {

@@ -189,16 +189,13 @@ pub enum Screen {
     CwPitch,
     Squelch,
     LfAntenna,
-    FmAnalysis,
-    RdsDetails,
+    RdsDetails = 31,
     Spectrum,
     StationDecoder = 35,
     DecoderStations,
     DecoderHistory,
     DrmStations,
-    FmEnvelope,
-    FmSpectrum,
-    UsbDrive,
+    UsbDrive = 41,
     DrmScan,
     MoreNext,
     AudioSpectrum,
@@ -312,6 +309,7 @@ pub struct Panel {
     pub decoder_page: u8,
     pub decoder_page_count: u8,
     pub decoder_cycle_percent: u8,
+    pub ft_searching: bool,
     message_history: MessageHistory,
     preset_page: usize,
     pub usb_drive_status: UsbDriveStatus,
@@ -319,11 +317,7 @@ pub struct Panel {
     preset_failed: bool,
     pub drm_available: bool,
     pub drm: crate::lionel_drm::Status,
-    pub fm_report: Option<crate::lionel_analyzer::FmReport>,
-    pub fm_spectrum_view: crate::lionel_analyzer::FmSpectrumView,
-    pub fm_spectrum: Option<crate::lionel_analyzer::FmSpectrum>,
     pub rds_quality: Option<crate::lionel_rds::Quality>,
-    pub fm_envelope: crate::lionel_analyzer::EnvelopeTrace,
     pub rds_data: Option<crate::lionel_rds::Data>,
     rds_back: Screen,
     rds_af_pressed: Option<u32>,
@@ -392,12 +386,7 @@ impl Panel {
     }
 
     fn has_playback_controls(&self) -> bool {
-        self.screen.has_playback_controls() || self.is_dmr_view() || self.is_fm_test_view()
-    }
-
-    pub(crate) fn is_fm_test_view(&self) -> bool {
-        matches!(self.screen, Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum)
-            || self.screen == Screen::RdsDetails && self.rds_back == Screen::FmAnalysis
+        self.screen.has_playback_controls() || self.is_dmr_view()
     }
 
     pub(crate) fn is_rds_af_page(&self) -> bool {
@@ -412,11 +401,7 @@ impl Panel {
     }
 
     pub(crate) fn recovers_unreported_lift(&self) -> bool {
-        match self.captured_key() {
-            Some(crate::lionel_analyzer_ui::FM_ENVELOPE) if self.screen == Screen::FmAnalysis => true,
-            Some(_) if self.is_rds_af_page() => self.rds_af_pressed.is_some(),
-            _ => false,
-        }
+        self.is_rds_af_page() && self.captured_key().is_some() && self.rds_af_pressed.is_some()
     }
 
     pub fn rds_af_completed(&mut self, accepted: bool) {
@@ -474,7 +459,6 @@ impl Panel {
         match self.screen {
             Screen::Decoder | Screen::DecoderHistory | Screen::DecoderPresets | Screen::Mt63Settings | Screen::RdsDetails
             | Screen::StationDecoder | Screen::DecoderStations => self.decoder,
-            Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum => Some(DecoderKind::FmAnalysis),
             Screen::Spectrum => Some(DecoderKind::Spectrum),
             Screen::AudioSpectrum => Some(DecoderKind::AudioSpectrum),
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
@@ -656,11 +640,11 @@ impl Panel {
         if self.screen == Screen::MoreNext {
             [if self.drm_available { "DRM SCHEDULE" } else { "" },
              if self.drm_available { "HF SCAN" } else { "" },
-             if self.drm_available { "MF SCAN" } else { "" }, "FM ANALYSIS", "", ""]
+             if self.drm_available { "MF SCAN" } else { "" }, "", "", ""]
         } else if cfg!(feature = "basic-receiver") {
             ["SETTINGS", "", "", "", "", ""]
         } else {
-            ["SETTINGS", "DECODERS", "RDS", "RF SPC", "AUDIO SPC", "MORE..."]
+            ["SETTINGS", "DECODERS", "RDS", "RF SPC", "AUDIO SPC", if self.drm_available { "MORE..." } else { "" }]
         }
     }
 
@@ -867,15 +851,6 @@ impl Panel {
                 .map(|index| index as u8 + 1);
         }
         let position = Point::new(i32::from(x), i32::from(y));
-        if self.screen == Screen::FmAnalysis {
-            return crate::lionel_analyzer_ui::fm_key(false, position);
-        }
-        if self.screen == Screen::FmEnvelope {
-            return None;
-        }
-        if self.screen == Screen::FmSpectrum {
-            return crate::lionel_analyzer_ui::fm_spectrum_key(position);
-        }
         if self.screen == Screen::RdsDetails {
             if self.is_rds_af_page() && let Some(key) = crate::lionel_analyzer_ui::af_key(false, position) {
                 return (!self.rds_af_tuning && self.rds_af_hz(key).is_some()).then_some(key);
@@ -1155,8 +1130,6 @@ impl Panel {
                 Screen::More => Screen::Home,
                 Screen::MoreNext => Screen::More,
                 Screen::Spectrum | Screen::AudioSpectrum => Screen::More,
-                Screen::FmAnalysis => Screen::MoreNext,
-                Screen::FmEnvelope | Screen::FmSpectrum => Screen::FmAnalysis,
                 Screen::RdsDetails => {
                     self.decoder = None;
                     self.rds_back
@@ -1263,15 +1236,10 @@ impl Panel {
                         self.spectrum_waterfall = if index == 3 { settings.rf_waterfall } else { settings.audio_waterfall };
                         self.screen = if index == 3 { Screen::Spectrum } else { Screen::AudioSpectrum };
                     }
-                    5 => self.screen = Screen::MoreNext,
+                    5 if self.drm_available => self.screen = Screen::MoreNext,
                     _ => {}
                 },
                 Screen::MoreNext => match index {
-                    3 => {
-                        self.fm_report = None;
-                        self.decoder_text.clear();
-                        self.screen = Screen::FmAnalysis;
-                    }
                     0 => {
                         self.drm_station_failed = false;
                         self.screen = Screen::DrmStations;
@@ -1335,24 +1303,6 @@ impl Panel {
                     7 => self.drm_scan_page = (self.drm_scan_page + 1).min(self.drm_scan_page().1 - 1),
                     _ => {}
                 },
-                Screen::FmAnalysis => match key {
-                    crate::lionel_analyzer_ui::FM_ENVELOPE => self.screen = Screen::FmEnvelope,
-                    crate::lionel_analyzer_ui::FM_RDS => self.open_rds_details(Screen::FmAnalysis),
-                    crate::lionel_analyzer_ui::FM_SPECTRUM => {
-                        self.fm_spectrum = None;
-                        self.fm_spectrum_view = Default::default();
-                        self.screen = Screen::FmSpectrum;
-                    }
-                    _ => {}
-                },
-                Screen::FmSpectrum => {
-                    if let Some(view) = crate::lionel_analyzer::FmSpectrumView::from_code(u32::from(key))
-                        && view != self.fm_spectrum_view
-                    {
-                        self.fm_spectrum_view = view;
-                        self.fm_spectrum = None;
-                    }
-                }
                 Screen::Spectrum | Screen::AudioSpectrum => match key {
                     1 => {
                         self.spectrum_waterfall = !self.spectrum_waterfall;
@@ -2763,12 +2713,14 @@ pub(crate) fn draw_decoder_cycle<D: DrawTarget<Color = Rgb565>>(
 
 /// Rows to repaint in the cached frame. Repaint the entire bar, including
 /// the track, before sending the frame to the panel.
-pub fn decoder_cycle_damage(panel: &Panel) -> core::ops::Range<usize> {
+pub fn decoder_cycle_damage(panel: &Panel, search_changed: bool) -> core::ops::Range<usize> {
     let portrait = panel.display_orientation() % 2 == 1;
     let bounds = decoder_cycle_bounds(panel, portrait);
     if portrait {
         let y = bounds.top_left.y as usize;
-        return y..y + bounds.size.height as usize;
+        // The portrait search label sits on the mode line above the frequency.
+        let first = if search_changed { 80 } else { y };
+        return first..y + bounds.size.height as usize;
     }
     let end = 640 - bounds.top_left.x as usize;
     end - bounds.size.width as usize..end
@@ -2849,6 +2801,10 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
         (Point::new(141, 22), Point::new(219, 22), Point::new(141, 50))
     };
     Text::new(kind.name(), heading, title).draw(target)?;
+    if match_message_font && panel.ft_searching {
+        let at = Point::new(if portrait { 51 } else { 395 }, heading.y);
+        Text::new("DECODING", at, MonoTextStyle::new(&FONT_8X13, ACCENT)).draw(target)?;
+    }
     draw_decoder_frequency(target, settings.frequency, frequency, title)?;
     draw_slot_count(target, panel, portrait)?;
     draw_decoder_cycle(target, panel, portrait)?;
@@ -2909,7 +2865,6 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
     settings: &Settings,
-    clip: &Rectangle,
 ) -> Result<(), D::Error> {
     let screen = panel.screen;
     if screen == Screen::Home {
@@ -3026,15 +2981,6 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         }
         return Ok(());
     }
-    if screen == Screen::FmAnalysis {
-        return crate::lionel_analyzer_ui::draw_fm(target, panel, settings, false);
-    }
-    if screen == Screen::FmEnvelope {
-        return crate::lionel_analyzer_ui::draw_envelope(target, panel, clip);
-    }
-    if screen == Screen::FmSpectrum {
-        return crate::lionel_analyzer_ui::draw_fm_spectrum(target, panel, clip);
-    }
     if screen == Screen::RdsDetails {
         return crate::lionel_analyzer_ui::draw_rds_details(target, panel, settings, false);
     }
@@ -3086,7 +3032,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline | Screen::DrmStations | Screen::DrmScan => unreachable!(),
         Screen::Decoder => unreachable!(),
-        Screen::FmAnalysis | Screen::FmEnvelope | Screen::FmSpectrum | Screen::RdsDetails | Screen::Spectrum | Screen::AudioSpectrum => unreachable!(),
+        Screen::RdsDetails | Screen::Spectrum | Screen::AudioSpectrum => unreachable!(),
         Screen::DecoderPresets => unreachable!(),
         Screen::UsbDrive => unreachable!(),
         Screen::Mt63Settings => mt63_labels(settings),
@@ -3210,7 +3156,7 @@ pub(crate) fn draw_clipped<D: DrawTarget<Color = Rgb565>>(
             panel.ready,
         );
     }
-    draw_content(target, panel, settings, clip)?;
+    draw_content(target, panel, settings)?;
     let show_press_outline = if panel.is_choice_screen() {
         panel.pressed_key() == Some(0) // Back is separate from the choices.
     } else {
@@ -3233,7 +3179,7 @@ impl Panel {
     pub fn display_orientation(&self) -> u8 {
         match self.screen {
             Screen::Splash => 2,
-            Screen::AudioSpectrum | Screen::Spectrum | Screen::FmEnvelope | Screen::FmSpectrum => self.orientation & 2,
+            Screen::AudioSpectrum | Screen::Spectrum => self.orientation & 2,
             _ => self.orientation.min(3),
         }
     }
@@ -3270,12 +3216,6 @@ impl Panel {
             && let Some(bounds) = crate::lionel_drm::playback_control_bounds(false, key)
         {
             return Some(bounds);
-        }
-        if screen == Screen::FmAnalysis {
-            return crate::lionel_analyzer_ui::fm_bounds(false, key);
-        }
-        if screen == Screen::FmSpectrum {
-            return crate::lionel_analyzer_ui::fm_spectrum_bounds(key);
         }
         if screen == Screen::RdsDetails && key != 0 {
             return if key == 6 {

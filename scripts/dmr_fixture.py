@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate a deterministic, two-slot DMR Tier II downlink for shielded RF tests."""
 import argparse
+import re
 from pathlib import Path
 
 import numpy as np
@@ -16,10 +17,22 @@ EMB_ROW = (19, 26, 31, 30, 14, 21, 11, 22, 25, 13, 7)
 BS_DATA = 0xDFF57D75DF5D
 BS_VOICE = 0x755FD7DF75F7
 CALLS = ((2931234, 2931), (2935678, 91))
-# DSD ISC AMBE deinterleave schedule, packed as row * 24 + column.
-# See firmware/vendor/mbelib/dsd_dmr_interleave.h for its copyright notice.
-VOICE_TOP = (23,34,22,33,21,32,20,31,19,30,18,29,17,28,16,27,15,26,14,25,13,24,12,58,11,57,10,56,9,55,8,54,7,53,6,52)
-VOICE_BOTTOM = (5,51,4,50,3,49,2,48,1,85,0,84,46,83,45,82,44,81,43,80,42,79,41,78,40,77,39,76,38,75,37,74,36,73,35,72)
+# Use the ISC-licensed DSD interleave table shared with the firmware.
+def voice_positions():
+    path = (Path(__file__).resolve().parents[1]
+            / "firmware/src/third_party/mbelib/dsd_dmr_interleave.h")
+    header = path.read_text()
+    arrays = re.findall(r"^const int r[WXYZ]\[36\] = \{([^}]+)\};", header, re.MULTILINE)
+    rows_top, columns_top, rows_bottom, columns_bottom = [
+        [int(value) for value in array.split(",")] for array in arrays
+    ]
+    return (
+        tuple(row * 24 + column for row, column in zip(rows_top, columns_top, strict=True)),
+        tuple(row * 24 + column for row, column in zip(rows_bottom, columns_bottom, strict=True)),
+    )
+
+
+VOICE_TOP, VOICE_BOTTOM = voice_positions()
 
 
 def bits(value, width):

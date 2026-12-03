@@ -360,6 +360,13 @@ impl SymbolChain {
         }
     }
 
+    pub(super) fn set_msc_iterations(&mut self, iterations: usize) {
+        self.msc_iterations = iterations;
+        if let Some(msc) = self.msc.as_mut() {
+            msc.set_iterations(iterations);
+        }
+    }
+
     /// Set (or update) the MSC configuration once FAC and SDC are known.
     pub fn set_msc_config(&mut self, cfg: Option<MscConfig>, metric: crate::fec::qam::MetricKind) {
         // A config for a different layout (e.g. before the FAC arrived) is harmless:

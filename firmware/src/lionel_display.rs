@@ -422,39 +422,6 @@ mod tests {
     }
 
     #[test]
-    fn fm_plots_match_full_frame_at_strip_boundaries() {
-        use crate::lionel_analyzer::{FmSpectrum, FmSpectrumTraces, FmSpectrumView};
-        let settings = Settings::default();
-        let mut panel = Panel::default();
-        panel.fm_spectrum_view = FmSpectrumView::Audio;
-        panel.fm_spectrum = Some(FmSpectrum {
-            view: FmSpectrumView::Audio,
-            traces: FmSpectrumTraces::Stereo(core::array::from_fn(|channel| {
-                core::array::from_fn(|x| ((x * 13 + 17 * channel) % 101) as u8)
-            })),
-        });
-        for n in 0..480u32 {
-            panel.fm_envelope.push(((n * 103) % 32768) as u16);
-        }
-        for orientation in [0, 2] {
-            panel.orientation = orientation;
-            for screen in [Screen::FmSpectrum, Screen::FmEnvelope] {
-                panel.screen = screen;
-                let mut full = super::Frame::new();
-                full.set_orientation(orientation);
-                lionel_ui::draw(&mut full, &panel, &settings).unwrap();
-                for row in (0..640).step_by(STRIP_ROWS) {
-                    let mut bytes = [0; STRIP_BYTES];
-                    Strip::oriented(row, &mut bytes, orientation).unwrap().draw_panel(&panel, &settings);
-                    let offset = row * NATIVE_WIDTH * 2;
-                    assert_eq!(&full.pixels()[offset..offset + STRIP_BYTES], &bytes,
-                        "{screen:?}, orientation {orientation}, row {row}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn waterfall_cursor_is_above_the_history_and_its_old_column_is_restored() {
         use crate::lionel_spectrum::{COLUMNS, History};
         let mut history = History::default();
@@ -507,11 +474,16 @@ mod tests {
                     previous.set_native_rows(0..640);
                     panel.decoder_cycle_percent = 0;
                     lionel_ui::draw(&mut previous, &panel, &settings).unwrap();
-                    for percent in [33, 98, 0, 12] {
+                    panel.ft_searching = false;
+                    for (percent, searching) in [(33, false), (98, false), (0, false), (12, false),
+                        (12, kind == DecoderKind::Ft8), (12, false)] {
+                        if panel.decoder_cycle_percent == percent && panel.ft_searching == searching { continue; }
+                        let search_changed = panel.ft_searching != searching;
+                        panel.ft_searching = searching;
                         panel.decoder_cycle_percent = percent;
                         lionel_ui::draw(&mut reference, &panel, &settings).unwrap();
                         assert!(reference.pixels() != previous.pixels(), "bar unchanged for {kind:?}");
-                        let damage = lionel_ui::decoder_cycle_damage(&panel);
+                        let damage = lionel_ui::decoder_cycle_damage(&panel, search_changed);
                         let rows = if orientation >= 2 {
                             640 - damage.end..640 - damage.start
                         } else {

@@ -22,10 +22,20 @@ class Uf2Validation(unittest.TestCase):
         basic_dir, basic_features, *_ = build_variant({"LIONEL_BASIC_RECEIVER": "1"})
         self.assertEqual(standard_dir, "")
         self.assertIn("usb-drive", standard_features)
+        self.assertIn("freedv", standard_features)
         self.assertNotIn("drm-sd", standard_features)
         self.assertNotIn("basic-receiver", standard_features)
         self.assertEqual(basic_dir, "lionel-basic")
         self.assertIn("basic-receiver", basic_features)
+        self.assertNotIn("freedv", basic_features)
+
+    def test_drm_builds_also_link_freedv(self):
+        for drm, drm_feature in (("receive", "drm-sd"), ("audio", "drm-hf-audio")):
+            with self.subTest(drm=drm):
+                directory, features, *_ = build_variant({"LIONEL_DRM": drm})
+                self.assertEqual(directory, f"drm-{drm}")
+                self.assertIn(drm_feature, features)
+                self.assertIn("freedv", features)
 
     def test_cargo_executable_uses_reported_path(self):
         manifest = Path("/workspace/firmware/Cargo.toml")

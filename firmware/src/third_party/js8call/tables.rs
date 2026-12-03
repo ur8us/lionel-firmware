@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // JS8 over-the-air tables from JS8Call a7ff1be0b389d287fdc56e2ea0d06962aa68127d.
 pub(super) const CHECKS: [[u8; 7]; 87] = [
     [1, 30, 60, 89, 118, 147, 0],

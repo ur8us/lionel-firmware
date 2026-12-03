@@ -8,7 +8,7 @@ use crate::{
     lionel_wspr::{FFT, RATE, Spectrogram},
 };
 
-#[path = "lionel_fst4w_checks.rs"]
+#[path = "third_party/wsjtx/fst4w_checks.rs"]
 mod parity;
 use parity::CHECKS;
 

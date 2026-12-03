@@ -859,6 +859,9 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
         let started = Instant::now();
         #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
         decoder.services.archive_ready(crate::lionel_sd::ready(), archive_capture_ready(), psram_buffer);
+        // 32 blocks at 24 ksps represent 85 ms of queued I/Q. Prioritize
+        // catching up as soon as the internal queue grows or PSRAM spill is in use.
+        decoder.allow_msc_refinement(IQ.pending() <= 32 && IQ_SPILL.pending() == 0);
         decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
             queue_audio(command, current, id, &params.type9_bytes, data, crc);
         });

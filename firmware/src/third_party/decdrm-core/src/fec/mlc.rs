@@ -530,6 +530,10 @@ impl MlcDecoder {
         &self.params
     }
 
+    pub(crate) fn set_iterations(&mut self, iterations: usize) {
+        self.iterations = if self.params.mapping == Mapping::Qam4 { 0 } else { iterations };
+    }
+
     pub(crate) fn with_quantized_trellis(mut self, enabled: bool) -> Self {
         self.quantized = enabled;
         self
@@ -693,9 +697,26 @@ impl MlcDecoder {
             d.clear();
         }
 
+        // The exact-constellation scratch is idle during soft decoding. Borrow its
+        // allocation for the final level's feedback instead of growing a frame buffer.
+        let reuse_symbols = self.iterations > 0 && self.quantized
+            && matches!(p.mapping, Mapping::Qam16 | Mapping::Qam64Sm)
+            && self.hard_symbols.capacity() >= metrics.len();
+        if reuse_symbols {
+            core::mem::swap(&mut self.hard_symbols, &mut self.decided[nl - 1]);
+            self.decided[nl - 1].clear();
+        }
         for pass in 0..=self.iterations {
+            let mut unchanged = reuse_symbols && pass > 0;
             let mut all_exact = pass == 0;
             for j in 0..nl {
+                // The last level already saw all earlier decisions on the previous
+                // pass. Identical decisions produce identical metrics and output.
+                if unchanged {
+                    if j == nl - 1 { break; }
+                    self.hard_bits.clear();
+                    self.hard_bits.extend_from_slice(&self.info[j]);
+                }
                 let il = p.levels[j].interleaver.map(|i| &self.interleavers[i]);
                 p.mapping.write_metrics_into(
                     cells,
@@ -720,6 +741,9 @@ impl MlcDecoder {
                         .decode(metrics, &self.masks[j], &mut self.info[j])
                 });
 
+                if unchanged {
+                    unchanged = self.hard_bits == self.info[j];
+                }
                 let extra_pass_needed = pass < self.iterations && !(all_exact && j + 1 == nl);
                 if extra_pass_needed || j < last_branch {
                     let mut c = core::mem::take(&mut self.decided[j]);
@@ -730,11 +754,14 @@ impl MlcDecoder {
                     self.decided[j] = c;
                 }
             }
-            if all_exact {
+            if all_exact || unchanged {
                 break;
             }
         }
 
+        if reuse_symbols {
+            core::mem::swap(&mut self.hard_symbols, &mut self.decided[nl - 1]);
+        }
         p.departition(&self.info, out);
         dispersal::apply(out, p.bits_vspp);
         info
@@ -879,6 +906,36 @@ mod tests {
                 for mapping in [Mapping::Qam4, Mapping::Qam16] {
                     roundtrip(MlcParams::sdc(mapping, map.sdc_cells_per_superframe), 1);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn reusing_hard_decision_scratch_preserves_refined_bits() {
+        let map = CellMap::new(RobustnessMode::B, SpectrumOccupancy::SO_3).unwrap();
+        for mapping in [Mapping::Qam16, Mapping::Qam64Sm] {
+            let protection = MscProtection { part_a: 0, part_b: 1, hierarchical: 0 };
+            let params = MlcParams::msc(mapping, map.msc_cells_per_frame, protection, 60);
+            let mut symbols = Vec::new();
+            MlcEncoder::new(params.clone()).encode(&bits(params.total_bits(), 7), &mut symbols);
+            let cells: Vec<_> = symbols.into_iter().enumerate().map(|(i, mut sig)| {
+                if i % 13 == 0 { sig.re += 0.9; }
+                EqCell { sig, chan: 1.0 }
+            }).collect();
+            let count = mapping.coded_bits_per_level(cells.len());
+            let mut metrics = vec![BitMetric::ERASURE; count];
+            let mut reference = MlcDecoder::new(params.clone(), 0).with_quantized_trellis(true);
+            let mut reused = MlcDecoder::new(params, 0).with_quantized_trellis(true);
+            reused.hard_symbols.reserve_exact(count);
+            for passes in [1, 0, 2, 1] {
+                let mut expected = Vec::new();
+                let mut actual = Vec::new();
+                reference.set_iterations(passes);
+                reused.set_iterations(passes);
+                reference.decode_soft(&cells, &mut expected, &mut metrics);
+                reused.decode_soft(&cells, &mut actual, &mut metrics);
+                assert_eq!(actual, expected);
+                assert!(reused.hard_symbols.capacity() >= count);
             }
         }
     }

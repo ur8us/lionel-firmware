@@ -20,56 +20,6 @@ const FM_RATE: f32 = 160_000.0;
 const FM_SLICE: u32 = 1_600;
 const FM_REPORT_SLICES: u32 = 25;
 pub(crate) const FM_REFERENCE_DEVIATION_HZ: u32 = 75_000;
-pub(crate) const ENVELOPE_COLUMNS: usize = 480;
-pub(crate) const ENVELOPE_SECONDS: usize = 60;
-pub(crate) const ENVELOPE_MAX_PERCENT: u8 = 100;
-pub(crate) const EMPTY_ENVELOPE_COLUMN: u8 = u8::MAX;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EnvelopeTrace {
-    pub(crate) levels: [u8; ENVELOPE_COLUMNS],
-    pub(crate) next: usize,
-}
-
-impl EnvelopeTrace {
-    pub const fn new() -> Self {
-        Self { levels: [EMPTY_ENVELOPE_COLUMN; ENVELOPE_COLUMNS], next: 0 }
-    }
-
-    pub fn push(&mut self, peak: u16) {
-        let percent = (u32::from(peak) * u32::from(ENVELOPE_MAX_PERCENT) + 16_384) / 32_768;
-        self.levels[self.next] = percent.min(u32::from(ENVELOPE_MAX_PERCENT)) as u8;
-        self.next = (self.next + 1) % ENVELOPE_COLUMNS;
-    }
-}
-
-impl Default for EnvelopeTrace {
-    fn default() -> Self { Self::new() }
-}
-
-/// Peak detector for the receiver's 48 ksps L+R audio.
-#[derive(Default)]
-pub struct EnvelopeSampler {
-    filled: usize,
-    peak: u16,
-}
-
-impl EnvelopeSampler {
-    pub fn push(&mut self, mut samples: &[i16], mut emit: impl FnMut(u16)) {
-        const WINDOW: usize = 48_000 * ENVELOPE_SECONDS / ENVELOPE_COLUMNS;
-        while !samples.is_empty() {
-            let (head, tail) = samples.split_at(samples.len().min(WINDOW - self.filled));
-            self.peak = head.iter().fold(self.peak, |peak, &sample| peak.max(sample.unsigned_abs()));
-            self.filled += head.len();
-            if self.filled == WINDOW {
-                emit(core::mem::take(&mut self.peak));
-                self.filled = 0;
-            }
-            samples = tail;
-        }
-    }
-}
-
 const DEVIATION_HZ: f32 = FM_REFERENCE_DEVIATION_HZ as f32;
 // Transfer gains through the 240 ksps discriminator and MPX resampler.
 const PILOT_GAIN: f32 = 0.974_544;
@@ -199,7 +149,8 @@ const AUDIO_FILTER: [Biquad; 4] = [
     Biquad::new([1.0, -1.378_356, 1.0, -1.584_122_8, 0.866_931_56]),
     Biquad::new([1.0, -1.482_478_3, 1.0, -1.618_001_8, 0.961_210_1]),
 ];
-pub const FM_STEREO_RATE: u32 = 160_000 / 3;
+#[cfg(test)]
+const FM_STEREO_RATE: u32 = 160_000 / 3;
 
 struct Stereo {
     reference: Pair,
@@ -378,43 +329,6 @@ impl FmAnalyzer {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(u8)]
-pub enum FmSpectrumView {
-    #[default]
-    Rf = 1,
-    Mpx,
-    Audio,
-}
-
-impl FmSpectrumView {
-    pub const fn from_code(code: u32) -> Option<Self> {
-        match code {
-            1 => Some(Self::Rf),
-            2 => Some(Self::Mpx),
-            3 => Some(Self::Audio),
-            _ => None,
-        }
-    }
-}
-
-pub const FM_SCOPE_COLUMNS: usize = 480;
-pub const FM_AUDIO_COLUMNS: usize = (FM_SCOPE_COLUMNS - 12) / 2;
-pub const FM_RF_RATE: u32 = crate::lionel::Mode::Wfm.profile().iq_rate;
-pub const FM_RF_HALF_SPAN_KHZ: i32 = 100;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FmSpectrum {
-    pub view: FmSpectrumView,
-    pub traces: FmSpectrumTraces,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FmSpectrumTraces {
-    Wide([u8; FM_SCOPE_COLUMNS]),
-    Stereo([[u8; FM_AUDIO_COLUMNS]; 2]),
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Spectrum {
     pub bins: [u8; 128],
@@ -536,6 +450,7 @@ mod tests {
 
     #[test]
     fn stereo_spectra_preserve_15_khz_and_reject_the_pilot() {
+        const COLUMNS: usize = 234;
         use crate::lionel_spectrum::FftAnalyzer;
 
         const FFT: usize = 2048;
@@ -554,9 +469,9 @@ mod tests {
             }
         }
         for spectrum in &mut spectra {
-            let levels = spectrum.measure_band::<FM_AUDIO_COLUMNS>(FM_STEREO_RATE, 0, 25_000, true);
+            let levels = spectrum.measure_band::<COLUMNS>(FM_STEREO_RATE, 0, 25_000, true);
             let peak_near = |hz| {
-                let column = hz * FM_AUDIO_COLUMNS / 25_000;
+                let column = hz * COLUMNS / 25_000;
                 levels[column - 2..=column + 2].iter().copied().max().unwrap()
             };
             let audio = peak_near(15_000);
@@ -564,26 +479,6 @@ mod tests {
             assert!(audio >= 70 && pilot <= 8, "audio {} dBFS, pilot {} dBFS",
                 i32::from(audio) - 100, i32::from(pilot) - 100);
         }
-    }
-
-    #[test]
-    fn envelope_uses_linear_pcm_peaks_and_keeps_old_columns_after_wrap() {
-        let mut trace = EnvelopeTrace::default();
-        let mut sampler = EnvelopeSampler::default();
-        let mut audio = [0; 6000];
-        audio[5250] = -16_384;
-        sampler.push(&audio[..350], |peak| trace.push(peak));
-        assert_eq!(trace.next, 0);
-        sampler.push(&audio[350..], |peak| trace.push(peak));
-        assert_eq!(trace.next, 1);
-        assert_eq!(trace.levels[0], 50);
-        for _ in 1..ENVELOPE_COLUMNS {
-            trace.push(8192);
-        }
-        assert_eq!(trace.next, 0);
-        trace.push(i16::MIN.unsigned_abs());
-        assert_eq!(trace.levels[0], 100);
-        assert_eq!(trace.levels[1..], [25; ENVELOPE_COLUMNS - 1]);
     }
 
     #[cfg(feature = "drm-hf")]

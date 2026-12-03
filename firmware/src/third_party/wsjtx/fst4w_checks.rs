@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FST4W (240,74) parity-check matrix, one-based with zero padding.
 // Protocol data from WSJT-X lib/fst4/ldpc_240_74_parity.f90 (Nm).
 // Reference revision 967c85a6119110788b0df3782cf796485b2cee14.

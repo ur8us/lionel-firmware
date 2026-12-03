@@ -588,32 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn fm_plot_pixels_have_separate_fft_bins_across_every_span() {
-        use crate::lionel_analyzer::{FM_AUDIO_COLUMNS, FM_RF_HALF_SPAN_KHZ, FM_RF_RATE, FM_SCOPE_COLUMNS, FM_STEREO_RATE};
-        const SIZE: usize = 2048;
-        let rf_half = FM_RF_HALF_SPAN_KHZ * 1_000;
-        for (rate, low, high, width) in [
-            (FM_RF_RATE as i32, -rf_half, rf_half, FM_SCOPE_COLUMNS),
-            (160_000, 0, 80_000, FM_SCOPE_COLUMNS),
-            (FM_STEREO_RATE as i32, 0, 25_000, FM_AUDIO_COLUMNS),
-        ] {
-            let mut fft = FftAnalyzer::<SIZE, { SIZE / 2 }>::new();
-            let tone = (low + (high - low) / 5) * SIZE as i32 / rate;
-            for n in 0..SIZE {
-                let phase = core::f32::consts::TAU * n as f32 * tone as f32 / SIZE as f32;
-                fft.push((libm::cosf(phase) * 12000.) as i16, (libm::sinf(phase) * 12000.) as i16);
-            }
-            let peak = |row: &[u8]| row.iter().enumerate().max_by_key(|&(_, value)| *value).unwrap().0;
-            let pixel = if width == FM_AUDIO_COLUMNS {
-                peak(&fft.measure_band::<FM_AUDIO_COLUMNS>(rate as u32, low, high, false))
-            } else {
-                peak(&fft.measure_band::<FM_SCOPE_COLUMNS>(rate as u32, low, high, false))
-            };
-            assert!(pixel.abs_diff(width / 5) <= 2, "peak pixel {pixel}");
-        }
-    }
-
-    #[test]
     fn sweep_covers_the_plot_and_hardware_limits() {
         for dial in [MIN_FREQUENCY, 96_800_000, MAX_FREQUENCY] {
             let view = Window::new(dial, SPANS.len() as u8 - 1);

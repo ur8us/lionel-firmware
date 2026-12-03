@@ -71,12 +71,7 @@ fn drm_station_picker_pages_and_retunes_in_every_rotation() {
         };
         let menu = if portrait { (80, 490) } else { (550, 130) };
         click(&mut panel, &mut receiver, menu);
-        assert_eq!(panel.screen, Screen::MoreNext);
-        let unavailable = if portrait { (86, 95) } else { (200, 40) };
-        click(&mut panel, &mut receiver, unavailable);
-        assert_eq!(panel.screen, Screen::MoreNext);
-        let back = if portrait { (86, 25) } else { (54, 138) };
-        click(&mut panel, &mut receiver, back);
+        assert_eq!(panel.screen, Screen::More);
         panel.drm_available = true;
         click(&mut panel, &mut receiver, menu);
         assert_eq!(panel.screen, Screen::MoreNext);
@@ -167,7 +162,7 @@ fn drm_station_picker_pages_and_retunes_in_every_rotation() {
 
 #[test]
 #[cfg(not(feature = "basic-receiver"))]
-fn analysis_screens_keep_the_receiver_and_orientation() {
+fn rds_and_spectrum_keep_the_receiver_and_orientation() {
     use astra918_firmware::lionel_decoder::DecoderKind;
     let mut panel = Panel::default();
     let mut receiver = Receiver::default();
@@ -175,35 +170,11 @@ fn analysis_screens_keep_the_receiver_and_orientation() {
     panel.orientation = 3;
     panel.screen = Screen::More;
     tap(&mut panel, &mut receiver, 550, 130);
+    assert_eq!(panel.screen, Screen::More);
+    panel.drm_available = true;
+    tap(&mut panel, &mut receiver, 550, 130);
+    assert_eq!(panel.screen, Screen::MoreNext);
     tap(&mut panel, &mut receiver, 200, 130);
-    assert_eq!(panel.screen, Screen::FmAnalysis);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::FmAnalysis));
-    assert_eq!(panel.display_orientation(), 3);
-    tap(&mut panel, &mut receiver, 550, 25);
-    assert_eq!(panel.screen, Screen::FmEnvelope);
-    assert_eq!(panel.display_orientation(), 2);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::FmAnalysis));
-    tap(&mut panel, &mut receiver, 95, 38);
-    assert!(receiver.applied().volume > original.volume);
-    tap(&mut panel, &mut receiver, 33, 38);
-    tap(&mut panel, &mut receiver, 50, 140);
-    assert_eq!(panel.screen, Screen::FmAnalysis);
-    tap(&mut panel, &mut receiver, 550, 140);
-    assert_eq!(panel.screen, Screen::FmSpectrum);
-    assert_eq!(panel.display_orientation(), 2);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::FmAnalysis));
-    tap(&mut panel, &mut receiver, 490, 18);
-    assert_eq!(panel.fm_spectrum_view, astra918_firmware::lionel_analyzer::FmSpectrumView::Mpx);
-    tap(&mut panel, &mut receiver, 586, 18);
-    assert_eq!(panel.fm_spectrum_view, astra918_firmware::lionel_analyzer::FmSpectrumView::Audio);
-    tap(&mut panel, &mut receiver, 50, 140);
-    assert_eq!(panel.screen, Screen::FmAnalysis);
-    tap(&mut panel, &mut receiver, 550, 81);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::Rds));
-    assert_eq!(panel.screen, Screen::RdsDetails);
-    tap(&mut panel, &mut receiver, 50, 140);
-    assert_eq!(panel.screen, Screen::FmAnalysis);
-    tap(&mut panel, &mut receiver, 50, 140);
     assert_eq!(panel.screen, Screen::MoreNext);
     tap(&mut panel, &mut receiver, 50, 140);
     tap(&mut panel, &mut receiver, 550, 40);
@@ -850,23 +821,6 @@ fn rds_af_buttons_cover_the_full_list_in_all_orientations() {
             assert_eq!(panel.decoder_page, AF_PAGE);
         }
     }
-}
-
-#[test]
-#[cfg(not(feature = "basic-receiver"))]
-fn fm_envelope_recovers_a_missing_lift_and_accepts_the_next_tap() {
-    use astra918_firmware::lionel_touch::{Contact, Point, Tracker};
-    let mut panel = Panel::default();
-    panel.screen = Screen::FmAnalysis;
-    let settings = astra918_firmware::lionel::Settings::default();
-    let mut tracker = Tracker::default();
-    tracker.update(&mut panel, Contact::Pressed(Point { x: 550, y: 25 }), settings);
-    assert!(panel.pressed_bounds().is_some());
-    tracker.update(&mut panel, Contact::Expired, settings);
-    assert_eq!(panel.screen, Screen::FmEnvelope);
-    tracker.update(&mut panel, Contact::Pressed(Point { x: 50, y: 140 }), settings);
-    tracker.update(&mut panel, Contact::Released, settings);
-    assert_eq!(panel.screen, Screen::FmAnalysis);
 }
 
 #[test]

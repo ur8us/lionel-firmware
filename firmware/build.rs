@@ -87,7 +87,7 @@ fn main() {
 
     let mut ft8 = cc::Build::new();
     ft8.include("vendor/ft8/ft8")
-        .include("vendor/ft8/fft")
+        .include("src/third_party/kissfft")
         .define("KISS_FFT_USE_ALLOCA", None)
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
@@ -108,7 +108,7 @@ fn main() {
         ft8.file(format!("vendor/ft8/ft8/{name}.c"));
     }
     for name in ["kiss_fft", "kiss_fftr"] {
-        ft8.file(format!("vendor/ft8/fft/{name}.c"));
+        ft8.file(format!("src/third_party/kissfft/{name}.c"));
     }
     ft8.file("vendor/ft8/bridge.c")
         .warnings(false)
@@ -116,14 +116,14 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/ft8");
     if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_none() {
         let mut mbe = cc::Build::new();
-        mbe.include("vendor/mbelib")
+        mbe.include("src/third_party/mbelib")
             .flag_if_supported("-ffunction-sections")
             .flag_if_supported("-fdata-sections");
         for name in ["ambe3600x2450", "ecc", "mbelib", "lionel_bridge"] {
-            mbe.file(format!("vendor/mbelib/{name}.c"));
+            mbe.file(format!("src/third_party/mbelib/{name}.c"));
         }
         mbe.warnings(false).compile("lionel_mbe");
-        println!("cargo:rerun-if-changed=vendor/mbelib");
+        println!("cargo:rerun-if-changed=src/third_party/mbelib");
     }
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
         let output = std::process::Command::new("arm-none-eabi-gcc")

@@ -8,13 +8,18 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 FLASH_START = 0x10000000
 SETTINGS_START = FLASH_START + 16 * 1024 * 1024 - 8192
 RP2350_ARM_S_FAMILY = 0xE48BFF59
 RECEIVER_STACK_TOP = 0x20082000
+CODEC2_REVISION = "310777b1c6f1af0bc7c72f5b32f80f6fd9136962"
+CODEC2_SOURCE_HASH = "09cd6d03f26790f121fce75fa3e6d39f465fe2521d34fb0d0a2bb0e06a243d12"
 
 
 def usb_identity(environ):
@@ -120,9 +125,9 @@ def build_variant(environ):
     clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "150")
     if clock_mhz not in ("150", "180", "240", "252", "288"):
         raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
-    codec2 = bool(environ.get("LIONEL_CODEC2_LIB_DIR"))
     js8_dictionary = bool(environ.get("LIONEL_JS8_SOURCE"))
-    basic = basic_requested and drm == "off" and not codec2 and not js8_dictionary
+    basic = basic_requested and drm == "off" and not js8_dictionary
+    codec2 = not basic
     if basic:
         directory = "lionel-basic"
     elif drm == "off" and requested_drm is not None:
@@ -131,9 +136,8 @@ def build_variant(environ):
         directory = "drm-" + drm
     else:
         directory = ""
-    if codec2 or js8_dictionary:
-        suffix = ("-freedv" if codec2 else "") + ("-js8" if js8_dictionary else "")
-        directory = ("lionel" if drm == "off" else directory) + suffix
+    if js8_dictionary:
+        directory = ("lionel" if drm == "off" else directory) + "-js8"
     if clock_mhz != "150":
         directory = f"{directory or 'lionel'}-{clock_mhz}mhz"
     features = ["device", "board-lionel", *drm_features[drm]]
@@ -144,6 +148,50 @@ def build_variant(environ):
     if codec2:
         features.append("freedv")
     return directory, features, drm, clock_mhz, basic, codec2, js8_dictionary
+
+
+def codec2_library_dir(root, environ):
+    override = environ.get("LIONEL_CODEC2_LIB_DIR")
+    if override:
+        directory = Path(override).resolve()
+        if not (directory / "libcodec2.a").is_file():
+            raise FileNotFoundError(f"LIONEL_CODEC2_LIB_DIR has no libcodec2.a: {directory}")
+        return directory
+
+    cache = root / "artifacts" / "bench-deps"
+    toolchain = root / "scripts" / "codec2-cortex-m33.cmake"
+    profile_hash = hashlib.sha256(toolchain.read_bytes()).hexdigest()[:12]
+    directory = cache / f"codec2-{CODEC2_REVISION[:12]}-arm-{profile_hash}"
+    library = directory / "libcodec2.a"
+    if library.is_file():
+        return directory
+
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="codec2-", dir=cache) as temporary:
+        stage = Path(temporary)
+        archive = cache / "codec2.tar.gz"
+        download = archive
+        if not archive.is_file():
+            if environ.get("CARGO_NET_OFFLINE") == "true":
+                raise FileNotFoundError(f"Offline build requires the pinned Codec 2 archive at {archive}")
+            url = f"https://codeload.github.com/drowe67/codec2/tar.gz/{CODEC2_REVISION}"
+            download = stage / archive.name
+            with urllib.request.urlopen(url, timeout=30) as response, download.open("wb") as target:
+                shutil.copyfileobj(response, target)
+        if hashlib.sha256(download.read_bytes()).hexdigest() != CODEC2_SOURCE_HASH:
+            raise ValueError(f"Codec 2 archive checksum mismatch: {download}")
+        if download != archive:
+            os.replace(download, archive)
+        with tarfile.open(archive, "r:gz") as source:
+            source.extractall(stage, filter="data")
+        build = stage / "build"
+        subprocess.run(["cmake", "-S", str(stage / f"codec2-{CODEC2_REVISION}"),
+                        "-B", str(build), f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+                        "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF"], check=True)
+        subprocess.run(["cmake", "--build", str(build), "--target", "codec2"], check=True)
+        directory.mkdir(parents=True, exist_ok=True)
+        os.replace(build / "src" / library.name, library)
+    return directory
 
 
 def main():
@@ -158,6 +206,8 @@ def main():
     build_env = os.environ.copy()
     build_env["LIONEL_CLOCK_MHZ"] = clock_mhz
     build_env.setdefault("SOURCE_DATE_EPOCH", str(int(time.time())))
+    if codec2:
+        build_env["LIONEL_CODEC2_LIB_DIR"] = str(codec2_library_dir(root, build_env))
     build = subprocess.run(
         [
             "cargo", "rustc", "--locked", "--release", "--message-format=json-render-diagnostics", "-p", "astra918-firmware",

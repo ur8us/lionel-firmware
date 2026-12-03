@@ -368,6 +368,16 @@ impl Receiver {
         &self.status
     }
 
+    /// Change the number of refinement passes while preserving the deinterleaver history.
+    pub fn set_msc_iterations(&mut self, iterations: usize) {
+        if self.cfg.msc_iterations != iterations {
+            self.cfg.msc_iterations = iterations;
+            if let Some(chain) = self.chain.as_mut() {
+                chain.set_msc_iterations(iterations);
+            }
+        }
+    }
+
     /// Set the MSC decoding parameters (from FAC + SDC multiplex description). MSC
     /// frames are only decoded once this is known. `None` stops MSC decoding.
     pub fn set_msc_config(&mut self, cfg: Option<MscConfig>) {

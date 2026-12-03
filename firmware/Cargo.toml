@@ -2,7 +2,7 @@
 name = "astra918-firmware"
 version = "0.1.0"
 edition = "2024"
-license = "MIT AND BSD-3-Clause"
+license = "GPL-3.0-or-later"
 
 [features]
 default = []

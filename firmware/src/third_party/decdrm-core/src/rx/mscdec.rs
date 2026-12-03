@@ -64,6 +64,10 @@ impl MscDecoder {
         self
     }
 
+    pub(super) fn set_iterations(&mut self, iterations: usize) {
+        self.dec.set_iterations(iterations);
+    }
+
     pub(super) fn with_quantized_trellis(mut self, enabled: bool) -> Self {
         self.dec = self.dec.with_quantized_trellis(enabled);
         self

@@ -76,7 +76,6 @@ pub enum DecoderKind {
     Js8 = 12,
     FreeDv700d = 13,
     FreeDv1600 = 14,
-    FmAnalysis = 15,
     AudioSpectrum = 16,
     Ft2 = 17,
     Mt63 = 18,
@@ -122,7 +121,6 @@ impl DecoderKind {
             12 => Some(Self::Js8),
             13 => Some(Self::FreeDv700d),
             14 => Some(Self::FreeDv1600),
-            15 => Some(Self::FmAnalysis),
             16 => Some(Self::AudioSpectrum),
             17 => Some(Self::Ft2),
             18 => Some(Self::Mt63),
@@ -171,7 +169,6 @@ impl DecoderKind {
             Self::Js8 => "JS8 NORMAL",
             Self::FreeDv700d => "FREEDV 700D",
             Self::FreeDv1600 => "FREEDV 1600",
-            Self::FmAnalysis => "FM ANALYSIS",
             Self::Dmr => "DMR",
             Self::Dpmr => "dPMR",
             Self::Spectrum => "SPECTRUM",
@@ -350,10 +347,6 @@ pub fn station_receiver_settings(
         settings.mode = Mode::Nfm;
         return Some(settings);
     }
-    if kind == DecoderKind::FmAnalysis && settings.mode != Mode::Wfm {
-        settings.mode = Mode::Wfm;
-        return Some(settings);
-    }
     let carrier = kind.station_frequency()?;
     match kind {
         DecoderKind::Dcf77 | DecoderKind::Eczas225 => {
@@ -474,7 +467,7 @@ impl DecoderResult {
             DecoderKind::Sitor => "SEARCHING SITOR-B",
             DecoderKind::Js8 => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
-            DecoderKind::FmAnalysis | DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
+            DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
             DecoderKind::Dmr => "SEARCHING DMR",
             DecoderKind::Dpmr => "SEARCHING dPMR",
         });

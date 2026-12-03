@@ -17,8 +17,6 @@ mod lionel_screenshot;
 mod lionel_dmr_runtime;
 #[cfg(not(feature = "basic-receiver"))]
 mod lionel_voice_buffer;
-#[cfg(not(feature = "basic-receiver"))]
-mod lionel_fm_scope;
 #[cfg(feature = "drm-hf")]
 mod lionel_drm_runtime;
 #[cfg(all(feature = "usb-drive", not(feature = "basic-receiver")))]
@@ -218,10 +216,6 @@ static LCD_DRAW_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FRAME_US_MAX: AtomicU32 = AtomicU32::new(0);
 static LCD_FAULTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "basic-receiver"))]
-static FM_ANALYSIS_UPDATES: AtomicU32 = AtomicU32::new(0);
-static FM_WORK_BLOCKS: AtomicU32 = AtomicU32::new(0);
-static FM_WORK_GAPS: AtomicU32 = AtomicU32::new(0);
-#[cfg(not(feature = "basic-receiver"))]
 mod lionel_spectrum_runtime;
 static SPEAKER_DMA_STALLS: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_PIO_STALLS: AtomicU32 = AtomicU32::new(0);
@@ -417,15 +411,8 @@ static DECODER_AUDIO: Channel<CriticalSectionRawMutex, AudioBlock, DECODER_AUDIO
     Channel::new();
 static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_RESULT_CAPACITY> =
     Channel::new();
-static FM_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_analyzer::FmReport)> =
-    Signal::new();
 #[cfg(not(feature = "basic-receiver"))]
 static RDS_REPORT: Signal<CriticalSectionRawMutex, (u32, lionel_rds::Data, lionel_rds::Quality)> = Signal::new();
-#[cfg(not(feature = "basic-receiver"))]
-static FM_ENVELOPE_SESSION: AtomicU32 = AtomicU32::new(0);
-#[cfg(not(feature = "basic-receiver"))]
-static FM_ENVELOPE_DATA: Shared<astra918_firmware::lionel_analyzer::EnvelopeTrace> =
-    Mutex::new(RefCell::new(astra918_firmware::lionel_analyzer::EnvelopeTrace::new()));
 static DECODER_CLOCK: Channel<
     CriticalSectionRawMutex,
     (u32, lionel_dcf77::DateTime, u64),
@@ -441,6 +428,8 @@ static FT8_ASSISTED_TOTAL: AtomicU32 = AtomicU32::new(0);
 static FT8_DEEP_TOTAL: AtomicU32 = AtomicU32::new(0);
 static FT8_MAX_STEP_US: AtomicU32 = AtomicU32::new(0);
 static FT8_MAX_REPLAY_US: AtomicU32 = AtomicU32::new(0);
+// Active decoder command (including its generation), or zero between searches.
+static FT_SEARCH_COMMAND: AtomicU32 = AtomicU32::new(0);
 static FT4_SEARCH_US: AtomicU32 = AtomicU32::new(0);
 static FT2_SEARCH_US: AtomicU32 = AtomicU32::new(0);
 static FT4_LATE_SLOTS: AtomicU32 = AtomicU32::new(0);
@@ -905,11 +894,6 @@ fn receive_mt63(memory: &mut [MaybeUninit<u64>], command: u32) {
 #[cfg(not(feature = "basic-receiver"))]
 #[inline(never)]
 fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: DecoderKind) {
-    #[cfg(not(feature = "basic-receiver"))]
-    if kind == DecoderKind::FmAnalysis {
-        lionel_fm_scope::receive(command);
-        return;
-    }
     if kind == DecoderKind::Spectrum {
         lionel_spectrum_runtime::receive(command);
         return;
@@ -982,6 +966,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut rds_rate_window = None;
     let mut rds_rate = 0;
     while command == DECODER_COMMAND.load(Ordering::Acquire) {
+        let was_searching = ft_pending;
         if announcement_pending {
             announcement_pending = DECODER_RESULTS
                 .try_send(DecoderResult::placeholder(command, kind))
@@ -1540,10 +1525,14 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             }
         }
+        if was_searching != ft_pending {
+            FT_SEARCH_COMMAND.store(if ft_pending { command } else { 0 }, Ordering::Release);
+        }
         if !ft_pending && fst_search_slot.is_none() && completed_slot.is_none() {
             cortex_m::asm::wfe();
         }
     }
+    FT_SEARCH_COMMAND.store(0, Ordering::Release);
 }
 
 fn audio_active(active: bool) {
@@ -2108,7 +2097,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut pending_ui = PendingUi::new();
     let mut deferred_touch = None;
     #[cfg(not(feature = "basic-receiver"))]
-    let mut shown_cycle = 0;
+    let mut shown_cycle = (0, false);
     let mut display_ready = false;
     for attempt in 1..=2 {
         if !display.initialize_checked().await {
@@ -2145,15 +2134,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     TOUCH_READY.store(display_ready, Ordering::Release);
     let mut display_retry_at = Instant::now() + Duration::from_secs(2);
     #[cfg(not(feature = "basic-receiver"))]
-    let mut fm_refresh_at = Instant::now();
-    #[cfg(not(feature = "basic-receiver"))]
     let mut rds_generation = 0;
     #[cfg(not(feature = "basic-receiver"))]
     let mut displayed_radio_text = None;
-    #[cfg(not(feature = "basic-receiver"))]
-    let mut envelope_generation = 0u32;
-    #[cfg(not(feature = "basic-receiver"))]
-    let mut envelope_refresh_at = Instant::now();
     #[cfg(feature = "drm-hf")]
     let mut drm_status_at = Instant::now();
     'panel: loop {
@@ -2167,11 +2150,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             dirty = true;
         }
         if STANDBY.load(Ordering::Acquire) {
-            #[cfg(not(feature = "basic-receiver"))]
-            {
-                FM_ENVELOPE_SESSION.store(0, Ordering::Relaxed);
-                lionel_fm_scope::VIEW.store(0, Ordering::Relaxed);
-            }
             presented.clear();
             TOUCH_READY.store(false, Ordering::Release);
             tracker.cancel(&mut panel);
@@ -2241,8 +2219,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                             Screen::Spectrum
                         } else if selected_decoder == Some(DecoderKind::AudioSpectrum) {
                             Screen::AudioSpectrum
-                        } else if selected_decoder == Some(DecoderKind::FmAnalysis) {
-                            Screen::FmAnalysis
                         } else if selected_decoder.is_some_and(DecoderKind::uses_drm_iq) {
                             Screen::Drm
                         } else if selected_decoder.and_then(DecoderKind::station_frequency).is_some() {
@@ -2286,6 +2262,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             deferred_touch = None;
         }
         let desired_decoder = panel.active_decoder();
+        let search = FT_SEARCH_COMMAND.load(Ordering::Acquire);
+        panel.ft_searching = search != 0 && search == DECODER_COMMAND.load(Ordering::Acquire)
+            && DecoderKind::from_code(search & DECODER_MASK) == desired_decoder;
         let counting = desired_decoder.filter(|k| k.slot_period_us().is_some());
         if counting.is_some() || counting != counted_decoder {
             let count = TIMED_LAST_COUNT.lock(|state| state.borrow_mut().select(counting));
@@ -2297,70 +2276,32 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         }
         DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
         #[cfg(not(feature = "basic-receiver"))]
-        if matches!(panel.screen, Screen::FmAnalysis | Screen::FmSpectrum | Screen::FmEnvelope)
-            && let Some((generation, reading)) = FM_REPORT.try_take()
-            && generation == DECODER_COMMAND.load(Ordering::Acquire)
-        {
-            panel.fm_report = Some(reading);
-            FM_ANALYSIS_UPDATES.fetch_add(1, Ordering::Relaxed);
-            dirty |= panel.screen == Screen::FmAnalysis && Instant::now() >= fm_refresh_at;
-        }
-        #[cfg(not(feature = "basic-receiver"))]
-        {
-            let fm_view = if panel.screen == Screen::FmSpectrum { panel.fm_spectrum_view as u32 } else { 0 };
-            lionel_fm_scope::VIEW.store(fm_view, Ordering::Relaxed);
-            if fm_view != 0
-                && let Some((generation, reading)) = lionel_fm_scope::SPECTRUM.try_take()
-                && generation == DECODER_COMMAND.load(Ordering::Acquire) && reading.view == panel.fm_spectrum_view
+        if panel.screen == Screen::RdsDetails {
+            let generation = DECODER_COMMAND.load(Ordering::Acquire);
+            if rds_generation != generation {
+                rds_generation = generation;
+                dirty |= panel.rds_data.take().is_some();
+                panel.rds_quality = None;
+            }
+            if let Some((generation, reading, quality)) = RDS_REPORT.try_take()
+                && generation == rds_generation
             {
-                panel.fm_spectrum = Some(reading);
-                dirty = true;
-            }
-            if panel.screen == Screen::RdsDetails {
-                let generation = DECODER_COMMAND.load(Ordering::Acquire);
-                if rds_generation != generation {
-                    rds_generation = generation;
-                    dirty |= panel.rds_data.take().is_some();
-                    panel.rds_quality = None;
-                }
-                if let Some((generation, reading, quality)) = RDS_REPORT.try_take()
-                    && generation == rds_generation
-                {
-                    if let Some(previous) = &panel.rds_data {
-                        dirty |= if panel.decoder_page == lionel_rds::AF_PAGE {
-                            reading.alternate_frequencies() != previous.alternate_frequencies()
-                        } else {
-                            lionel_rds::format_page(&reading, panel.decoder_page)
-                                != lionel_rds::format_page(previous, panel.decoder_page)
-                        };
+                if let Some(previous) = &panel.rds_data {
+                    dirty |= if panel.decoder_page == lionel_rds::AF_PAGE {
+                        reading.alternate_frequencies() != previous.alternate_frequencies()
                     } else {
-                        dirty = true;
-                    }
-                    dirty |= panel.decoder_page == lionel_rds::STATS_PAGE
-                        && panel.rds_quality.is_none_or(|old|
-                            old.age_ms / 1000 != quality.age_ms / 1000
-                                || old.groups_per_second_tenths != quality.groups_per_second_tenths);
-                    panel.rds_quality = Some(quality);
-                    panel.rds_data = Some(reading);
+                        lionel_rds::format_page(&reading, panel.decoder_page)
+                            != lionel_rds::format_page(previous, panel.decoder_page)
+                    };
+                } else {
+                    dirty = true;
                 }
-            }
-            if panel.screen == Screen::FmEnvelope {
-                if FM_ENVELOPE_SESSION.load(Ordering::Relaxed) == 0 {
-                    envelope_generation = envelope_generation.wrapping_add(1).max(1);
-                    panel.fm_envelope = Default::default();
-                    FM_ENVELOPE_DATA.lock(|data| *data.borrow_mut() = panel.fm_envelope);
-                    FM_ENVELOPE_SESSION.store(envelope_generation, Ordering::Release);
-                    decoder_stream_boundary();
-                    envelope_refresh_at = Instant::now();
-                }
-                if Instant::now() >= envelope_refresh_at {
-                    let trace = FM_ENVELOPE_DATA.lock(|data| *data.borrow());
-                    dirty |= trace != panel.fm_envelope;
-                    panel.fm_envelope = trace;
-                    envelope_refresh_at = Instant::now() + Duration::from_millis(125);
-                }
-            } else if FM_ENVELOPE_SESSION.swap(0, Ordering::AcqRel) != 0 {
-                decoder_stream_boundary();
+                dirty |= panel.decoder_page == lionel_rds::STATS_PAGE
+                    && panel.rds_quality.is_none_or(|old|
+                        old.age_ms / 1000 != quality.age_ms / 1000
+                            || old.groups_per_second_tenths != quality.groups_per_second_tenths);
+                panel.rds_quality = Some(quality);
+                panel.rds_data = Some(reading);
             }
         }
         #[cfg(feature = "drm-hf")]
@@ -2592,8 +2533,6 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 }
                 if let Some(old) = observed.filter(|old| old.frequency != settings.frequency) {
                     panel.clear_received_messages();
-                    panel.fm_report = None;
-                    panel.fm_spectrum = None;
                     if panel.screen == Screen::Spectrum
                         && panel.spectrum_window(old.frequency) != panel.spectrum_window(settings.frequency)
                     {
@@ -2734,12 +2673,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                         shown_schedule_time = schedule_time;
                     }
                     #[cfg(not(feature = "basic-receiver"))]
-                    {
-                        shown_cycle = panel.decoder_cycle_percent;
-                        if panel.screen == Screen::FmAnalysis {
-                            fm_refresh_at = frame_finished + Duration::from_millis(500);
-                        }
-                    }
+                    { shown_cycle = (panel.decoder_cycle_percent, panel.ft_searching); }
                     presented.show(panel.screen, panel.display_orientation(), frame_finished.as_micros());
                     PANEL_SCREEN.store(panel.screen as u32, Ordering::Relaxed);
                     if view_changed {
@@ -2768,7 +2702,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 #[cfg(not(feature = "basic-receiver"))]
                 if panel.screen == Screen::DecoderHistory {
                     // Press feedback may have repainted part of the bar.
-                    shown_cycle = u8::MAX;
+                    shown_cycle.0 = u8::MAX;
                 }
             } else if display_ready
                 && battery_changed
@@ -2832,9 +2766,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             #[cfg(not(feature = "basic-receiver"))]
             if display_ready && !handle_touch_first && !was_down
                 && TOUCH_EVENTS.is_empty() && panel.shows_decoder_cycle()
-                && shown_cycle != panel.decoder_cycle_percent
+                && shown_cycle != (panel.decoder_cycle_percent, panel.ft_searching)
             {
-                let rows = astra918_firmware::lionel_ui::decoder_cycle_damage(&panel);
+                let rows = astra918_firmware::lionel_ui::decoder_cycle_damage(&panel, shown_cycle.1 != panel.ft_searching);
                 let started = Instant::now();
                 display_ready = display
                     .redraw(&panel, &settings, status.0 as u8, status.1, status.2, Some(rows))
@@ -2843,7 +2777,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     defmt::trace!("decoder cycle={} percent frame_us={=u64}",
                         panel.decoder_cycle_percent, started.elapsed().as_micros());
                 }
-                shown_cycle = panel.decoder_cycle_percent;
+                shown_cycle = (panel.decoder_cycle_percent, panel.ft_searching);
             }
             tuning_feedback &= handle_touch_first;
             if !display_ready {
@@ -3038,7 +2972,7 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 }
                 dirty |= released && old_press.is_some() && !tuning_outline_changed
                     && matches!(panel.screen, Screen::Frequency | Screen::Spectrum | Screen::AudioSpectrum | Screen::DecoderHistory
-                        | Screen::FmAnalysis | Screen::FmSpectrum | Screen::RdsDetails);
+                        | Screen::RdsDetails);
                 if screen_changed || view_contents_changed || released && slider_edit.is_some()
                     || (started && new_press.is_some() && display_ready
                     && TOUCH_EVENTS.is_empty())
@@ -3149,10 +3083,6 @@ async fn engine_task(mut capture: capture::Capture) {
     const BATCH: usize = 64;
     let mut block = [(0i16, 0i16); BATCH];
     let mut narrow_speaker_gain = NarrowSpeakerGain::default();
-    #[cfg(not(feature = "basic-receiver"))]
-    let mut envelope_sampler = astra918_firmware::lionel_analyzer::EnvelopeSampler::default();
-    #[cfg(not(feature = "basic-receiver"))]
-    let mut envelope_session = 0;
     let mut signal_meter = SignalMeter::default();
     let mut meter_time = Instant::now();
     #[cfg(not(feature = "basic-receiver"))]
@@ -3200,8 +3130,6 @@ async fn engine_task(mut capture: capture::Capture) {
             Either::First((ticket, command)) => {
                 if !matches!(command, Engine::AudioControls(_)) {
                     decoder_stream_boundary();
-                    #[cfg(not(feature = "basic-receiver"))]
-                    { envelope_session = 0; }
                 }
                 let result = match command {
                     Engine::Stop => {
@@ -3413,14 +3341,8 @@ async fn engine_task(mut capture: capture::Capture) {
                                 && matches!(settings.mode, Mode::Usb | Mode::Lsb);
                             let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
                             let digital_fm = matches!(kind, Some(DecoderKind::Dmr | DecoderKind::Dpmr)) && settings.mode == Mode::Nfm;
-                            let fm_analysis = kind == Some(DecoderKind::FmAnalysis);
-                            if fm_analysis && settings.mode == Mode::Wfm {
-                                lionel_fm_scope::capture_rf(generation, &block);
-                            }
                             let selected = kind.is_some() && (kind != Some(DecoderKind::Mt63)
-                                || matches!(settings.mode, Mode::Usb | Mode::Lsb | Mode::Nfm)) && (!fm_analysis
-                                || settings.mode == Mode::Wfm
-                                    && FM_ENVELOPE_SESSION.load(Ordering::Relaxed) == 0);
+                                || matches!(settings.mode, Mode::Usb | Mode::Lsb | Mode::Nfm));
 
                             if audio_scope && lionel_spectrum_runtime::audio_capture_due(started) {
                                 let audio = if settings.mode == Mode::Wfm {
@@ -3551,19 +3473,6 @@ async fn engine_task(mut capture: capture::Capture) {
                         SQUELCH_CLOSED.store(decoder.squelch_closed(),Ordering::Relaxed);
                         signal_meter.add_block(block_power, block.len() as u32);
                         let playback = &mut speaker[..speaker_count];
-                        #[cfg(not(feature = "basic-receiver"))]
-                        if settings.mode == Mode::Wfm {
-                            let session = FM_ENVELOPE_SESSION.load(Ordering::Acquire);
-                            if session != envelope_session {
-                                envelope_session = session;
-                                envelope_sampler = Default::default();
-                            }
-                            if session != 0 {
-                                envelope_sampler.push(playback, |peak| {
-                                    FM_ENVELOPE_DATA.lock(|data| data.borrow_mut().push(peak));
-                                });
-                            }
-                        }
                         let agc = settings.audio_agc_mode();
                         let speaker_gain = match settings.mode {
                             Mode::Lsb | Mode::Usb | Mode::Cw => {

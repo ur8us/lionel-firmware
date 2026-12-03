@@ -4,7 +4,7 @@ use heapless::String;
 
 use crate::lionel_ft8::{self, Message};
 
-#[path = "lionel_js8_tables.rs"]
+#[path = "third_party/js8call/tables.rs"]
 mod tables;
 use tables::{CHECKS, COMMANDS, GROUPS, HUFFMAN};
 
