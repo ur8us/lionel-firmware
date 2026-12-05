@@ -75,6 +75,9 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if x >= 172 || y >= 640 {
         return None;
     }
+    if screen == Screen::Decoders && crate::lionel_cw_ui::entry().contains(Point::new(x.into(), y.into())) {
+        return Some((55, 40));
+    }
     if screen == Screen::DecoderHistory {
         return crate::lionel_ui::portrait_history_point(x, y);
     }
@@ -424,6 +427,13 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     if panel.screen == Screen::StationDecoder {
         return crate::lionel_ui::draw_station_decoder(target, panel, s, true);
+    }
+    if panel.is_visual_cw() { return crate::lionel_cw_ui::draw(target, panel, s, true); }
+    if panel.screen == Screen::Decoders {
+        let entry = crate::lionel_cw_ui::entry();
+        entry.into_styled(btn).draw(target)?;
+        crate::lionel_ui::draw_menu_label(target, "CW VISUAL", entry, Rgb565::WHITE)?;
+        press_outline(target, panel, crate::lionel_ui::CW_VISUAL_KEY, entry)?;
     }
     if panel.screen == Screen::DecoderHistory {
         return crate::lionel_ui::draw_message_history(target, panel, s, true);

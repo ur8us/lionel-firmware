@@ -570,7 +570,9 @@ impl Tracker {
                     .and_then(|key| crate::lionel_portrait::audio_gesture(x, y, key))
                     .or_else(|| crate::lionel_portrait::rds_af_point(panel, x, y))
                     .or_else(|| {
-                        if panel.is_dmr_view() && y >= 548 {
+                        if panel.is_visual_cw() {
+                            crate::lionel_cw_ui::portrait_back_point(x,y)
+                        } else if panel.is_dmr_view() && y >= 548 {
                             crate::lionel_portrait::dmr_volume_point(x, y)
                         } else {
                             crate::lionel_portrait::logical_in_mode(panel.screen, x, y, settings.mode)

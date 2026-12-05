@@ -156,7 +156,7 @@ impl DecoderKind {
             Self::Als162 => "ALS162",
             Self::Eczas225 => "E-CZAS",
             Self::Rds => "RDS",
-            Self::Cw => "CW TEXT",
+            Self::Cw => "CW VISUAL",
             Self::Ft4 => "FT4",
             Self::AudioSpectrum => "AUDIO SPC",
             Self::Ft2 => "FT2",
@@ -339,6 +339,10 @@ pub fn station_receiver_settings(
     kind: DecoderKind,
 ) -> Option<crate::lionel::Settings> {
     use crate::lionel::Mode;
+    if kind == DecoderKind::Cw && settings.mode != Mode::Cw {
+        settings.mode = Mode::Cw;
+        return Some(settings);
+    }
     if kind.is_freedv() && !matches!(settings.mode, Mode::Usb | Mode::Lsb) {
         settings.mode = Mode::Usb;
         return Some(settings);

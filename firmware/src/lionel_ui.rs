@@ -56,8 +56,10 @@ const PRESET_NEXT: u8 = PRESET_PREV + 1;
 const FT8_DEPTH: u8 = PRESET_NEXT + 1;
 pub(crate) const MORE_USB_DRIVE: u8 = 7;
 pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(feature = "basic-receiver")));
+pub(crate) const CW_VISUAL_KEY: u8 = 45;
 const MORE_LANDSCAPE_BACK: Rectangle = Rectangle::new(Point::new(1, 87), Size::new(126, 84));
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
+pub(crate) const NAVIGATION: Rgb565 = Rgb565::new(9, 53, 31);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
 
 pub(crate) const AUDIO_SQUELCH: u8 = 15;
@@ -302,6 +304,7 @@ impl MessageHistory {
 
 #[derive(Default)]
 pub struct Panel {
+    pub cw_view: crate::lionel_cw::View,
     pub screen: Screen,
     pub decoder: Option<crate::lionel_decoder::DecoderKind>,
     pub decoder_text: String<96>,
@@ -380,6 +383,9 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn is_visual_cw(&self) -> bool {
+        self.screen == Screen::Decoder && self.decoder == Some(crate::lionel_decoder::DecoderKind::Cw)
+    }
     pub(crate) fn is_dmr_view(&self) -> bool {
         self.screen == Screen::Decoder
             && self.decoder == Some(crate::lionel_decoder::DecoderKind::Dmr)
@@ -798,6 +804,12 @@ impl Panel {
         if self.screen == Screen::DecoderPresets {
             return decoder_preset_key(false, Point::new(i32::from(x), i32::from(y)))
                 .filter(|&key| self.preset_key_enabled(key));
+        }
+        if self.is_visual_cw() {
+            return crate::lionel_cw_ui::back(false).contains(Point::new(x.into(), y.into())).then_some(0);
+        }
+        if self.screen == Screen::Decoders && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into())) {
+            return Some(CW_VISUAL_KEY);
         }
         if x < 128 {
             if self.screen == Screen::More && USB_DRIVE_SUPPORTED {
@@ -1320,6 +1332,14 @@ impl Panel {
                     ),
                     _ => {}
                 },
+                Screen::Decoders if key == CW_VISUAL_KEY => {
+                    self.decoder = Some(crate::lionel_decoder::DecoderKind::Cw);
+                    self.cw_view = Default::default();
+                    self.decoder_text.clear();
+                    self.decoder_page = 0;
+                    self.decoder_page_count = 1;
+                    self.screen = Screen::Decoder;
+                }
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
                 Screen::Decoders if index == 1 => self.open_station(crate::lionel_decoder::DecoderKind::Dcf77),
                 Screen::Decoders if index == 2 => self.open_station(crate::lionel_decoder::DecoderKind::Ddh47),
@@ -2908,6 +2928,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen.is_spectrum() {
         return crate::lionel_analyzer_ui::draw_spectrum(target, panel, settings);
     }
+    if panel.is_visual_cw() { return crate::lionel_cw_ui::draw(target, panel, settings, false); }
     if screen.is_drm_playback() {
         return crate::lionel_drm::draw(target, panel, settings, false);
     }
@@ -2923,7 +2944,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if panel.has_playback_controls() {
         crate::lionel_drm::draw_playback_volume(target, panel, settings, false)?;
     } else {
-        let more_with_usb = screen == Screen::More && USB_DRIVE_SUPPORTED;
+        let more_with_usb = (screen == Screen::More && USB_DRIVE_SUPPORTED) || screen == Screen::Decoders;
         let back = if more_with_usb {
             MORE_LANDSCAPE_BACK
         } else {
@@ -2933,7 +2954,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             back.into_styled(button).draw(target)?;
             let usb = more_usb_drive_bounds(false);
             usb.into_styled(button).draw(target)?;
-            draw_menu_label(target, "USB DRIVE", usb, Rgb565::WHITE)?;
+            draw_menu_label(target, if screen == Screen::Decoders { "CW VISUAL" } else { "USB DRIVE" }, usb, Rgb565::WHITE)?;
         } else {
             Rectangle::new(Point::new(1, 1), Size::new(126, 170)).into_styled(button).draw(target)?;
         }
@@ -3192,6 +3213,11 @@ impl Panel {
         let Some((screen, key)) = self.pressed.filter(|(screen, _)| *screen == self.screen) else {
             return None;
         };
+        if self.is_visual_cw() { return Some(crate::lionel_cw_ui::back(false)); }
+        if screen == Screen::Decoders {
+            if key == CW_VISUAL_KEY { return Some(more_usb_drive_bounds(false)); }
+            if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
+        }
         if screen.is_spectrum() {
             return crate::lionel_analyzer_ui::spectrum_bounds(key);
         }

@@ -412,6 +412,8 @@ static DECODER_AUDIO: Channel<CriticalSectionRawMutex, AudioBlock, DECODER_AUDIO
 static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_RESULT_CAPACITY> =
     Channel::new();
 #[cfg(not(feature = "basic-receiver"))]
+static CW_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_cw::View)> = Signal::new();
+#[cfg(not(feature = "basic-receiver"))]
 static RDS_REPORT: Signal<CriticalSectionRawMutex, (u32, lionel_rds::Data, lionel_rds::Quality)> = Signal::new();
 static DECODER_CLOCK: Channel<
     CriticalSectionRawMutex,
@@ -639,7 +641,7 @@ enum DecoderSession<'a> {
     Efr(lionel_dcf39::Decoder),
     Rtty(astra918_firmware::lionel_rtty::Decoder),
     Rds(lionel_rds::Decoder),
-    Cw(astra918_firmware::lionel_cw::Decoder),
+    Cw(&'a mut astra918_firmware::lionel_cw::Decoder),
     Sitor(astra918_firmware::lionel_sitor::Decoder),
 }
 
@@ -659,7 +661,7 @@ impl<'a> DecoderSession<'a> {
                 Self::Rtty(astra918_firmware::lionel_rtty::Decoder::new(kind.rtty_shift().unwrap()))
             }
             DecoderKind::Rds => Self::Rds(lionel_rds::Decoder::at_rate(240_000)),
-            DecoderKind::Cw => Self::Cw(Default::default()),
+            DecoderKind::Cw => astra918_firmware::lionel_cw::Decoder::in_workspace(workspace).map_or(Self::Idle, Self::Cw),
             DecoderKind::Sitor => Self::Sitor(Default::default()),
             _ if kind.slot_period_us().is_some() => {
                 TimedSession::new(workspace, kind, external_state, external_history).map_or(Self::Idle, Self::Timed)
@@ -763,7 +765,7 @@ fn decoder_core() -> ! {
                 receive_dpmr(command);
                 continue;
             }
-            let needs_workspace = matches!(kind, DecoderKind::Mt63 | DecoderKind::Dmr) || kind.slot_period_us().is_some()
+            let needs_workspace = matches!(kind, DecoderKind::Cw | DecoderKind::Mt63 | DecoderKind::Dmr) || kind.slot_period_us().is_some()
                 || kind.is_freedv() || matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf);
             if !needs_workspace {
                 decode_selection(&mut [], command, kind);
@@ -1426,38 +1428,14 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 }
             } else if let DecoderSession::Cw(cw) = &mut session {
                 if !continuous {
-                    *cw = astra918_firmware::lionel_cw::Decoder::default();
+                    cw.reset();
                 }
-                if block.mode == Mode::Cw && block.sample_rate == 12_000 {
-                    let mut updated = false;
-                    for sample in &block.samples[..usize::from(block.len)] {
-                        updated |= cw.push(*sample);
-                    }
-                    if updated {
-                        let mut text = String::new();
-                        let _ = text.push_str(cw.text());
-                        let _ = DECODER_RESULTS.try_send(DecoderResult {
-                            generation: command,
-                            kind: DecoderKind::Cw,
-                            page: 0,
-                            page_count: 1,
-                            text,
-                        });
-                    }
-                } else if last_report == 0 {
-                    let mut text = String::new();
-                    let _ = text.push_str("SELECT CW MODE");
-                    if DECODER_RESULTS
-                        .try_send(DecoderResult {
-                            generation: command,
-                            kind: DecoderKind::Cw,
-                            page: 0,
-                            page_count: 1,
-                            text,
-                        })
-                        .is_ok()
-                    {
-                        last_report = 1;
+                if block.mode == Mode::Cw {
+                    let pitch = UI_SETTINGS.lock(|s| s.borrow().as_ref().map_or(700, |s| s.0.cw_pitch));
+                    for pair in block.samples[..usize::from(block.len)].chunks_exact(2) {
+                        if cw.push(pair[0], pair[1], pitch) {
+                            CW_REPORT.signal((command, cw.view()));
+                        }
                     }
                 }
             } else if let DecoderSession::Sitor(sitor) = &mut session {
@@ -2275,6 +2253,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             }
         }
         DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
+        #[cfg(not(feature = "basic-receiver"))]
+        if let Some((generation, view)) = CW_REPORT.try_take()
+            && generation == DECODER_COMMAND.load(Ordering::Acquire)
+            && panel.is_visual_cw() && view != panel.cw_view
+        {
+            panel.cw_view = view;
+            dirty = true;
+        }
         #[cfg(not(feature = "basic-receiver"))]
         if panel.screen == Screen::RdsDetails {
             let generation = DECODER_COMMAND.load(Ordering::Acquire);
@@ -3340,6 +3326,7 @@ async fn engine_task(mut capture: capture::Capture) {
                             let ft_sideband = matches!(kind, Some(DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2))
                                 && matches!(settings.mode, Mode::Usb | Mode::Lsb);
                             let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
+                            let cw_iq = kind == Some(DecoderKind::Cw) && settings.mode == Mode::Cw;
                             let digital_fm = matches!(kind, Some(DecoderKind::Dmr | DecoderKind::Dpmr)) && settings.mode == Mode::Nfm;
                             let selected = kind.is_some() && (kind != Some(DecoderKind::Mt63)
                                 || matches!(settings.mode, Mode::Usb | Mode::Lsb | Mode::Nfm));
@@ -3438,9 +3425,12 @@ async fn engine_task(mut capture: capture::Capture) {
                                         } else if kind == Some(DecoderKind::Als162) {
                                             decoder.process_nfm_discriminator(i, q)
                                         } else {
-                                            decoder.process_for_decoder(i, q, selected)
+                                            decoder.process_for_decoder(i, q, selected && !cw_iq)
                                         };
-                                        if let Some(sample) = audio.decoder {
+                                        if cw_iq {
+                                            enqueue(i);
+                                            enqueue(q);
+                                        } else if let Some(sample) = audio.decoder {
                                             enqueue(sample);
                                         }
                                         if !voice && let Some(sample) = audio.speaker {
