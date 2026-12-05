@@ -46,11 +46,10 @@ FT8, FT4, FT2, WSPR, FST4W-120 and JS8 Normal display a progress bar for the cur
 
 FT8, FT4 and FT2 share kgoba’s C decoder **ft8_lib** at `9fec6ca` (MIT) and its KISS FFT backend (BSD-3-Clause). Rust handles UTC timing, audio delivery, workspace allocation and display. All three search 0–3 kHz in 12 ksample/s USB or LSB audio before the listening filter. **FT8** uses 15-second slots and adds layered LDPC, retries ordered by bit reliability, interference compensation and drift tracking. Its optional Deep processing refines timing and frequency, uses recent callsigns, and subtracts verified transmissions for up to three further searches. On PSRAM-equipped receivers, Deep retains a 16-bit residual, and a separate 13-second audio buffer covers the next slot’s one second of pre-roll and the 11.4-second handoff limit, with about 0.6 seconds to spare. The SRAM-only path uses a packed waveform and a shorter search deadline. **FT4** uses 7.5-second slots, refines timing and phase across all four synchronization groups, and supports ARRL RTTY Roundup exchanges. **FT2** adapts the FT4 coding and search to 3.75-second slots and 288 samples per symbol at 12 kHz. Decodium’s GPLv3 transmitter supplied the FT2 test waveform. [FT8/FT4/FT2 source and provenance](firmware/vendor/ft8/README.md) · [Rust interface](firmware/src/lionel_ft8.rs) · [FT4 test waveform](firmware/tests/data/ft4-k1abc.wav) · [FT2 test waveform](firmware/tests/data/ft2-roundup.wav) · [Decodium transmitter](https://github.com/iu8lmc/Decodium-3.0-Shannon/tree/master/lib/ft2)
 
-**FT8 tests.** On identical 80 m recordings from 1–2 December 2026, Lionel Deep ran on RP2350B core 1 at 288 MHz with PSRAM. Both reference decoders ran on the PC. Counts are distinct payloads per UTC slot, summed over the recording. The WSJT-X run used a maximum base tone of 2,953 Hz.
+**FT8 tests.** On identical 80 m recordings from 1–2 December 2026, Lionel Deep ran on RP2350B core 1 at 288 MHz with PSRAM. WSJT-X ran on the PC. Counts are distinct payloads per UTC slot, summed over the recording. The WSJT-X run used a maximum base tone of 2,953 Hz.
 
 | Decoder | 1 Dec (21 slots) | 2 Dec (12 slots) | Total (33 slots) |
 | --- | ---: | ---: | ---: |
-| Upstream `ft8_lib` (PC) | 388 | 180 | **568** |
 | Lionel Deep | 648 | 303 | **951** |
 | WSJT-X 3.0.2 Deep | 692 | 360 | **1,052** |
 
