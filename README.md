@@ -166,14 +166,21 @@ Uses the 1600 modem and speech path in the same upstream **Codec 2 1.2.0** C rev
 
 The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0-or-later). Upstream was already Rust. Lionel adapted it for `no_std` with allocation, single precision, a mixed-radix FFT and bounded MCU workspaces. Core 1 handles RF and multiplex decoding. The optional audio build uses the FDK AAC C/C++ library `716f439` under the Fraunhofer FDK AAC Software License on core 0. [Embedded DecDRM provenance](firmware/src/third_party/decdrm-core/README.md) · [Build and codec details](#optional-drm-build)
 
-**Off-air replay, 2 December 2026.** Each decoder received the same three-minute capture. Counts are good AAC frames reported by the codec, excluding concealment. Lionel ran its firmware algorithm and FDK bridge on the PC. Dream used the sdroxide port of Dream 2.2 with FAAD2. Desktop DecDRM was version 0.7.1.
+#### DRM decoder comparison
 
-| Recording | Lionel baseline | Lionel with extra correction pass available | Dream 2.2 | DecDRM 0.7.1 |
-|---|---:|---:|---:|---:|
-| 6.040 MHz, TDF DRM | 759 | 877 | 924 | 1,024 |
-| 6.110 MHz, SNR Tiganesti E1 | 1,344 | 1,374 | 1,450 | 1,391 |
+Each decoder started with the same off-air I/Q recordings from 2–5 December 2026 and an empty receiver. Each cell gives the number of clean audio frames and, in parentheses, the percentage of the recording’s duration those frames cover. Concealed frames are excluded. Lionel ran on the PC with the firmware frontend and FDK audio path. Dream used the sdroxide port with FAAD2.
 
-All three baseline decoders found zero services and zero good audio frames on four other captures. The extra-pass counts describe a tested refinement. On 18-second RF-only board replays it used 39–50% of core 1 at 288 MHz. Continuous speaker playback with that refinement was not measured in this comparison. Separate end-to-end board tests exercised AAC and xHE-AAC. [Recording replay tests](firmware/tests/lionel_drm_replay.rs)
+| Recording (UTC) | Current Lionel | Dream 2.2 | Desktop DecDRM 0.7.1 |
+|---|---:|---:|---:|
+| 2 Dec 19:21, 6.110 MHz, Tiganesti | 1,433 (63.7%) | 1,441 (64.0%) | 1,391 (61.8%) |
+| 2 Dec 19:24, 6.040 MHz, TDF DRM | 998 (44.4%) | 909 (40.4%) | 1,024 (45.5%) |
+| 4 Dec 19:05, 5.955 MHz, Saftica | 6,086 (81.1%) | 5,982 (79.8%) | 6,139 (81.9%) |
+| 4 Dec 19:10, 6.110 MHz, Tiganesti | 3,687 (98.3%) | 3,704 (98.8%) | 3,649 (97.3%) |
+| 4 Dec 21:38, 5.960 MHz, TDF DRM | 2,161 (96.0%) | 2,174 (96.6%) | 2,164 (96.2%) |
+| 5 Dec 08:06, 17.770 MHz, CNR-1 (Tokyo KiwiSDR) | 3,655 (97.5%) | 3,701 (98.7%) | 3,715 (99.1%) |
+| 5 Dec 08:07, 17.700 MHz, CHINA DRM TEST (Škofja Loka KiwiSDR) | 2,140 (91.3%) | Crash | 2,265 (96.6%) |
+
+During the Saftica replay on Lionel’s RP2350 at 288 MHz (Mix audio output), core 1 spent **62.6%** of its time on radio and multiplex decoding. Core 0 spent **37.3%** of its time on AAC audio decoding.
 
 ### DRM E (VHF / DRM+)
 
