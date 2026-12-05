@@ -23,3 +23,35 @@ On PSRAM-equipped receivers the active FT8 session can retain the 16-bit
 residual at 6 ksample/s and thirteen seconds of incoming audio history. Core 1
 stops optional work at a deadline so it can process the next slot. The
 SRAM-only layout uses four-bit waveform storage and a shorter deadline.
+
+### FT8 search time on the RP2350B
+
+The layered LDPC decoder handles six-edge and seven-edge parity rows separately.
+Each row computes its two outgoing magnitudes once. On the Cortex-M33 the FPU
+finds the minima directly. Intermediate iterations stop checking parity as soon
+as one check fails. The final iteration still counts all failed checks for
+retries, and every decoded word goes through the existing acceptance checks.
+
+Both versions ran the complete Deep search on the same core 1 at 288 MHz.
+The benchmark ran from SRAM with the full-resolution grid and residual in
+PSRAM. It replayed six consecutive 12 ksample/s recordings from 3.573 MHz,
+with the same pre-roll and callsign history in each run. Times start after
+sample collection and end when the last search pass finishes. The replay let
+every pass finish, including searches beyond the live receiver’s deadline.
+
+| UTC on 1 Dec 2026 | Previous search | Optimized search | Messages in both |
+| --- | ---: | ---: | ---: |
+| 21:51:30 | 6.97 s | 5.99 s | 27 |
+| 21:51:45 | 10.59 s | 8.22 s | 35 |
+| 21:52:00 | 8.85 s | 6.62 s | 24 |
+| 21:52:15 | 11.74 s | 8.85 s | 33 |
+| 21:52:30 | 12.39 s | 9.08 s | 29 |
+| 21:52:45 | 9.02 s | 6.85 s | 29 |
+| **Total** | **59.57 s** | **45.60 s** | **177** |
+
+Search time fell **23.4%**. The two versions returned the same messages in the
+same order, with identical base frequencies, signal reports and callsign-assistance
+results. A desktop replay of the full-resolution decoder matched on all 4,590
+message reports across 215 recorded slots, including the UT2UZ recordings.
+The SRAM-only decoder also matched on all 859 reports in a separate paired
+replay of the 33 benchmark slots.

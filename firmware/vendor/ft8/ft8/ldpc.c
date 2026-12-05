@@ -12,10 +12,12 @@
 #include "ldpc.h"
 #include "constants.h"
 
+#include <float.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 
 static int ldpc_check(uint8_t codeword[]);
 static float fast_tanh(float x);
@@ -250,6 +252,57 @@ static float fast_atanh(float x)
     return a / b;
 }
 
+// The normalized min-sum check uses the sign parity of its inputs.
+// Toggling the IEEE-754 sign bit avoids one floating-point comparison per
+// edge and preserves the magnitude, including zero.
+_Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 &&
+               FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128, "FT8 uses binary32 soft decisions");
+
+static inline uint32_t float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static inline float signed_magnitude(float value, uint32_t sign)
+{
+    uint32_t bits = float_bits(value) ^ (sign & UINT32_C(0x80000000));
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static inline __attribute__((always_inline)) void update_check(const uint8_t indices[],
+        int degree, float previous[], float belief[])
+{
+    float first = 1e9f, second = 1e9f, extrinsic[7];
+    uint32_t signs = 0;
+    for (int j = 0; j < degree; ++j) {
+        float v = belief[indices[j] - 1] - previous[j];
+        extrinsic[j] = v;
+        signs ^= float_bits(v);
+        float a = fabsf(v);
+        // FPv5 has single instructions for these finite-input minima/maxima.
+        // On desktop targets plain comparisons also inline without libm calls.
+#if defined(__ARM_ARCH_8M_MAIN__) && defined(__ARM_FP)
+        second = fminf(second, fmaxf(a, first));
+        first = fminf(first, a);
+#else
+        float larger = a > first ? a : first;
+        second = second < larger ? second : larger;
+        first = first < a ? first : a;
+#endif
+    }
+    const float ordinary = 0.8f * first;
+    const float at_minimum = 0.8f * second;
+    for (int j = 0; j < degree; ++j) {
+        float v = fabsf(extrinsic[j]) == first ? at_minimum : ordinary;
+        v = signed_magnitude(v, signs ^ float_bits(extrinsic[j]));
+        previous[j] = v;
+        belief[indices[j] - 1] = extrinsic[j] + v;
+    }
+}
+
 // Layered normalized min-sum updates each parity row in place. The channel
 // and beliefs here use positive values for bit zero.
 int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], float belief[])
@@ -259,34 +312,27 @@ int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], fl
     int errors = FTX_LDPC_M;
     for (int it = 0; it < iterations; ++it) {
         for (int row = 0; row < FTX_LDPC_M; ++row) {
-            const uint8_t *indices = kFTX_LDPC_Nm[row];
-            int len = kFTX_LDPC_Num_rows[row], neg = 0, smallest = -1;
-            float first = 1e9f, second = 1e9f, extrinsic[7];
-            for (int j = 0; j < len; ++j) {
-                float v = belief[indices[j]-1] - previous[row][j];
-                extrinsic[j] = v;
-                neg ^= v < 0;
-                float a = fabsf(v);
-                if (a < first) { second = first; first = a; smallest = j; }
-                else if (a < second) second = a;
+            if (kFTX_LDPC_Num_rows[row] == 6)
+                update_check(kFTX_LDPC_Nm[row], 6, previous[row], belief);
+            else
+                update_check(kFTX_LDPC_Nm[row], 7, previous[row], belief);
+        }
+        // A failed check also proves the word contains a one. Only the
+        // final iteration needs the number of failed checks for the retries.
+        if (it + 1 < iterations) {
+            int row = 0;
+            for (; row < FTX_LDPC_M; ++row) {
+                unsigned parity = 0;
+                for (int j = 0; j < kFTX_LDPC_Num_rows[row]; ++j)
+                    parity ^= belief[kFTX_LDPC_Nm[row][j] - 1] < 0;
+                if (parity) break;
             }
-            for (int j = 0; j < len; ++j) {
-                float v = 0.8f * (j == smallest ? second : first);
-                if (neg ^ (extrinsic[j] < 0)) v = -v;
-                previous[row][j] = v;
-                belief[indices[j]-1] = extrinsic[j] + v;
-            }
+            if (row < FTX_LDPC_M) continue;
         }
         int ones = 0;
         for (int i = 0; i < FTX_LDPC_N; ++i) ones += bits[i] = belief[i] < 0;
         if (!ones) return FTX_LDPC_M;
-        errors = 0;
-        for (int row = 0; row < FTX_LDPC_M; ++row) {
-            unsigned parity = 0;
-            for (int j = 0; j < kFTX_LDPC_Num_rows[row]; ++j)
-                parity ^= bits[kFTX_LDPC_Nm[row][j]-1];
-            errors += parity;
-        }
+        errors = it + 1 < iterations ? 0 : ldpc_check(bits);
         if (!errors) break;
     }
     return errors;
