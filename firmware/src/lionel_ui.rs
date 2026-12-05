@@ -1529,7 +1529,7 @@ impl Panel {
                 Screen::DecoderPresets => {
                     self.preset_failed = false;
                     match key {
-                        FT8_DEPTH if self.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8) => next.ft8_deep = !settings.ft8_deep,
+                        FT8_DEPTH if self.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8) => next.ft8_depth = settings.ft8_depth.next(),
                         PRESET_PREV => self.preset_page = self.preset_page.saturating_sub(1),
                         PRESET_NEXT if self.preset_key_enabled(key) => self.preset_page += 1,
                         _ => self.preset_request = self.preset_for_key(key),
@@ -2630,7 +2630,7 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     if ft8 {
         let bounds = decoder_preset_bounds(portrait, FT8_DEPTH).unwrap();
         bounds.into_styled(fill).draw(target)?;
-        draw_menu_label(target, if settings.ft8_deep { "DEEP" } else { "NORMAL" }, bounds, Rgb565::WHITE)?;
+        draw_menu_label(target, settings.ft8_depth.label(), bounds, Rgb565::WHITE)?;
         if portrait { crate::lionel_portrait::press_outline(target, panel, FT8_DEPTH, bounds)?; }
     }
     if panel.preset_failed {
@@ -4204,7 +4204,10 @@ mod tests {
             ..Default::default()
         };
         let mut settings = Settings::default();
-        for portrait in [false, true] {
+        use crate::lionel::Ft8Depth::{Deep, Extra, Normal};
+        assert_eq!(settings.ft8_depth, Extra);
+        for (portrait, expected) in [(false, Normal), (true, Deep), (false, Extra),
+                                     (true, Normal), (false, Deep), (true, Extra)] {
             let point = decoder_preset_bounds(portrait, FT8_DEPTH).unwrap().center();
             let (x, y) = (point.x as u16, point.y as u16);
             let (x, y) = if portrait {
@@ -4212,7 +4215,7 @@ mod tests {
             } else { (x, y) };
             panel.down(x, y);
             settings = panel.up(x, y, settings).expect("depth toggle");
-            assert_eq!(settings.ft8_deep, portrait);
+            assert_eq!(settings.ft8_depth, expected);
             assert!(panel.take_preset().is_none());
             let record = crate::lionel_persistence::record(settings, 9);
             let commit = crate::persistence::commit_page(&record);

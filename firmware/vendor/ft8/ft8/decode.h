@@ -46,6 +46,7 @@ typedef struct
     WF_ELEM_T* mag;          ///< FFT magnitudes stored as uint8_t[blocks][time_osr][freq_osr][num_bins]
     const float *amplitude;  ///< FT2/FT4/FT8 half-dB magnitude-to-voltage table
     const uint8_t *pcm_nibbles; ///< Optional packed FT8 waveform in fast SRAM.
+    const int16_t *residual; ///< Full-resolution 6 kHz PCM for the auxiliary search.
     int block_stride;        ///< Helper value = time_osr * freq_osr * num_bins
     ftx_protocol_t protocol; ///< Indicate if using FT4 or FT8
 } ftx_waterfall_t;

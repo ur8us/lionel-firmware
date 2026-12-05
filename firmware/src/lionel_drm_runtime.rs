@@ -39,7 +39,9 @@ const FAST_HEAP_BYTES: usize = if cfg!(feature = "freedv") { 80 * 1024 } else { 
 
 /// Called only after taking the global workspace lease. The upper SRAM heap
 /// remains live while any core still owns an allocation, even across a switch.
-pub(super) fn workspace_end(drm: bool) -> usize {
+pub(super) fn workspace_end(kind: Option<crate::DecoderKind>) -> usize {
+    let drm = kind.is_some_and(|k| k.uses_drm_iq());
+    let ft8 = kind == Some(crate::DecoderKind::Ft8);
     let end = (&raw const crate::__decoder_workspace_end).addr();
     critical_section::with(|cs| {
         let mut storage = HEAP.0.borrow_ref_mut(cs);
@@ -51,19 +53,34 @@ pub(super) fn workspace_end(drm: bool) -> usize {
         } else {
             0
         };
-        let fast_start = end - (FAST_HEAP_BYTES - IQ_BYTES + extra);
+        let fast_start = if ft8 {
+            let bytes = astra918_firmware::lionel_ft8::Decoder::auxiliary_hot_words() * 8 + 32;
+            storage.sram_end - bytes
+        } else {
+            end - (FAST_HEAP_BYTES - IQ_BYTES + extra)
+        };
         // A queued audio unit can outlive a session. Keep its original heap
         // boundaries until the last allocation in that heap has been freed.
-        if storage.fast.used() == 0 && (!drm || storage.fast.bottom().addr() != fast_start) {
+        if storage.fast.used() == 0 && (!(drm || ft8) || storage.fast.bottom().addr() != fast_start) {
             storage.fast = Heap::empty();
         }
-        if drm && storage.fast.size() == 0 {
+        if (drm || ft8) && storage.fast.size() == 0 {
             let bytes = storage.sram_end - fast_start;
             // SAFETY: the exclusive workspace ends before this disjoint range.
             unsafe { storage.fast.init(fast_start as *mut u8, bytes); }
         }
         if storage.fast.size() == 0 { storage.sram_end } else { storage.fast.bottom().addr() }
     })
+}
+
+/// The workspace guard excludes this region on both cores until the Vec is dropped.
+pub fn allocate_ft8_hot(words: usize) -> Option<Vec<MaybeUninit<u64>>> {
+    let layout = Layout::array::<u64>(words).ok()?;
+    let ptr = critical_section::with(|cs| {
+        HEAP.0.borrow_ref_mut(cs).fast.allocate_first_fit(layout).ok()
+    })?;
+    // The global allocator returns SRAM allocations to this same heap.
+    Some(unsafe { Vec::from_raw_parts(ptr.as_ptr().cast(), words, words) })
 }
 
 pub fn allocate_timed_workspace(words: usize) -> Option<Vec<MaybeUninit<u64>>> {

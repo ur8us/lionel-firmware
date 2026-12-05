@@ -12,6 +12,13 @@ unsafe extern "C" {
     fn lionel_ft_grid_bytes(mode: i32) -> usize;
     fn lionel_ft8_init_split(memory: *mut c_void, bytes: usize, grid: *mut c_void, grid_bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
+    fn lionel_ft8_snapshot(decoder: *const c_void, pcm: *mut i16, count: usize) -> bool;
+    fn lionel_ft8_residual_pass(decoder: *const c_void) -> u32;
+    fn lionel_ft8_exchange(decoder: *mut c_void, grid: *mut u8, bytes: usize, prefix: u32) -> bool;
+    fn lionel_ft8_restore_calls(decoder: *mut c_void);
+    fn lionel_ft8_last_signal(decoder: *const c_void, signal: *mut VerifiedSignal) -> bool;
+    fn lionel_ft8_cancel_signal(pcm: *mut i16, count: usize, signal: *const VerifiedSignal);
+    fn lionel_ft8_search_in_place(decoder: *mut c_void) -> bool;
     fn lionel_ft8_set_capture_depth(decoder: *mut c_void, deep: bool);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
@@ -21,6 +28,17 @@ unsafe extern "C" {
     fn lionel_ft8_assisted_messages(decoder: *const c_void) -> u32;
     fn lionel_ft8_deep_messages(decoder: *const c_void) -> u32;
     fn lionel_ft8_step(decoder: *mut c_void, allow_deep: bool, text: *mut u8, hz: *mut i32, snr_db: *mut i32, start_ms: *mut i32) -> i32;
+}
+
+/// Layout of `lionel_ft8_signal_t`. Only the bridge constructs or interprets it.
+#[repr(C, align(2))]
+#[derive(Copy, Clone)]
+pub struct VerifiedSignal([u8; 30]);
+
+impl VerifiedSignal {
+    pub fn subtract(&self, pcm: &mut [i16]) {
+        unsafe { lionel_ft8_cancel_signal(pcm.as_mut_ptr(), pcm.len(), self) }
+    }
 }
 
 #[derive(Debug)]
@@ -55,15 +73,27 @@ impl<'a> Decoder<'a> {
         unsafe { lionel_ft_hot_bytes(mode as i32) }.div_ceil(size_of::<u64>())
     }
 
+    pub fn auxiliary_hot_words() -> usize {
+        unsafe { lionel_ft_hot_bytes(4) }.div_ceil(size_of::<u64>())
+    }
+
     pub fn grid_words(mode: FtMode) -> usize {
         unsafe { lionel_ft_grid_bytes(mode as i32) }.div_ceil(size_of::<u64>())
     }
 
     pub fn split(mode: FtMode, hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Self::split_backend(mode as i32, hot, grid)
+    }
+
+    pub fn auxiliary(hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Self::split_backend(4, hot, grid)
+    }
+
+    fn split_backend(mode: i32, hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
         // Both disjoint buffers are exclusively borrowed for the decoder lifetime.
         let state = unsafe {
             lionel_ft8_init_split(hot.as_mut_ptr().cast(), size_of_val(hot),
-                                  grid.as_mut_ptr().cast(), size_of_val(grid), mode as i32)
+                                  grid.as_mut_ptr().cast(), size_of_val(grid), mode)
         };
         Some(Self { state: NonNull::new(state)?, _memory: PhantomData })
     }
@@ -110,6 +140,38 @@ impl<'a> Decoder<'a> {
     pub fn reset(&mut self) {
         // The exclusive borrow keeps the initialized C state at a stable address.
         unsafe { lionel_ft8_reset(self.state.as_ptr()) }
+    }
+
+    pub fn snapshot(&self, storage: &mut [MaybeUninit<u64>]) -> bool {
+        unsafe { lionel_ft8_snapshot(self.state.as_ptr(), storage.as_mut_ptr().cast(), storage.len() * 4) }
+    }
+
+    pub fn residual_pass(&self) -> u32 {
+        unsafe { lionel_ft8_residual_pass(self.state.as_ptr()) }
+    }
+
+    /// # Safety
+    /// The grid must hold this slot's snapshot with its first `prefix` verified
+    /// transmissions subtracted in publication order.
+    pub unsafe fn exchange_residual(&mut self, grid: &mut [MaybeUninit<u64>], prefix: u32) -> bool {
+        unsafe { lionel_ft8_exchange(self.state.as_ptr(), grid.as_mut_ptr().cast(), size_of_val(grid), prefix) }
+    }
+
+    /// # Safety
+    /// Call once after a successful exchange and before rebuilding any spectral row.
+    pub unsafe fn restore_calls(&mut self) {
+        unsafe { lionel_ft8_restore_calls(self.state.as_ptr()) }
+    }
+
+    pub fn last_signal(&self) -> Option<VerifiedSignal> {
+        let mut signal = MaybeUninit::uninit();
+        unsafe { lionel_ft8_last_signal(self.state.as_ptr(), signal.as_mut_ptr()).then(|| signal.assume_init()) }
+    }
+
+    /// # Safety
+    /// The entire residual half of the bound grid must contain initialized PCM.
+    pub unsafe fn search_residual(&mut self) -> bool {
+        unsafe { lionel_ft8_search_in_place(self.state.as_ptr()) }
     }
 
     /// Choose the recording format before starting a fresh slot.
@@ -287,6 +349,79 @@ mod tests {
                 assert!(grid[minimum..].iter().all(|word| unsafe { word.assume_init() } == 0));
             }
         }
+    }
+
+    #[test]
+    fn extra_acquires_a_recorded_station_from_an_independent_snapshot() {
+        let mode = FtMode::Ft8;
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(mode)];
+        let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words(mode)];
+        let mut copy = vec![MaybeUninit::uninit(); grid.len()];
+        let half = copy.len() / 2;
+        let mut primary = Decoder::split(mode, &mut hot, &mut grid).unwrap();
+        assert!(!primary.snapshot(&mut copy[half..]));
+        let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
+        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+        assert!(primary.start_after_silence(12_000));
+        for sample in wav[data..].chunks_exact(2) {
+            if primary.push(i16::from_le_bytes([sample[0], sample[1]])) { break; }
+        }
+        assert!(primary.snapshot(&mut copy[half..]));
+        primary.reset();
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::auxiliary_hot_words()];
+        assert!(Decoder::auxiliary(&mut hot, &mut copy[..half]).is_none());
+        let mut second = Decoder::auxiliary(&mut hot, &mut copy).unwrap();
+        // The snapshot above initialized the entire residual.
+        assert!(unsafe { second.search_residual() });
+        assert!(core::iter::from_fn(|| second.next_message()).any(|m| m.text == "OH3NIV ZS6S -03"
+            && m.audio_hz.abs_diff(989) <= 5));
+    }
+
+    #[test]
+    fn handing_back_a_partly_cleaned_waveform_preserves_primary_decodes() {
+        let mode = FtMode::Ft8;
+        let wav = include_bytes!("../tests/data/ft8-191111_110130.wav");
+        let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let replay = |share: bool| {
+            let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(mode)];
+            let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words(mode)];
+            let mut copy = vec![MaybeUninit::uninit(); grid.len()];
+            let half = copy.len() / 2;
+            let mut primary = Decoder::split(mode, &mut hot, &mut grid).unwrap();
+            primary.start_after_silence(12_000);
+            for sample in wav[data..].chunks_exact(2) {
+                if primary.push(i16::from_le_bytes([sample[0], sample[1]])) { break; }
+            }
+            assert!(primary.snapshot(&mut copy[half..]));
+            let mut prefix = 0;
+            let mut exchanged = false;
+            let mut messages = std::vec::Vec::new();
+            loop {
+                if share && !exchanged && primary.residual_pass() == 1 {
+                    // Only the first verified station was subtracted by the worker.
+                    exchanged = unsafe { primary.exchange_residual(&mut copy, prefix) };
+                }
+                match primary.poll_message() {
+                    core::task::Poll::Ready(Some(m)) => {
+                        if share && prefix == 0 && primary.residual_pass() == 0 {
+                            // snapshot() initialized all samples in this half.
+                            let samples = unsafe { core::slice::from_raw_parts_mut(
+                                copy[half..].as_mut_ptr().cast::<i16>(), half * 4) };
+                            primary.last_signal().unwrap().subtract(samples);
+                            prefix += 1;
+                        }
+                        messages.push((m.text, m.audio_hz, m.snr_db, m.start_ms));
+                    }
+                    core::task::Poll::Ready(None) => break,
+                    core::task::Poll::Pending => {}
+                }
+            }
+            assert_eq!(share, exchanged);
+            messages
+        };
+        let single = replay(false);
+        assert!(single.len() > 1);
+        assert_eq!(single, replay(true));
     }
 
     #[test]

@@ -338,13 +338,62 @@ int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], fl
     return errors;
 }
 
+// The FT CRC is linear and has zero initial state. For each of the 77
+// payload bits this is the CRC of that single bit followed by the normal
+// zero padding to 82 bits. The final 14 entries select the transmitted CRC.
+static uint16_t osd_syndrome(const uint32_t word[])
+{
+    static const uint16_t contribution[91] = {
+        0x2bf8, 0x15fc, 0x0afe, 0x057f, 0x3114, 0x188a, 0x0c45, 0x3589, 0x296f, 0x271c,
+        0x138e, 0x09c7, 0x3748, 0x1ba4, 0x0dd2, 0x06e9, 0x30df, 0x2bc4, 0x15e2, 0x0af1,
+        0x36d3, 0x28c2, 0x1461, 0x399b, 0x2f66, 0x17b3, 0x3872, 0x1c39, 0x3db7, 0x2d70,
+        0x16b8, 0x0b5c, 0x05ae, 0x02d7, 0x32c0, 0x1960, 0x0cb0, 0x0658, 0x032c, 0x0196,
+        0x00cb, 0x33ce, 0x19e7, 0x3f58, 0x1fac, 0x0fd6, 0x07eb, 0x305e, 0x182f, 0x3fbc,
+        0x1fde, 0x0fef, 0x345c, 0x1a2e, 0x0d17, 0x3520, 0x1a90, 0x0d48, 0x06a4, 0x0352,
+        0x01a9, 0x337f, 0x2a14, 0x150a, 0x0a85, 0x36e9, 0x28df, 0x27c4, 0x13e2, 0x09f1,
+        0x3753, 0x2802, 0x1401, 0x39ab, 0x2f7e, 0x17bf, 0x3874, 0x2000, 0x1000, 0x0800,
+        0x0400, 0x0200, 0x0100, 0x0080, 0x0040, 0x0020, 0x0010, 0x0008, 0x0004, 0x0002,
+        0x0001,
+    };
+    uint16_t syndrome = 0;
+    for (unsigned k = 0; k < 3; ++k) {
+        uint32_t set = word[k];
+        if (k == 2) set &= (1u << 27) - 1;
+        while (set) {
+            syndrome ^= contribution[32 * k + __builtin_ctz(set)];
+            set &= set - 1;
+        }
+    }
+    return syndrome;
+}
+
+// Most unsuccessful lists contain no candidate capable of passing the final
+// CRC. Reject those lists before scoring distances. For a surviving list we
+// still select the nearest word across *all* trials, then check its CRC.
+static bool osd_list_has_crc(uint16_t base, const uint16_t changes[], unsigned count, bool triples)
+{
+    if (!base) return true;
+    for (unsigned a = 0; a < count; ++a) {
+        uint16_t one = base ^ changes[a];
+        if (!one) return true;
+        for (unsigned b = a + 1; b < count; ++b) {
+            uint16_t two = one ^ changes[b];
+            if (!two) return true;
+            if (triples)
+                for (unsigned c = b + 1; c < count; ++c)
+                    if (two == changes[c]) return true;
+        }
+    }
+    return false;
+}
+
 // Reprocess the most reliable independent bits after iterative decoding.
 // The 83 least reliable independent columns of H are solved from parity;
 // the other 91 form an information set. Score trials against the received
 // channel and let the normal CRC test only the single best codeword.
-int ft8_osd(const float channel[], const float belief[], uint8_t bits[])
+int ft8_osd(const float channel[], const float belief[], uint8_t bits[], bool extra)
 {
-    enum { WORDS = (FTX_LDPC_N + 31) / 32, FLIPS = 12 };
+    enum { WORDS = (FTX_LDPC_N + 31) / 32, FLIPS = 16 };
     uint32_t rows[FTX_LDPC_M][WORDS] = {{0}};
     uint8_t order[FTX_LDPC_N], dependent[FTX_LDPC_M], free_cols[FLIPS];
     unsigned free_count = 0, rank = 0;
@@ -368,7 +417,7 @@ int ft8_osd(const float channel[], const float belief[], uint8_t bits[])
         unsigned r = rank;
         while (r < FTX_LDPC_M && !(rows[r][w] & mask)) ++r;
         if (r == FTX_LDPC_M) {
-            if (free_count < FLIPS) free_cols[free_count++] = c;
+            if (free_count < (extra ? FLIPS : 12)) free_cols[free_count++] = c;
             continue;
         }
         if (r != rank) {
@@ -406,25 +455,35 @@ int ft8_osd(const float channel[], const float belief[], uint8_t bits[])
             if (rows[r][fc / 32] & (1u << (fc % 32))) changes[j][w] |= mask;
         }
     }
+    uint16_t syndrome[FLIPS];
+    for (unsigned i = 0; i < free_count; ++i) syndrome[i] = osd_syndrome(changes[i]);
+    if (!osd_list_has_crc(osd_syndrome(base), syndrome, free_count, extra)) return 1;
     float best_cost = 1e9f;
-    for (int a = -1; a < (int)free_count; ++a) {
-        for (int b = a; b < (int)free_count; ++b) {
-            // (-1,-1) is order 0, (-1,b) order 1, (a,b) order 2.
-            if (a >= 0 && a == b) continue;
-            uint32_t trial[WORDS];
-            float cost = 0;
-            for (unsigned k = 0; k < WORDS; ++k) {
-                trial[k] = base[k] ^ (a < 0 ? 0 : changes[a][k]) ^ (b < 0 ? 0 : changes[b][k]);
-                uint32_t delta = trial[k] ^ hard[k];
-                while (delta) {
-                    cost += fabsf(channel[k*32 + __builtin_ctz(delta)]);
-                    delta &= delta - 1;
+    // first == -1 gives the original order-0/1/2 list. Each nonnegative
+    // first adds the triples first < a < b, once each.
+    for (int first = -1; first < (extra ? (int)free_count - 2 : 0); ++first) {
+        uint32_t prefix[WORDS];
+        for (unsigned k = 0; k < WORDS; ++k)
+            prefix[k] = base[k] ^ (first < 0 ? 0 : changes[first][k]);
+        for (int a = first + (first >= 0); a < (int)free_count; ++a) {
+            for (int b = a; b < (int)free_count; ++b) {
+                // (-1,-1) is order 0, (-1,b) order 1, (a,b) order 2.
+                if (a >= 0 && a == b) continue;
+                uint32_t trial[WORDS];
+                float cost = 0;
+                for (unsigned k = 0; k < WORDS; ++k) {
+                    trial[k] = prefix[k] ^ (a < 0 ? 0 : changes[a][k]) ^ (b < 0 ? 0 : changes[b][k]);
+                    uint32_t delta = trial[k] ^ hard[k];
+                    while (delta) {
+                        cost += fabsf(channel[k*32 + __builtin_ctz(delta)]);
+                        delta &= delta - 1;
+                    }
+                    if (cost >= best_cost) break;
                 }
-                if (cost >= best_cost) break;
-            }
-            if (cost < best_cost) {
-                best_cost = cost;
-                for (unsigned i = 0; i < FTX_LDPC_N; ++i) bits[i] = (trial[i / 32] >> (i % 32)) & 1;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    for (unsigned i = 0; i < FTX_LDPC_N; ++i) bits[i] = (trial[i / 32] >> (i % 32)) & 1;
+                }
             }
         }
     }

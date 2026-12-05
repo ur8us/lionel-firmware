@@ -20,9 +20,19 @@ three more times. It reconstructs the Gaussian-shaped transitions between
 tones and fits the amplitude and phase every half symbol. Three- and
 seven-symbol phase windows give weak candidates additional soft-bit estimates.
 On PSRAM-equipped receivers the active FT8 session can retain the 16-bit
-residual at 6 ksample/s and thirteen seconds of incoming audio history. Core 1
+residual at 6 ksample/s and up to sixteen seconds of incoming audio history. Core 1
 stops optional work at a deadline so it can process the next slot. The
 SRAM-only layout uses four-bit waveform storage and a shorter deadline.
+
+FT8 Extra adds a low-priority worker on core 0 when PSRAM is available.
+It subtracts verified transmissions while core 1 finishes the original search.
+The cores exchange the partially cleaned waveform and search their own copies
+of the residual. The second grid has a quarter-symbol time offset and a
+quarter-tone frequency offset. Coherent retries on that grid use full-resolution
+samples. The worker's ordered-statistics decoder can flip up to three of the
+16 least reliable free bits. Its CRC test can reject an entire list before
+distance scoring. The best word still needs to pass the receiver's usual
+parity, CRC and signal-support checks. [Hardware replay results](../../../README.md#ft8-ft4-and-ft2)
 
 ### FT8 search time on the RP2350B
 

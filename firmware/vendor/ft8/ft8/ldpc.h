@@ -1,6 +1,7 @@
 #ifndef _INCLUDE_LDPC_H_
 #define _INCLUDE_LDPC_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -15,7 +16,7 @@ extern "C"
 void ldpc_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
 int ft8_layered_decode(const float channel[], int iterations, uint8_t bits[], float belief[]);
-int ft8_osd(const float channel[], const float belief[], uint8_t bits[]);
+int ft8_osd(const float channel[], const float belief[], uint8_t bits[], bool extra);
 
 void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 

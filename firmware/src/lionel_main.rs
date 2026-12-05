@@ -19,6 +19,8 @@ mod lionel_dmr_runtime;
 mod lionel_voice_buffer;
 #[cfg(feature = "drm-hf")]
 mod lionel_drm_runtime;
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+mod lionel_ft8_extra;
 #[cfg(all(feature = "usb-drive", not(feature = "basic-receiver")))]
 mod lionel_msc;
 #[cfg(all(feature = "usb-drive", not(feature = "basic-receiver")))]
@@ -131,6 +133,17 @@ static USB_AUDIO_EXECUTOR: embassy_executor::InterruptExecutor =
 // rasterized. Keep them below USB, alongside audio and above the renderer.
 static CONTROL_EXECUTOR: embassy_executor::InterruptExecutor =
     embassy_executor::InterruptExecutor::new();
+// Keep screen DMA completion and touch feedback ahead of background FT8 retries.
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+static PANEL_EXECUTOR: embassy_executor::InterruptExecutor = embassy_executor::InterruptExecutor::new();
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+struct PanelInterrupt;
+#[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+impl embassy_rp::interrupt::typelevel::Handler<embassy_rp::interrupt::typelevel::SWI_IRQ_3> for PanelInterrupt {
+    unsafe fn on_interrupt() {
+        unsafe { PANEL_EXECUTOR.on_interrupt() };
+    }
+}
 struct ControlInterrupt;
 impl embassy_rp::interrupt::typelevel::Handler<embassy_rp::interrupt::typelevel::SWI_IRQ_2>
     for ControlInterrupt
@@ -165,6 +178,8 @@ bind_interrupts!(pub struct Irqs {
     SWI_IRQ_0 => RealtimeInterrupt;
     SWI_IRQ_1 => UsbAudioInterrupt;
     SWI_IRQ_2 => ControlInterrupt;
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    SWI_IRQ_3 => PanelInterrupt;
     USBCTRL_IRQ => usb::InterruptHandler<USB>;
     PIO0_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO0>;
     PIO2_IRQ_0 => embassy_rp::pio::InterruptHandler<PIO2>;
@@ -512,15 +527,15 @@ struct Workspace { end: usize }
 
 impl Workspace {
     fn try_acquire() -> Option<Self> {
-        Self::acquire(false)
+        Self::acquire(None)
     }
 
-    fn acquire(drm: bool) -> Option<Self> {
+    fn acquire(kind: Option<DecoderKind>) -> Option<Self> {
         WORKSPACE_IN_USE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
         #[cfg(feature = "drm-hf")]
-        let end = lionel_drm_runtime::workspace_end(drm);
+        let end = lionel_drm_runtime::workspace_end(kind);
         #[cfg(not(feature = "drm-hf"))]
-        let end = { let _ = drm; (&raw const __decoder_workspace_end).addr() };
+        let end = { let _ = kind; (&raw const __decoder_workspace_end).addr() };
         Some(Self { end })
     }
 
@@ -601,13 +616,15 @@ impl Drop for Workspace {
 }
 
 const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
+const FT8_EXTRA_HISTORY: usize = 16 * TIMED_HISTORY_SAMPLES;
 const FT8_SRAM_HISTORY: usize = 54_000;
 
 // The search must yield before the history overwrites the next slot's pre-roll.
-fn ft8_search_limits(history_samples: usize) -> (u64, u32) {
-    if history_samples >= FT8_EXTENDED_HISTORY { (11_000_000, 11_400_000) }
-    else if history_samples >= FT8_SRAM_HISTORY { (3_300_000, 3_550_000) }
-    else { (1_600_000, 1_850_000) }
+fn ft8_search_limits(history_samples: usize, extra: bool) -> (u64, u32, u64) {
+    if extra && history_samples >= FT8_EXTRA_HISTORY { (13_200_000, 13_600_000, 13_750_000) }
+    else if history_samples >= FT8_EXTENDED_HISTORY { (11_000_000, 11_400_000, 11_750_000) }
+    else if history_samples >= FT8_SRAM_HISTORY { (3_300_000, 3_550_000, 11_750_000) }
+    else { (1_600_000, 1_850_000, 11_750_000) }
 }
 
 struct TimedSession<'a> {
@@ -809,7 +826,7 @@ fn decoder_core() -> ! {
                 decode_selection(&mut [], command, kind);
                 continue;
             }
-            if let Some(mut workspace) = Workspace::acquire(kind.uses_drm_iq()) {
+            if let Some(mut workspace) = Workspace::acquire(Some(kind)) {
                 #[cfg(feature = "drm-hf")]
                 if kind.uses_drm_iq() {
                     let started = lionel_drm_runtime::with_capture(command, workspace.decoder(), |memory| {
@@ -972,7 +989,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     // Allocate this buffer only for FT8 and release it on decoder exit.
     #[cfg(feature = "drm-hf")]
     let mut extended_history = (kind == DecoderKind::Ft8)
-        .then(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>()))
+        .then(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTRA_HISTORY / size_of::<u64>())
+            .or_else(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>())))
         .flatten();
     #[cfg(feature = "drm-hf")]
     let history = extended_history.as_deref_mut();
@@ -994,9 +1012,13 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut capture_nominal_ms = 0;
     let mut search_nominal_ms = 0;
     let mut ft_pending = false;
+    #[cfg(feature = "drm-hf")]
+    let mut extra: Option<lionel_ft8_extra::Search> = None;
+    let mut primary_done = false;
     let mut fst_search_slot = None;
     let mut ft_search_started = Instant::now();
     let mut ft_deep_until_us = 0;
+    let mut ft_extra_slot = false;
     let mut completed_slot = None;
     let mut history_slot = 0;
     let mut timed_wrong_mode = false;
@@ -1025,24 +1047,47 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             }
             if ft_pending && let TimedDecoder::Ft(decoder) = &mut timed.decoder {
                 let step_started = Instant::now();
-                let result = decoder.poll_message_with_depth(step_started.as_micros() < ft_deep_until_us);
+                #[cfg(feature = "drm-hf")]
+                if let Some(search) = &mut extra {
+                    search.service(decoder, primary_done);
+                    search.drain_into(&mut timed.messages);
+                }
+                let result = if primary_done { core::task::Poll::Ready(None) }
+                    else { decoder.poll_message_with_depth(step_started.as_micros() < ft_deep_until_us) };
                 if kind == DecoderKind::Ft8 {
                     FT8_MAX_STEP_US.fetch_max(step_started.elapsed().as_micros() as u32, Ordering::Relaxed);
                 }
                 match result {
-                    core::task::Poll::Ready(Some(message)) => { let _ = timed.messages.push(message); }
-                    core::task::Poll::Ready(None) => {
-                        if kind == DecoderKind::Ft8 {
-                            FT8_ASSISTED_TOTAL.fetch_add(decoder.assisted_messages(), Ordering::Relaxed);
-                            FT8_DEEP_TOTAL.fetch_add(decoder.deep_messages(), Ordering::Relaxed);
-                            FT8_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
-                        } else if kind == DecoderKind::Ft4 {
-                            FT4_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
-                        } else if kind == DecoderKind::Ft2 {
-                            FT2_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                    core::task::Poll::Ready(Some(message)) => {
+                        #[cfg(feature = "drm-hf")]
+                        if let Some(search) = &mut extra { search.seed(decoder); }
+                        if !timed.messages.iter().any(|m| m.text == message.text) {
+                            let _ = timed.messages.push(message);
                         }
-                        ft_pending = false;
-                        completed_slot = timed_slot;
+                    }
+                    core::task::Poll::Ready(None) => {
+                        primary_done = true;
+                        #[cfg(feature = "drm-hf")]
+                        let waiting = extra.as_ref().is_some_and(|search| !search.done() && step_started.as_micros() < ft_deep_until_us);
+                        #[cfg(not(feature = "drm-hf"))]
+                        let waiting = false;
+                        if !waiting {
+                            #[cfg(feature = "drm-hf")]
+                            if let Some(search) = extra.take() {
+                                search.drain_into(&mut timed.messages);
+                            }
+                            if kind == DecoderKind::Ft8 {
+                                FT8_ASSISTED_TOTAL.fetch_add(decoder.assisted_messages(), Ordering::Relaxed);
+                                FT8_DEEP_TOTAL.fetch_add(decoder.deep_messages(), Ordering::Relaxed);
+                                FT8_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                            } else if kind == DecoderKind::Ft4 {
+                                FT4_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                            } else if kind == DecoderKind::Ft2 {
+                                FT2_SEARCH_US.store(ft_search_started.elapsed().as_micros() as u32, Ordering::Relaxed);
+                            }
+                            ft_pending = false;
+                            completed_slot = timed_slot;
+                        }
                     }
                     core::task::Poll::Pending => {}
                 }
@@ -1247,6 +1292,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
                     let tuning = block.frequency_hz | (u32::from(block.mode == Mode::Lsb) << 31);
                     if ft8_tuning != tuning {
+                        #[cfg(feature = "drm-hf")] { extra = None; }
                         ft.set_slot_context(0, 0);
                         ft8_tuning = tuning;
                         timed_slot = None;
@@ -1346,7 +1392,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // available. The two-second SRAM layout retains its original
                     // deadline and can pad the earliest part of the pre-roll.
                     let grace_us = match kind {
-                        DecoderKind::Ft8 => ft8_search_limits(timed_history.len()).1,
+                        DecoderKind::Ft8 => ft8_search_limits(timed_history.len(), ft_extra_slot).1,
                         DecoderKind::Ft2 => 1_000_000,
                         _ => 0,
                     };
@@ -1364,6 +1410,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                                 FT2_LATE_SLOTS.fetch_add(1, Ordering::Relaxed);
                             }
                             completed_slot = timed_slot;
+                            #[cfg(feature = "drm-hf")] { extra = None; }
                             ft_pending = false;
                         }
                         fst_search_slot = None;
@@ -1371,7 +1418,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         timed_slot = Some(slot);
                         if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
                             ft.set_slot_context(slot as u32, ft8_tuning);
-                            ft.set_capture_depth(UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep)));
+                            ft.set_capture_depth(UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth.uses_deep())));
                         }
                         replay_pending = 0;
                         let (missing, replay) = timed_replay_samples(phase_us, timed_len);
@@ -1451,12 +1498,24 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             timed_result_ready = false;
                             // Bound optional work by the available audio history.
                             ft_deep_until_us = 0;
-                            if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_deep))
+                            ft_extra_slot = false;
+                            if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth.uses_deep()))
                                 && let Some((_, phase_us)) = slot {
-                                let deadline = ft8_search_limits(timed_history.len()).0;
+                                ft_extra_slot = UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth == astra918_firmware::lionel::Ft8Depth::Extra));
+                                let (deadline, _, max_search) = ft8_search_limits(timed_history.len(), ft_extra_slot);
                                 ft_deep_until_us = (block.capture_read_us + (period_us - u64::from(phase_us)) + deadline)
-                                    .min(Instant::now().as_micros() + 11_750_000);
+                                    .min(Instant::now().as_micros() + max_search);
                             }
+                            #[cfg(feature = "drm-hf")]
+                            {
+                                extra = None;
+                                if kind == DecoderKind::Ft8 && ft_deep_until_us > Instant::now().as_micros()
+                                    && ft_extra_slot
+                                    && let (TimedDecoder::Ft(ft), Some(slot)) = (&*decoder, timed_slot) {
+                                    extra = lionel_ft8_extra::Search::start(ft, command, slot as u32, ft8_tuning, ft_deep_until_us);
+                                }
+                            }
+                            primary_done = false;
                             ft_search_started = Instant::now();
                             ft_pending = true;
                         } else if matches!(decoder, TimedDecoder::Fst4w(_)) {
@@ -1569,7 +1628,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
         if was_searching != ft_pending {
             FT_SEARCH_COMMAND.store(if ft_pending { command } else { 0 }, Ordering::Release);
         }
-        if !ft_pending && fst_search_slot.is_none() && completed_slot.is_none() {
+        if (!ft_pending || primary_done) && fst_search_slot.is_none() && completed_slot.is_none() {
             cortex_m::asm::wfe();
         }
     }
@@ -4323,6 +4382,8 @@ async fn main(spawner: Spawner) {
     });
     let cpu_serial = serial.map(|s| core::str::from_utf8(&s[..]).unwrap());
     spawner.spawn(usb_boot_task().unwrap());
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    if psram_bytes.is_some() { spawner.spawn(lionel_ft8_extra::worker().unwrap()); }
     usb_audio_spawner.spawn(usb_task(p.USB, cpu_serial).unwrap());
     #[cfg(feature = "drm-hf-audio")]
     if psram_bytes.is_some_and(|n| n >= lionel_drm_runtime::MIN_PSRAM_BYTES) {
@@ -4369,18 +4430,23 @@ async fn main(spawner: Spawner) {
     let touch_ready = Input::new(p.PIN_11, Pull::Up);
     realtime.spawn(touch_irq_task(touch_ready).unwrap());
     realtime.spawn(touch_task(touch).unwrap());
-    spawner.spawn(
-        panel_task(
-            display,
-            DeviceInfo {
-                cpu_serial,
-                flash_bytes: Some(flash_bytes),
-                psram_bytes,
-            },
-        )
-        .unwrap(),
-    );
+    let panel = panel_task(display, DeviceInfo { cpu_serial, flash_bytes: Some(flash_bytes), psram_bytes }).unwrap();
     embassy_rp::interrupt::SWI_IRQ_2.set_priority(embassy_rp::interrupt::Priority::P3);
+    #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
+    if psram_bytes.is_some() {
+        use embassy_rp::interrupt::SWI_IRQ_3;
+        // RP2350 implements four priority bits. Embassy's portable P3 is
+        // 0xc0, shared by DMA, GPIO and the existing receiver executors.
+        // Set only the display IRQ below them, above the thread-mode worker.
+        unsafe {
+            cortex_m::Peripherals::steal().NVIC.set_priority(embassy_rp::pac::Interrupt::SWI_IRQ_3, 0xf0);
+        }
+        PANEL_EXECUTOR.start(SWI_IRQ_3).spawn(panel);
+    } else {
+        spawner.spawn(panel);
+    }
+    #[cfg(not(all(feature = "drm-hf", not(feature = "basic-receiver"))))]
+    spawner.spawn(panel);
     CONTROL_EXECUTOR
         .start(embassy_rp::interrupt::SWI_IRQ_2)
         .spawn(control_task(p.I2C1, p.PIN_7, p.PIN_6, p.FLASH, flash_support, psram_bytes, reset, spawner.make_send()).unwrap());

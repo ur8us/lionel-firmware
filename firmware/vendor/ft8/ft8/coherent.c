@@ -36,9 +36,88 @@ static int ft8_sin1920(unsigned ph)
     int a = ft8_sine480[(q & 1) ? 480 - n : n];
     return q >= 2 ? -a : a;
 }
+// A quarter-bin carrier offset gives the second search independent frequency bins.
+// This 31-tap antisymmetric Hilbert FIR has a delay of 15 samples at 6 kHz.
+void ft8_offset_residual(int16_t *audio, size_t count)
+{
+    static const int weight[8] = {20651,6343,3213,1753,922,440,192,111};
+    int16_t history[32] = {0};
+    unsigned phase = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        history[i & 31] = audio[i];
+        unsigned center = i - 15;
+        int64_t quadrature = 0;
+        for (int j = 0; j < 8; ++j) {
+            unsigned k = 2 * j + 1;
+            quadrature += (int64_t)weight[j] * (history[(center-k)&31] - history[(center+k)&31]);
+        }
+        unsigned angle = phase >> 1;
+        int32_t cosine = ft8_sin1920((angle + 480) % 1920);
+        int32_t sine = ft8_sin1920(angle);
+        int32_t mixed = (int32_t)(((int64_t)history[center & 31] * cosine - (quadrature >> 15) * sine) >> 15);
+        audio[i] = mixed > 32767 ? 32767 : mixed < -32768 ? -32768 : mixed;
+        if (++phase == 3840) phase = 0;
+    }
+}
+
+// Mix 6 kHz PCM to complex 500 Hz and low-pass it before reducing to 125 Hz.
+// This keeps strong stations outside the candidate channel from folding into it.
+static void ft8_residual_baseband(const ftx_waterfall_t *wf, const ftx_candidate_t *c,
+                                  const uint16_t *scale, ft8_baseband_t *out)
+{
+    // Kaiser-windowed 45 Hz low-pass at 500 Hz, Q15, group delay 24 samples.
+    static const int16_t taps[49] = {
+        3,4,-2,-16,-37,-55,-55,-20,54,154,245,273,189,-31,-357,-698,-911,-838,-358,
+        566,1849,3292,4623,5561,5900,5561,4623,3292,1849,566,-358,-838,-911,-698,
+        -357,-31,189,273,245,154,54,-20,-55,-55,-37,-16,-2,4,3
+    };
+    int step = 2 * (c->freq_offset + 3) + c->freq_sub;
+    int16_t re_weight[12], im_weight[12];
+    for (int i = 0; i < 12; ++i) {
+        re_weight[i] = ft8_sin1920((480 + i * step) % 1920);
+        im_weight[i] = -ft8_sin1920(i * step % 1920);
+    }
+    unsigned peak = 1;
+    for (int h = 0; h < 2 * wf->num_blocks; ++h) if (scale[h] > peak) peak = scale[h];
+    const float gain = 28000.f / (peak * 12.f * 32768.f * 32768.f);
+    ft8_phasor_t ring[64] = {{0}};
+    const int groups = 80 * wf->num_blocks;
+    unsigned phase = 0, advance = 12 * step % 1920;
+    for (int g = 0; g < groups + 26; ++g) {
+        ft8_phasor_t sample = {0, 0};
+        if (g < groups) {
+            int64_t re = 0, im = 0;
+            const int16_t *pcm = wf->residual + 12 * g;
+            for (int i = 0; i < 12; ++i) {
+                re += (int32_t)pcm[i] * re_weight[i];
+                im += (int32_t)pcm[i] * im_weight[i];
+            }
+            float a = ft8_sin1920((phase + 480) % 1920) * gain;
+            float b = -ft8_sin1920(phase) * gain;
+            sample.re = (float)re * a - (float)im * b;
+            sample.im = (float)re * b + (float)im * a;
+            phase += advance;
+            if (phase >= 1920) phase -= 1920;
+        }
+        ring[g & 63] = sample;
+        if (g >= 26 && (g - 26) % 4 == 0) {
+            float x = 0, y = 0;
+            for (int k = 0; k < 49; ++k) {
+                ft8_phasor_t v = ring[(g - k) & 63];
+                x += taps[k] * v.re;
+                y += taps[k] * v.im;
+            }
+            *out++ = (ft8_baseband_t){(int16_t)(x / 32768.f), (int16_t)(y / 32768.f)};
+        }
+    }
+}
 static void ft8_baseband(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const uint16_t *scale,
                          ft8_baseband_t *bb)
 {
+    if (wf->residual) {
+        ft8_residual_baseband(wf, c, scale, bb);
+        return;
+    }
     // At 6 kHz the coarse frequency grid repeats in 1,920 samples. Mix
     // short 48-sample blocks using the same weights, then rotate just the
     // block sum. Two samples fit one dual multiply-accumulate on Cortex-M33.

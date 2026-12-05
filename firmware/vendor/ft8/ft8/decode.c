@@ -466,7 +466,7 @@ static bool ftx_try_ldpc(const ftx_waterfall_t *wf, const float llr[], int itera
     status->ldpc_errors = ft8_layered_decode(llr, iterations, bits, belief);
     if (!status->ldpc_errors && check_message(wf, bits, message, status)) return true;
     if (!osd) return false;
-    status->ldpc_errors = ft8_osd(llr, belief, bits);
+    status->ldpc_errors = ft8_osd(llr, belief, bits, wf->residual != NULL);
     return !status->ldpc_errors && check_message(wf, bits, message, status);
 }
 

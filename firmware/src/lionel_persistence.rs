@@ -1,5 +1,5 @@
 //! Two-page Lionel settings record, compatible with Astra's commit marker.
-use crate::lionel::{AmDetector, AudioAgc, GainProfile, Mode, Receiver, Settings};
+use crate::lionel::{AmDetector, AudioAgc, Ft8Depth, GainProfile, Mode, Receiver, Settings};
 use crate::lionel_drm::{EMPTY_FAVORITES, Favorite, Favorites};
 use crate::persistence::{PAGE, commit_page, crc32};
 
@@ -83,8 +83,8 @@ pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favo
     }
     page[251] = u8::from(settings.rf_waterfall) | (u8::from(settings.audio_waterfall) << 1)
         | (match settings.mt63_width { 500 => 1, 2000 => 2, _ => 0 } << 2)
-        | (u8::from(settings.mt63_short) << 4) | (u8::from(!settings.ft8_deep) << 5)
-        | (u8::from(settings.clock_autoset) << 6);
+        | (u8::from(settings.mt63_short) << 4) | (u8::from(settings.ft8_depth == Ft8Depth::Normal) << 5)
+        | (u8::from(settings.clock_autoset) << 6) | (u8::from(settings.ft8_depth == Ft8Depth::Extra) << 7);
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -191,12 +191,13 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
         }
     }
     // Older records left the last payload byte erased.
-    let has_extension = is_v6 && page[251] < 128;
+    let has_extension = is_v6 && page[251] != 0xff;
     let views = if has_extension { page[251] } else { 0 };
     let settings = Settings {
         mt63_width: match (views >> 2) & 3 { 1 => 500, 2 => 2000, _ => 1000 },
         mt63_short: views & 16 != 0,
-        ft8_deep: views & 32 == 0,
+        ft8_depth: if !has_extension || views & 128 != 0 { Ft8Depth::Extra }
+            else if views & 32 != 0 { Ft8Depth::Normal } else { Ft8Depth::Deep },
         rf_waterfall: views & 1 != 0,
         audio_waterfall: views & 2 != 0,
         clock_autoset: if has_extension { views & 64 != 0 } else { Settings::default().clock_autoset },
