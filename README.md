@@ -188,11 +188,13 @@ Lionel’s Rust Mode E receiver implements timing, carrier acquisition and equal
 
 Each receiver started at the beginning of each recording and acquired the signal itself. The first two numbers in each cell are CRC-valid Fast Access Channel (FAC) and Service Description Channel (SDC) blocks. The third is the number of Main Service Channel (MSC) frames Lionel delivered or nonempty MSC callbacks qt-drmplus reported. The van Katwijk test measured FAC and SDC only. Lionel on the PC and the RP2350 used the same 120 ksps I/Q samples. The two independent desktop receivers took the same recordings at their 192 ksps input rate. [Comedy Radio recording](https://www.radioscanner.ru/forum/topic38832.html) · [British test signal](https://sstv.org.uk/docs/drm/modes/e/)
 
-| Recording | Lionel on RP2350 | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus |
-|---|---:|---:|---:|---:|
-| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,851 / 388 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 |
-| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 586 | 598 / 149 / 0 | 597 / 149 |
-| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 |
+| Recording | Lionel on RP2350 | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus | Lionel local repairs |
+|---|---:|---:|---:|---:|---:|
+| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,851 / 388 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 | 44,733 |
+| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 586 | 598 / 149 / 0 | 597 / 149 | 0 |
+| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 | 0 |
+
+Lionel’s local repair count is the number of corrected bit windows in accepted codewords, measured on the PC replay of each recording. Multiple windows can belong to one codeword.
 
 Dream 2.2 and standalone DecDRM 0.7.1 cover DRM30 modes A–D and appear in the shortwave comparison. Mode E uses a different 100 kHz waveform. Lionel implements its own Mode E front end and frame decoder and shares error correction and multiplex code with DecDRM. The PC column runs Lionel’s decoder on the same input as the RP2350. SDRangel also supports Mode E. Its earlier Lionel comparison measured FAC on five-second excerpts of Magnifico. [Dream receiver documentation](https://drm.sourceforge.io/download/DreamDocumentation.pdf#page=5) · [DecDRM receiver](https://github.com/CasualArclamp/DecDRM) · [SDRangel replay](PLAN.md#mode-e-vhf-replay)
 
@@ -210,7 +212,7 @@ The RP2350B ran at **288 MHz** with **8 MiB external PSRAM**, the DRM screen act
 | Magnifico · 60 s | 1,465 | 58.60 s | 13.40% | 36.60% | 38.02% | 4.21 MiB | 0 |
 | British test card · 24 s | 0 | Data only | 12.4% | 0.0% | 20.5% | 3.77 MiB | 0 |
 
-A local repair counts one corrected bit window in a codeword accepted by the local decoder. This column was counted on an identical-input PC replay. On Comedy Radio, 39,576 short windows and 5,157 longer windows repaired 3,572 codewords. Another 28 codewords needed the full decoder. The RP2350 spent 15.119 s in the local routine. On Magnifico the routine checked 14 codewords in 22.6 ms and accepted all 14 without correcting a window.
+On Comedy Radio, 39,576 short windows and 5,157 longer windows repaired 3,572 codewords. Another 28 codewords needed the full decoder. The RP2350 spent 15.119 s in the local routine. On Magnifico the routine checked 14 codewords in 22.6 ms and accepted all 14 without correcting a window.
 
 Mode E spreads each payload frame over six 100 ms transmissions. Lionel keeps six partially assembled frames in one PSRAM chip. For example, cells 0, 6 and 12 in one incoming block belong to the same buffer. Lionel writes them into adjacent locations. The old layout scattered these writes. Keeping nearby cells together improves memory locality, and computing the bit destinations when the multiplex changes removes a 7,460-entry, 16-bit index table (14,920 bytes). [ETSI fixed interleaving, §5.3.3](https://www.etsi.org/deliver/etsi_TS/102300_102399/102349/04.02.01_60/ts_102349v040201p.pdf#page=19)
 
