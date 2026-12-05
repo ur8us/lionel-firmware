@@ -193,17 +193,42 @@ fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
     phasor(phase) * gain
 }
 
-fn equalize(bins: &[Cplx; N], carrier: i32, offset: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
-    equalize_sample(bin(bins, carrier + offset), carrier, first_gain, channel)
+// A displacement of the FFT window within the guard interval rotates the
+// channel phase across carriers. Remove the common slope for interpolation,
+// including the carriers outside the first and last pilots.
+fn pilot_rotations(channel: &[Cplx]) -> [Cplx; 17] {
+    let one = Cplx::new(1.0, 0.0);
+    let mut turns = [one; 17];
+    let correlation = channel.windows(2).fold(Cplx::new(0.0, 0.0), |sum, pair| {
+        sum + pair[1] * pair[0].conj()
+    });
+    let amplitude = libm::sqrtf(correlation.norm_sqr());
+    if amplitude <= 1e-12 { return turns; }
+    let mut step = correlation * (1.0 / amplitude);
+    for _ in 0..4 {
+        let c = libm::sqrtf((0.5 + 0.5 * step.re).max(0.0));
+        if c < 1e-4 { return turns; }
+        step = Cplx::new(c, step.im / (2.0 * c));
+    }
+    for i in 1..turns.len() { turns[i] = turns[i-1] * step; }
+    turns
 }
 
 #[inline(always)]
-fn equalize_sample(raw: Cplx, carrier: i32, first_gain: i32, channel: &[Cplx]) -> EqCell {
-    let position = (carrier - first_gain).clamp(0, 16 * (channel.len() - 1) as i32) as usize;
-    let lo = position / 16;
-    let hi = (lo + 1).min(channel.len() - 1);
-    let fraction = (position % 16) as f32 / 16.0;
-    let h = channel[lo] * (1.0 - fraction) + channel[hi] * fraction;
+fn equalize_sample(raw: Cplx, carrier: i32, first_gain: i32, channel: &[Cplx], turns: &[Cplx; 17]) -> EqCell {
+    let position = carrier - first_gain;
+    let last = channel.len() - 1;
+    let h = if position < 0 {
+        channel[0] * turns[(-position) as usize].conj()
+    } else if position as usize >= 16 * last {
+        channel[last] * turns[position as usize - 16 * last]
+    } else {
+        let offset = position as usize % 16;
+        let lo = position as usize / 16;
+        let fraction = offset as f32 * (1.0 / 16.0);
+        channel[lo] * turns[offset] * (1.0 - fraction)
+            + channel[lo+1] * turns[16-offset].conj() * fraction
+    };
     let power = h.norm_sqr();
     EqCell {
         sig: raw * h.conj() * (1.0 / power.max(1e-12)),
@@ -241,14 +266,26 @@ impl FrameDecoder {
         let mut best = 0.55;
         let mut offset = None;
         for ofs in -MAX_INTEGER_OFFSET..=MAX_INTEGER_OFFSET {
-            let mut sum = Cplx::new(0.0, 0.0);
+            // A small FFT-window offset rotates pilots on opposite sides of the
+            // band in opposite directions. Correlate within frequency groups
+            // before combining their powers to retain the frame signature.
             let mut power = 0.0;
-            for ((k, _), pilot) in TIME.iter().zip(&self.time_refs) {
-                let rx = bin(bins, k + ofs);
-                sum += rx * pilot.conj();
-                power += rx.norm_sqr();
+            let mut correlation = 0.0;
+            let mut coherent = Cplx::new(0.0, 0.0);
+            let mut start = 0;
+            for end in [6, 8, 17, TIME.len()] {
+                let mut sum = Cplx::new(0.0, 0.0);
+                for index in start..end {
+                    let rx = bin(bins, TIME[index].0 + ofs);
+                    sum += rx * self.time_refs[index].conj();
+                    power += rx.norm_sqr();
+                }
+                coherent += sum;
+                correlation += sum.norm_sqr() / (end - start) as f32;
+                start = end;
             }
-            let score = sum.norm_sqr() / (power * TIME.len() as f32).max(1e-12);
+            let score = (coherent.norm_sqr() / TIME.len() as f32)
+                .max(correlation * (0.55 / 0.72)) / power.max(1e-12);
             if score > best { best = score; offset = Some(ofs); }
         }
         offset
@@ -296,6 +333,7 @@ impl FrameDecoder {
             pilot_count += 1;
         }
         let channel = &channel[..pilot_count];
+        let turns = pilot_rotations(channel);
         let first_fac = [-82, -78, -90, -86][usize::from(symbol % 4)];
         let fac_count = if symbol == 26 { 3 } else { 12 };
         let is_fac = |k| (5..=26).contains(&symbol)
@@ -320,7 +358,7 @@ impl FrameDecoder {
                 if !store_sdc && !store_payload {
                     continue;
                 }
-                let cell = equalize_sample(raw, carrier, first_gain, channel);
+                let cell = equalize_sample(raw, carrier, first_gain, channel, &turns);
                 if store_sdc {
                     self.sdc_cells.push(cell);
                 }
@@ -337,7 +375,7 @@ impl FrameDecoder {
         if !(5..=26).contains(&symbol) { return None; }
         for carrier in (first_fac..=90).step_by(16).take(fac_count as usize) {
             if self.filled == CELLS { self.reset(); return None; }
-            self.cells[self.filled] = equalize(bins, carrier, self.offset, first_gain, channel);
+            self.cells[self.filled] = equalize_sample(bin(bins, carrier + self.offset), carrier, first_gain, channel, &turns);
             self.filled += 1;
         }
 
@@ -396,6 +434,38 @@ impl FrameDecoder {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn equalizer_tracks_a_phase_ramp_between_and_beyond_the_pilots() {
+        let expected = Cplx::new(-0.25, 0.75);
+        for slope in [-30, -8, 0, 7, 30] {
+            let gain = |k| phasor(80 + slope * k) * 0.7;
+            let channel: [Cplx; 5] = core::array::from_fn(|i| gain(16 * i as i32));
+            let rotations = pilot_rotations(&channel);
+            for k in -15..=79 {
+                let result = equalize_sample(expected * gain(k), k, 0, &channel, &rotations);
+                assert!((result.sig - expected).norm_sqr() < 1e-6, "slope {slope}, carrier {k}");
+            }
+        }
+        let absent = [Cplx::new(0.0, 0.0); 5];
+        let cell = equalize_sample(expected, 7, 0, &absent, &pilot_rotations(&absent));
+        assert_eq!(cell.chan, 0.0);
+        assert_eq!(cell.sig, Cplx::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn frame_pilots_survive_a_small_timing_error_in_both_directions() {
+        let decoder = FrameDecoder::for_metadata();
+        for (delay, offset) in [(-2, -3), (2, 4), (0, 0)] {
+            let mut bins = [Cplx::new(0.0, 0.0); N];
+            for &(carrier, phase) in &TIME {
+                let rotation = delay * carrier * 1024 / N as i32;
+                bins[(carrier + offset).rem_euclid(N as i32) as usize] = phasor(phase + rotation);
+            }
+            assert_eq!(decoder.sync(&bins), Some(offset));
+        }
+        assert_eq!(decoder.sync(&[Cplx::new(0.0, 0.0); N]), None);
+    }
 
     #[test]
     fn one_bad_fac_keeps_frame_alignment_but_two_restart_acquisition() {

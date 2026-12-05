@@ -108,13 +108,23 @@ impl BitWriter {
 
 /// Pack bits (MSB first) into bytes; a trailing partial byte is zero-padded.
 pub fn pack(bits: &[u8]) -> Vec<u8> {
-    bits.chunks(8)
-        .map(|c| {
-            c.iter()
-                .enumerate()
-                .fold(0u8, |acc, (i, &b)| acc | ((b & 1) << (7 - i)))
-        })
-        .collect()
+    let mut bytes = Vec::with_capacity(bits.len().div_ceil(8));
+    pack_into(bits, &mut bytes);
+    bytes
+}
+
+/// Append complete bytes without an intermediate stream allocation.
+pub(crate) fn pack_into(bits: &[u8], bytes: &mut Vec<u8>) {
+    fn nibble(bits: &[u8]) -> u8 {
+        let lanes = u32::from_le_bytes(bits.try_into().unwrap()) & 0x0101_0101;
+        (lanes.wrapping_mul(0x0804_0201) >> 24) as u8
+    }
+    let mut chunks = bits.chunks_exact(8);
+    bytes.extend(chunks.by_ref().map(|b| nibble(&b[..4]) << 4 | nibble(&b[4..])));
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        bytes.push(tail.iter().enumerate().fold(0, |acc, (i, &b)| acc | (b & 1) << (7 - i)));
+    }
 }
 
 /// Unpack bytes into bits (MSB first).

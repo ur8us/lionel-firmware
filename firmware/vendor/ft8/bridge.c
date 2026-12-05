@@ -451,8 +451,18 @@ static void unpack_ft8_hop(lionel_ft8_t *decoder, int hop)
     memcpy(row, samples, NBINS * sizeof(*samples));
 }
 
+// UTC alignment is owned by the Rust capture path. Report the first symbol
+// relative to sample zero of this waterfall, including any synthetic silence.
+static int candidate_start_ms(const lionel_ft8_t *decoder, const ftx_candidate_t *candidate)
+{
+    int phases = decoder->wf.time_osr;
+    int half_symbols = phases * candidate->time_offset + candidate->time_sub;
+    int rate = decoder->js8 || decoder->ft4 ? 12000 : 6000;
+    return half_symbols * decoder->symbol_samples * 1000 / (phases * rate);
+}
+
 int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MESSAGE_LENGTH], int *hz,
-                    int *snr_db)
+                    int *snr_db, int *start_ms)
 {
     allow_deep = allow_deep && decoder->capture_deep;
     if (decoder->deep_pass && !allow_deep)
@@ -588,6 +598,7 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
                     status.freq + 0.5f);
         if (assisted) ++decoder->assisted_messages;
         else if (decoder->capture_deep) ft8_calls_remember(&decoder->calls, &message, *hz, 2 * candidate->time_offset + candidate->time_sub);
+        *start_ms = candidate_start_ms(decoder, candidate);
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
@@ -609,14 +620,14 @@ unsigned lionel_ft8_deep_messages(const lionel_ft8_t *decoder)
 
 int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int *hz, int *snr_db)
 {
-    int result;
-    do { result = lionel_ft8_step(decoder, true, out, hz, snr_db); } while (result < 0);
+    int result, start_ms;
+    do { result = lionel_ft8_step(decoder, true, out, hz, snr_db, &start_ms); } while (result < 0);
     return result;
 }
 
 // JS8 Normal shares the FT8 Costas sequence and tone spacing. Its data
 // tones carry binary indices, with a different LDPC code and CRC.
-int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz)
+int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz, int *start_ms)
 {
     while (decoder->next_candidate < decoder->candidates_count) {
         const ftx_candidate_t *candidate = &decoder->candidates[decoder->next_candidate++];
@@ -636,6 +647,7 @@ int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz)
                 out[symbol * 3 + bit] = strongest[0] - strongest[1];
             }
         }
+        *start_ms = candidate_start_ms(decoder, candidate);
         *hz = (int)(candidate->freq_offset * 6.25f + 0.5f);
         return 1;
     }

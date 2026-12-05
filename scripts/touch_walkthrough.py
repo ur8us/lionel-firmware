@@ -39,8 +39,11 @@ def arguments():
     parser.add_argument("--elf", type=Path, default=PROJECT / "artifacts/lionel.elf",
                         help="ELF matching the firmware currently on Lionel")
     parser.add_argument("--out", type=Path, help="directory for this capture")
-    parser.add_argument("--capture-only", type=float, metavar="SECONDS",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--capture-only", type=float, metavar="SECONDS",
                         help="record for this long without walkthrough prompts")
+    modes.add_argument("--continuous", action="store_true",
+                       help="record normal menu use without prompts until interrupted")
     args = parser.parse_args()
     if args.capture_only is not None and args.capture_only <= 0:
         parser.error("--capture-only must be positive")
@@ -90,7 +93,7 @@ def main():
         def collect():
             for line in process.stdout:
                 trace.write(f"{utc()} +{(time.monotonic() - started) * 1000:09.1f} ms {line}")
-                if any(marker in line for marker in ("UI stats:", "panel touch:", "panel shown:", "touch I2C:")):
+                if any(marker in line for marker in ("UI stats:", "panel touch:", "panel shown:", "touch I2C:", "touch wire:")):
                     received.set()
 
         reader = threading.Thread(target=collect, daemon=True)
@@ -104,7 +107,11 @@ def main():
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"No receiver trace arrived. Check the probe and matching ELF. See {trace_path}.")
             mark("session", "attached")
-            if args.capture_only is not None:
+            if args.continuous:
+                mark("passive", "start")
+                process.wait()
+                raise RuntimeError(f"The debug probe stopped. See {trace_path}.")
+            elif args.capture_only is not None:
                 mark("passive", "start")
                 time.sleep(args.capture_only)
                 mark("passive", "end")

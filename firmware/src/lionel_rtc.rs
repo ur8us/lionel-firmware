@@ -121,6 +121,18 @@ pub async fn set_utc<I: I2c>(
     Ok(true)
 }
 
+/// Reset the subsecond divider and start the clock immediately after the
+/// calendar write. The caller schedules this at UTC second + 492.126 ms.
+pub async fn set_phase_aligned_utc<I: I2c>(bus: &mut I, utc: crate::lionel_dcf77::DateTime) -> Result<bool, I::Error> {
+    let mut ctrl = [0];
+    bus.write_read(ADDRESS, &[0], &mut ctrl).await?;
+    let run = ctrl[0] & !0x20;
+    bus.write(ADDRESS, &[0, run | 0x20]).await?;
+    let result = set_utc(bus, utc).await;
+    bus.write(ADDRESS, &[0, run]).await?;
+    result
+}
+
 /// Hour and minute controls write only their own register on a valid clock.
 pub async fn adjust<I: I2c>(bus: &mut I, action: Action) -> Result<bool, I::Error> {
     let (register, increment, modulus) = match action {

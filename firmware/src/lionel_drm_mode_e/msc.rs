@@ -1,32 +1,25 @@
 //! Mode E multiplex cell deinterleaving and multilevel decoding.
 use alloc::vec::Vec;
 use decdrm_embedded_core::{
-    fec::interleaver::permutation,
     fec::{
-        mlc::{MODE_E_MSC_CELLS, MlcDecoder, MlcParams, ModeEOrders},
+        mlc::{MODE_E_MSC_CELLS, MlcDecoder, MlcParams, ModeEBankLayout, ModeEOrders},
         qam::{EqCell, Mapping, PackedEqCell},
     },
-    interleave::CELL_INTERLEAVER_T0,
     mux::sdc::MultiplexDescription,
     rx::MscFrame,
 };
 
 const CELLS: usize = MODE_E_MSC_CELLS;
-const DEPTH: usize = 6;
-const CELL_INDEX_BITS: usize = 13;
-const CELL_INDEX_MASK: usize = (1 << CELL_INDEX_BITS) - 1;
-const _: () = assert!(CELLS <= 1 << CELL_INDEX_BITS && DEPTH <= 8);
+const DEPTH: usize = ModeEBankLayout::DEPTH;
 
 /// Both Mode E MSC mappings carry two coded bits per cell at each level.
 #[repr(C)]
 pub struct MscMetrics {
-    cells: [PackedEqCell; CELLS],
     weights: [i16; CELLS * 2],
     order: ModeEOrders,
 }
 
 pub(super) struct CellBanks {
-    order: Vec<u16>,
     banks: [Vec<PackedEqCell>; DEPTH],
     peaks: [f32; DEPTH],
     base: usize,
@@ -35,11 +28,6 @@ pub(super) struct CellBanks {
 impl CellBanks {
     pub(super) fn new() -> Self {
         Self {
-            order: permutation(CELLS, CELL_INTERLEAVER_T0)
-                .into_iter()
-                .enumerate()
-                .map(|(index, permuted)| ((index % DEPTH) << CELL_INDEX_BITS | permuted) as u16)
-                .collect(),
             banks: core::array::from_fn(|_| alloc::vec![PackedEqCell::default(); CELLS]),
             peaks: [0.0; DEPTH],
             base: 0,
@@ -48,12 +36,11 @@ impl CellBanks {
 
     #[inline(always)]
     fn store(&mut self, index: usize, cell: EqCell) {
-        let address = usize::from(self.order[index]);
-        let bank = self.base + (address >> CELL_INDEX_BITS);
+        let bank = self.base + index % DEPTH;
         let bank = if bank >= DEPTH { bank - DEPTH } else { bank };
         let packed = PackedEqCell::pack(cell);
-        self.peaks[bank] = self.peaks[bank].max(packed.gain);
-        self.banks[bank][address & CELL_INDEX_MASK] = packed;
+        self.peaks[bank] = self.peaks[bank].max(packed.gain());
+        self.banks[bank][ModeEBankLayout::delay_slot(index)] = packed;
     }
 
     pub(super) fn clear_peaks(&mut self) {
@@ -142,19 +129,22 @@ impl Decoder {
         }
         let mut bits = Vec::new();
         let decoded = metrics.is_some_and(|metrics| {
-            metrics.cells.copy_from_slice(cells);
-            self.decoder.decode_mode_e_compact_with_peak(
-                &metrics.cells,
+            self.decoder.decode_mode_e_bank(
+                cells,
                 peak,
                 &mut bits,
                 &mut metrics.weights,
                 &mut metrics.order,
+                ModeEBankLayout::ByDelay,
             )
         });
         let score = if decoded {
             0.0
         } else {
-            let expanded: Vec<_> = cells.iter().map(|cell| cell.unpack()).collect();
+            let mut expanded = alloc::vec![EqCell::default(); CELLS];
+            for (arrival, logical) in ModeEBankLayout::logical_indices().enumerate() {
+                expanded[logical] = cells[ModeEBankLayout::delay_slot(arrival)].unpack();
+            }
             self.decoder
                 .decode(&expanded, &mut bits)
                 .path_metrics
@@ -211,14 +201,12 @@ mod tests {
             let expected = reference.finish_frame();
             let (actual, peak) = reused.finish();
             if frame + 1 >= DEPTH {
-                assert_eq!(peak, actual.iter().fold(0.0f32, |max, cell| max.max(cell.gain)));
-                assert!(
-                    actual
-                        .iter()
-                        .map(|cell| cell.unpack())
-                        .zip(expected)
-                        .all(|(a, b)| a.sig == b.sig && a.chan == b.chan)
-                );
+                assert_eq!(peak, actual.iter().fold(0.0f32, |max, cell| max.max(cell.gain())));
+                for (arrival, logical) in ModeEBankLayout::logical_indices().enumerate() {
+                    let a = actual[ModeEBankLayout::delay_slot(arrival)].unpack();
+                    let b = expected[logical];
+                    assert!(a.sig == b.sig && a.chan == b.chan);
+                }
             }
         }
     }

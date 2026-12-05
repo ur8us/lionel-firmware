@@ -271,6 +271,7 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
         Some(Message {
             text: unpack(payload)?,
             audio_hz: (audio_hz + 0.5) as u16,
+            start_ms: Some(crate::lionel_wspr::row_start_ms(row)),
             snr_db: None,
         })
     }
@@ -444,6 +445,7 @@ mod tests {
                     messages
                         .iter()
                         .any(|message| message.text == "K1ABC FN42 30DBM"
+                            && message.start_ms.unwrap().abs_diff(2370) <= 171
                             && message.audio_hz.abs_diff(base as u16) <= 1),
                     "{messages:?}",
                 );

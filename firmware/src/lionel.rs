@@ -250,6 +250,9 @@ impl Edit {
         if self.base.theme != self.next.theme {
             current.theme = self.next.theme;
         }
+        if self.base.clock_autoset != self.next.clock_autoset {
+            current.clock_autoset = self.next.clock_autoset;
+        }
         if self.base.rf_input != self.next.rf_input {
             current.rf_input = self.next.rf_input;
         }
@@ -295,6 +298,7 @@ pub struct Settings {
     pub am_detector: AmDetector,
     pub rotation: u8,
     pub theme: u8,
+    pub clock_autoset: bool,
     pub rf_input: u8,
     /// HF, VHF and LF, respectively. Auto routing chooses the effective input.
     pub gain_profiles: [GainProfile;3],
@@ -327,6 +331,7 @@ impl Default for Settings {
             am_detector: AmDetector::Envelope,
             rotation: 0,
             theme: 0,
+            clock_autoset: true,
             rf_input: crate::controls::RfInput::Hf as u8,
             gain_profiles: [GainProfile::default(),GainProfile::default(),GainProfile{rf:15,..GainProfile::default()}],
             lf_attenuator:15,

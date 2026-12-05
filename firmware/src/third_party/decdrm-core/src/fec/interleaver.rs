@@ -23,7 +23,7 @@ pub fn permutation(size: usize, t0: usize) -> Vec<usize> {
 }
 
 #[derive(Debug, Clone)]
-struct Permutation {
+pub(super) struct Permutation {
     size: usize,
     multiplier: usize,
     mask: usize,
@@ -33,7 +33,7 @@ struct Permutation {
 }
 
 impl Permutation {
-    fn new(size: usize, multiplier: usize) -> Self {
+    pub(super) fn new(size: usize, multiplier: usize) -> Self {
         let modulo = size.next_power_of_two();
         Self {
             size,

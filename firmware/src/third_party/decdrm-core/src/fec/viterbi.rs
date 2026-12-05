@@ -126,7 +126,7 @@ impl ViterbiDecoder {
         };
         let mut register = 0u8;
         out.clear();
-        out.reserve(data_bits);
+        out.reserve(masks.len());
         for (step, &mask) in masks.iter().enumerate() {
             if mask == 0 {
                 return false;

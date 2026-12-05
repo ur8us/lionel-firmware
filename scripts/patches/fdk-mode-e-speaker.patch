@@ -1,0 +1,129 @@
+--- a/libAACdec/src/aacdecoder.h
++++ b/libAACdec/src/aacdecoder.h
+@@ -246,6 +246,7 @@
+ 
+   FIXP_DBL *workBufferCore1;
+   FIXP_DBL *workBufferCore2;
++  FIXP_DBL *lionelSpectra; /* Two local-speaker channels, if available. */
+   PCM_DEC *pTimeData2;
+   INT timeData2Size;
+ 
+--- a/libAACdec/src/aacdecoder.cpp
++++ b/libAACdec/src/aacdecoder.cpp
+@@ -1519,6 +1519,10 @@
+     FreeWorkBufferCore1((CWorkBufferCore1 **)&self->workBufferCore1);
+   }
+ 
++  if (self->lionelSpectra != NULL) {
++    FDKafree(self->lionelSpectra);
++    self->lionelSpectra = NULL;
++  }
+   /* Free WorkBufferCore2 */
+   if (self->workBufferCore2 != NULL) {
+     FreeWorkBufferCore2(&self->workBufferCore2);
+@@ -2198,7 +2202,7 @@
+                   &(self->pAacDecoderChannelInfo[ch]
+                         ->pComData->pAacDecoderDynamicData[0]);
+               self->pAacDecoderChannelInfo[ch]->pSpectralCoefficient =
+-                  (SPECTRAL_PTR)&self->workBufferCore2[ch * 1024];
++                  (SPECTRAL_PTR)&((ch < 2 && self->lionelSpectra != NULL) ? self->lionelSpectra : self->workBufferCore2)[ch * 1024];
+ 
+               if (el_channels == 2) {
+                 if (ch >= (8) - 1) {
+@@ -2216,7 +2220,7 @@
+                     &(self->pAacDecoderChannelInfo[ch]
+                           ->pComData->pAacDecoderDynamicData[1]);
+                 self->pAacDecoderChannelInfo[ch + 1]->pSpectralCoefficient =
+-                    (SPECTRAL_PTR)&self->workBufferCore2[(ch + 1) * 1024];
++                    (SPECTRAL_PTR)&(((ch + 1) < 2 && self->lionelSpectra != NULL) ? self->lionelSpectra : self->workBufferCore2)[(ch + 1) * 1024];
+               }
+ 
+               ch += el_channels;
+--- a/libAACdec/src/aacdecoder_lib.cpp
++++ b/libAACdec/src/aacdecoder_lib.cpp
+@@ -1148,10 +1148,10 @@
+   return n;
+ }
+ 
+-LINKSPEC_CPP AAC_DECODER_ERROR aacDecoder_DecodeFrame(HANDLE_AACDECODER self,
+-                                                      INT_PCM *pTimeData,
+-                                                      const INT timeDataSize,
+-                                                      const UINT flags) {
++/* Lionel local speaker adaptation, 2026-12-05. */
++static AAC_DECODER_ERROR decodeSpeakerOrFull(HANDLE_AACDECODER self, INT_PCM *pTimeData,
++                                             const INT timeDataSize, const UINT flags,
++                                             const int speakerChannel) {
+   AAC_DECODER_ERROR ErrorStatus;
+   INT layer;
+   INT nBits;
+@@ -1385,6 +1385,14 @@
+       }
+ 
+       self->streamInfo.numChannels = self->streamInfo.aacNumChannels;
++      // The receiver's 12 kHz speaker takes its band from the USAC core.
++      // Independent stereo core channels retain their left/right identity.
++      const bool coreSpeaker = speakerChannel >= 0 && (self->flags[0] & AC_USAC)
++          && self->sbrEnabled && self->streamInfo.aacSampleRate >= 16000
++          && !self->mpsEnableCurr && (self->streamInfo.numChannels == 1
++                                     || self->streamInfo.numChannels == 2);
++      if (!coreSpeaker) {
++
+ 
+       {
+         FDK_Delay_Apply(
+@@ -1836,6 +1844,24 @@
+         }
+       }
+ 
++      } else {
++        // A 12 kHz speaker needs only the baseband samples. FDK's ordinary
++        // saturating PCM conversion also handles peaks without look-ahead.
++        self->limiterEnableCurr = 0;
++        const int length = self->streamInfo.frameSize;
++        if (self->streamInfo.numChannels == 2) {
++          for (int i = 0; i < length; ++i) {
++            const PCM_DEC left = pTimeData2[i];
++            const PCM_DEC right = pTimeData2[i + length];
++            pTimeData2[i] = speakerChannel == 2 ? right : speakerChannel == 1 ? left
++                                : (left >> 1) + (right >> 1);
++          }
++          self->streamInfo.numChannels = 1;
++        }
++        pcmLimiterScale = timeDataHeadroom - PCM_OUT_HEADROOM;
++        interleaved = 0;
++      }
++
+       if (self->flags[0] & AC_USAC) {
+         if (self->flushStatus == AACDEC_USAC_DASH_IPF_FLUSH_ON &&
+             !(flags & AACDEC_CONCEAL)) {
+@@ -2043,6 +2069,30 @@
+   return ErrorStatus;
+ }
+ 
++LINKSPEC_CPP AAC_DECODER_ERROR aacDecoder_DecodeFrame(HANDLE_AACDECODER self,
++                                                      INT_PCM *pTimeData,
++                                                      const INT timeDataSize,
++                                                      const UINT flags) {
++  return decodeSpeakerOrFull(self, pTimeData, timeDataSize, flags, -1);
++}
++
++extern "C" HANDLE_AACDECODER lionel_fdk_open_speaker() {
++  FIXP_DBL *spectra = (FIXP_DBL *)FDKaalloc(2 * 1024 * sizeof(FIXP_DBL),
++                                             ALIGNMENT_DEFAULT);
++  HANDLE_AACDECODER handle = aacDecoder_Open(TT_DRM, 1);
++  if (handle != NULL) {
++    handle->lionelSpectra = spectra;
++  } else if (spectra != NULL) {
++    FDKafree(spectra);
++  }
++  return handle;
++}
++
++extern "C" AAC_DECODER_ERROR lionel_fdk_speaker_frame(HANDLE_AACDECODER self,
++    INT_PCM *pcm, INT capacity, int channel) {
++  return decodeSpeakerOrFull(self, pcm, capacity, 0, channel);
++}
++
+ LINKSPEC_CPP void aacDecoder_Close(HANDLE_AACDECODER self) {
+   if (self == NULL) return;
+ 

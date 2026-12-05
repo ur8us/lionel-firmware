@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 [features]
 default = []
 device = []
+touch-trace = []
 rp235xa = ["embassy-rp/rp235xa"]
 rp235xb = ["embassy-rp/rp235xb"]
 board-lionel = ["rp235xb"]

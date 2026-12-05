@@ -307,10 +307,49 @@ impl DecoderKind {
     }
 }
 
+pub const MAX_SLOT_MESSAGES: usize = 48;
+
+/// Signed arrival time relative to the normal waveform start on Lionel's UTC clock.
+/// Positive values mean late arrival. Use the actual replay/padding length even
+/// when joining a slot late or starting with only the short internal history.
+pub fn nominal_start_in_capture_ms(kind: DecoderKind, phase_us: u32, prefix_samples: usize) -> i32 {
+    let tx_delay = match kind {
+        DecoderKind::Ft4 => 300,
+        DecoderKind::Ft2 => 100,
+        DecoderKind::Ft8 | DecoderKind::Js8 => 500,
+        DecoderKind::Wspr | DecoderKind::Fst4w => 1000,
+        _ => unreachable!(),
+    };
+    tx_delay + (prefix_samples as i32 * 1000 / 12_000) - (phase_us / 1000) as i32
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotStats {
+    pub count: u8,
+    pub peak: u8,
+    pub offset_tenths: Option<i16>,
+}
+
+/// Take the middle of three, or a trimmed mean for busier slots. Keep both
+/// observations when there are too few to identify an extreme.
+pub fn slot_stats(starts: impl Iterator<Item = i16>, nominal_ms: i32) -> SlotStats {
+    let mut times: heapless::Vec<i16, MAX_SLOT_MESSAGES> = starts.collect();
+    times.sort_unstable();
+    let n = times.len();
+    let trim = if n >= 3 { (n / 10).max(1) } else { 0 };
+    let kept = &times[trim..n - trim];
+    let offset_tenths = if kept.is_empty() { None } else {
+        let sum: i32 = kept.iter().map(|&t| i32::from(t) - nominal_ms).sum();
+        let denominator = kept.len() as i32 * 100;
+        Some(((sum + sum.signum() * (denominator / 2)) / denominator) as i16)
+    };
+    SlotStats { count: n as u8, peak: n as u8, offset_tenths }
+}
+
 /// Message count from the last completed search in this decoder visit.
 pub struct LastSlotCount {
     kind: Option<DecoderKind>,
-    last: Option<u32>,
+    last: Option<SlotStats>,
 }
 
 impl LastSlotCount {
@@ -318,7 +357,7 @@ impl LastSlotCount {
         Self { kind: None, last: None }
     }
 
-    pub fn select(&mut self, kind: Option<DecoderKind>) -> Option<u32> {
+    pub fn select(&mut self, kind: Option<DecoderKind>) -> Option<SlotStats> {
         if self.kind != kind {
             self.kind = kind;
             self.last = None;
@@ -326,9 +365,10 @@ impl LastSlotCount {
         self.last
     }
 
-    pub fn completed(&mut self, kind: DecoderKind, messages: usize) {
+    pub fn completed(&mut self, kind: DecoderKind, mut stats: SlotStats) {
         if self.kind == Some(kind) {
-            self.last = Some(messages as u32);
+            stats.peak = self.last.map_or(stats.count, |last| last.peak.max(stats.count));
+            self.last = Some(stats);
         }
     }
 }
@@ -393,8 +433,8 @@ pub struct AudioBlock {
     pub sample_rate: u32,
     pub frequency_hz: u32,
     pub mode: crate::lionel::Mode,
-    /// Monotonic time when the source IQ block was read, not a precise
-    /// per-sample UTC timestamp. FT8 will need measured clock alignment.
+    /// Monotonic source-block read time. For RDS this is the reconstructed
+    /// acquisition time of the last MPX sample in this message.
     pub capture_read_us: u64,
     pub len: u8,
     pub samples: [i16; BLOCK_SAMPLES],
@@ -530,14 +570,26 @@ mod tests {
         let mut count = LastSlotCount::new();
         for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
             assert_eq!(count.select(Some(kind)), None);
-            for n in [0, 2, 0, 0, 3] {
-                count.completed(kind, n);
-                assert_eq!(count.select(Some(kind)), Some(n as u32));
+            for (n, peak) in [(0,0), (2,2), (0,2), (0,2), (3,3)] {
+                count.completed(kind, SlotStats { count: n, ..Default::default() });
+                assert_eq!(count.select(Some(kind)), Some(SlotStats { count: n, peak, offset_tenths: None }));
             }
             assert_eq!(count.select(None), None);
-            count.completed(kind, 1);
+            count.completed(kind, SlotStats { count: 1, ..Default::default() });
             assert_eq!(count.select(Some(kind)), None);
         }
+    }
+
+    #[test]
+    fn arrival_time_uses_capture_origin_and_trims_extremes() {
+        let nominal = nominal_start_in_capture_ms(DecoderKind::Ft8, 320_000, 15_840);
+        assert_eq!(nominal, 1500);
+        let dt = |times: &[i16]| slot_stats(times.iter().copied(), nominal).offset_tenths;
+        assert_eq!(dt(&[]), None);
+        assert_eq!(dt(&[1450]), Some(-1));
+        assert_eq!(dt(&[1500, 2000]), Some(3));
+        assert_eq!(dt(&[850, 4700, 4680, 4720, 8300]), Some(32));
+        assert_eq!(nominal_start_in_capture_ms(DecoderKind::Wspr, 40_000, 12_000), 1960);
     }
 
     #[test]

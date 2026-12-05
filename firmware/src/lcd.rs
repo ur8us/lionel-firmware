@@ -431,6 +431,8 @@ impl Display {
                 let _ = lionel_portrait::draw_receive_status(&mut target, panel, settings, recording);
             }
         }
+        #[cfg(feature = "touch-trace")]
+        panel.draw_touch_dots(frame);
         crate::LCD_DRAW_US_MAX.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
         self.send_frame_pixels(frame.pixels(), end, started).await
     }
@@ -624,6 +626,8 @@ impl Display {
                     panel, settings, level, recording, status,
                 );
             }
+            #[cfg(feature = "touch-trace")]
+            panel.draw_touch_dots(frame);
         }
         #[cfg(feature = "drm-hf")]
         if EXTERNAL
@@ -677,6 +681,10 @@ impl Display {
                         panel, settings, level, recording, status,
                     );
                 }
+            }
+            #[cfg(feature = "touch-trace")]
+            if external_pixels.is_none() {
+                panel.draw_touch_dots(&mut Strip::tile(row, pixels, orientation).unwrap());
             }
             crate::lionel_screenshot::pixels(self.screenshot, &pixels[..bytes]).await;
             let transfer = with_timeout(Duration::from_millis(50), self.send_strip(&pixels[..bytes])).await;
@@ -748,6 +756,8 @@ impl Display {
         if panel.screen == astra918_firmware::lionel_ui::Screen::Home && (status_only || orientation % 2 == 0) {
             self.paint_receive_status(panel, settings, (u32::from(level), recording, status));
         }
+        #[cfg(feature = "touch-trace")]
+        panel.draw_touch_dots(self.frame);
         let draw_us = started.elapsed().as_micros() as u32;
         crate::LCD_DRAW_US_MAX.fetch_max(draw_us, Ordering::Relaxed);
         if !self.send_frame().await {

@@ -384,6 +384,7 @@ impl MlcParams {
     /// Inverse of [`Self::partition`].
     fn departition(&self, levels: &[Vec<u8>], out: &mut Vec<u8>) {
         out.clear();
+        out.reserve_exact(self.bits_vspp + self.bits_hpp + self.bits_lpp);
         let first = if self.bits_vspp > 0 {
             out.extend_from_slice(&levels[0][..self.levels[0].bits_b]);
             1
@@ -458,22 +459,53 @@ pub struct MlcDecodeInfo {
 
 pub const MODE_E_MSC_CELLS: usize = 7_460;
 
+/// Layout of a completed six-frame Mode E cell bank.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModeEBankLayout { Logical, ByDelay }
+
+impl ModeEBankLayout {
+    pub const DEPTH: usize = 6;
+
+    // Consecutive cells for each interleaver delay occupy one PSRAM burst.
+    #[inline(always)]
+    pub fn delay_slot(index: usize) -> usize {
+        let delay = index % Self::DEPTH;
+        delay * (MODE_E_MSC_CELLS / Self::DEPTH)
+            + delay.min(MODE_E_MSC_CELLS % Self::DEPTH) + index / Self::DEPTH
+    }
+
+    pub fn logical_indices() -> impl Iterator<Item = usize> {
+        super::interleaver::Permutation::new(MODE_E_MSC_CELLS, crate::interleave::CELL_INTERLEAVER_T0)
+    }
+}
+
 /// Mode E bit permutations reserved in the active decoder workspace.
 #[repr(C)]
 pub struct ModeEOrders {
     key: u32,
+    soft_frames: [u8; 2],
     positions: [[u16; 2 * MODE_E_MSC_CELLS]; 2],
     first_level: [u8; (2 * MODE_E_MSC_CELLS).div_ceil(8)],
 }
 
 impl ModeEOrders {
-    fn prepare(&mut self, key: u32, layouts: &[BitInterleaver; 2]) {
+    fn prepare(&mut self, key: u32, layouts: &[BitInterleaver; 2], bank: ModeEBankLayout, scratch: &mut [i16]) {
+        let key = (key << 1) | u32::from(bank == ModeEBankLayout::ByDelay);
         if self.key == key {
             return;
         }
+        if bank == ModeEBankLayout::ByDelay {
+            for (arrival, logical) in ModeEBankLayout::logical_indices().enumerate() {
+                scratch[logical] = ModeEBankLayout::delay_slot(arrival) as i16;
+            }
+        }
         for (slots, layout) in self.positions.iter_mut().zip(layouts) {
-            for (slot, position) in slots.iter_mut().zip(layout.positions()) {
-                *slot = position as u16;
+            for (bit, position) in layout.positions().enumerate() {
+                let index = match bank {
+                    ModeEBankLayout::Logical => bit,
+                    ModeEBankLayout::ByDelay => 2 * scratch[bit / 2] as usize + bit % 2,
+                };
+                slots[index] = position as u16;
             }
         }
         self.key = key;
@@ -570,7 +602,7 @@ impl MlcDecoder {
         &mut self, cells: &[super::qam::PackedEqCell], out: &mut Vec<u8>, metrics: &mut [i16],
         orders: &mut ModeEOrders,
     ) -> bool {
-        let peak = cells.iter().fold(0.0f32, |max, cell| max.max(cell.gain));
+        let peak = cells.iter().fold(0.0f32, |max, cell| max.max(cell.gain()));
         self.decode_mode_e_compact_with_peak(cells, peak, out, metrics, orders)
     }
 
@@ -578,6 +610,13 @@ impl MlcDecoder {
     pub fn decode_mode_e_compact_with_peak(
         &mut self, cells: &[super::qam::PackedEqCell], peak: f32, out: &mut Vec<u8>,
         metrics: &mut [i16], orders: &mut ModeEOrders,
+    ) -> bool {
+        self.decode_mode_e_bank(cells, peak, out, metrics, orders, ModeEBankLayout::Logical)
+    }
+
+    pub fn decode_mode_e_bank(
+        &mut self, cells: &[super::qam::PackedEqCell], peak: f32, out: &mut Vec<u8>,
+        metrics: &mut [i16], orders: &mut ModeEOrders, bank: ModeEBankLayout,
     ) -> bool {
         let p = &self.params;
         if !matches!(p.mapping, Mapping::Qam4 | Mapping::Qam16)
@@ -596,18 +635,31 @@ impl MlcDecoder {
         }
         // With a fixed Mode E frame length, the part-A length determines
         // both permutations. The addition reserves zero for an empty cache.
-        orders.prepare(p.n1 as u32 + 1, &self.interleavers);
+        orders.prepare(p.n1 as u32 + 1, &self.interleavers, bank, metrics);
         for (level, params) in p.levels.iter().enumerate() {
             let Some(permutation) = params.interleaver else {
                 return false;
             };
             let order = &orders.positions[permutation];
             let signs = (level != 0).then_some((&orders.first_level[..], &orders.positions[0][..]));
-            compact_mode_e_metrics(cells, p.mapping, order, signs, scale, metrics);
-            let exact = ViterbiDecoder::verify_bits(
-                metrics.iter().map(|&value| u8::from(value < 0)),
-                &self.masks[level], &mut self.info[level],
-            );
+            // On a clean signal only the signs of the distances are needed.
+            // A failed codeword check always takes the full soft-decision path.
+            let try_signs = orders.soft_frames[level] == 0;
+            if try_signs {
+                compact_mode_e_metrics::<true>(cells, p.mapping, order, signs, scale, metrics);
+            }
+            let mut exact = try_signs &&
+                ViterbiDecoder::verify_packed(metrics, &self.masks[level], &mut self.info[level]);
+            if !exact {
+                compact_mode_e_metrics::<false>(cells, p.mapping, order, signs, scale, metrics);
+                if try_signs {
+                    orders.soft_frames[level] = 15;
+                } else {
+                    orders.soft_frames[level] -= 1;
+                    exact = ViterbiDecoder::verify_packed(metrics, &self.masks[level], &mut self.info[level]);
+                    if exact { orders.soft_frames[level] = 0; }
+                }
+            }
             if !exact && self.viterbi.decode_packed_costs(
                 metrics, &self.masks[level], &mut self.info[level],
             ).is_none() {
@@ -707,7 +759,10 @@ impl MlcDecoder {
             self.decided[nl - 1].clear();
         }
         for pass in 0..=self.iterations {
-            let mut unchanged = reuse_symbols && pass > 0;
+            // Even without a hard-slicer allocation the preceding pass
+            // populated the final feedback stream in its own vector.
+            let mut unchanged = pass > 0 && self.quantized
+                && matches!(p.mapping, Mapping::Qam16 | Mapping::Qam64Sm);
             let mut all_exact = pass == 0;
             for j in 0..nl {
                 // The last level already saw all earlier decisions on the previous
@@ -785,63 +840,56 @@ fn store_mode_e_signs(
     }
 }
 
+// Packed I and Q each have 256 possible values. Tabulate the exact
+// floating-point distances used by the Dream linear metric for that alphabet.
+static MODE_E_DISTANCE: [[f32; 256]; 4] = {
+    use crate::tables::{QAM4, QAM16};
+    let inner = QAM16[2];
+    let mut table = [[0.0; 256]; 4];
+    let mut n = 0;
+    while n < 256 {
+        let v = n as i8 as f32 * (1.0 / 128.0);
+        table[0][n] = 2.0 * v.clamp(-QAM4[0], QAM4[0]);
+        let cost = 2.0 * ((v.abs().min(QAM16[0]) - inner).abs() - inner);
+        table[1][n] = if v < 0.0 { -cost } else { cost };
+        table[2][n] = 2.0 * (v - inner).clamp(-2.0 * inner, 2.0 * inner);
+        table[3][n] = 2.0 * (v + inner).clamp(-2.0 * inner, 2.0 * inner);
+        n += 1;
+    }
+    table
+};
+
 #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
-fn compact_mode_e_metrics(
+fn compact_mode_e_metrics<const SIGNS_ONLY: bool>(
     cells: &[super::qam::PackedEqCell], mapping: Mapping, order: &[u16], signs: Option<(&[u8], &[u16])>,
     scale: f32, metrics: &mut [i16],
 ) {
-    use crate::tables::{QAM4, QAM16};
-    const INNER: f32 = QAM16[2];
-    const OUTER: f32 = QAM16[0];
-
-    if let Some((signs, first_order)) = signs {
-        let constellation = |value: f32, bit: u8| {
-            let mid = if bit == 0 { INNER } else { -INNER };
-            2.0 * (value - mid).clamp(-2.0 * INNER, 2.0 * INNER)
-        };
-        let bit = |position: u16| {
-            let position = usize::from(position);
-            (signs[position / 8] >> (position % 8)) & 1
-        };
-        write_mode_e_weights(
-            cells, order, scale, metrics, first_order.chunks_exact(2),
-            |sig, first| (constellation(sig.re, bit(first[0])), constellation(sig.im, bit(first[1]))),
-        );
-    } else if mapping == Mapping::Qam4 {
-        let constellation = |value: f32| 2.0 * value.clamp(-QAM4[0], QAM4[0]);
-        write_mode_e_weights(cells, order, scale, metrics, core::iter::repeat(()),
-            |sig, ()| (constellation(sig.re), constellation(sig.im)));
-    } else {
-        let constellation = |value: f32| {
-            let cost = 2.0 * ((value.abs().min(OUTER) - INNER).abs() - INNER);
-            if value < 0.0 { -cost } else { cost }
-        };
-        write_mode_e_weights(cells, order, scale, metrics, core::iter::repeat(()),
-            |sig, ()| (constellation(sig.re), constellation(sig.im)));
-    }
-}
-
-#[inline(always)]
-fn write_mode_e_weights<T>(
-    cells: &[super::qam::PackedEqCell], order: &[u16], scale: f32, metrics: &mut [i16],
-    constraints: impl Iterator<Item = T>, distances: impl Fn(Cplx, T) -> (f32, f32),
-) {
     let quantize = |weight: f32| {
-        // Retain the sign of a sub-LSB distance for the hard codeword check.
-        let magnitude = (weight.abs() + 0.5).max(1.0).min(255.0);
-        // SAFETY: max/min select a finite non-NaN value in 1..=255.
-        let magnitude = unsafe { magnitude.to_int_unchecked::<i16>() };
-        if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 }
+        if SIGNS_ONLY { return if weight < 0.0 { -1 } else { 1 }; }
+        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0);
+        if weight > 0.0 { magnitude as i16 } else if weight < 0.0 { -(magnitude as i16) } else { 0 }
     };
-    for ((packed, target), constraint) in cells.iter().zip(order.chunks_exact(2)).zip(constraints) {
-        let reliability = if packed.gain.is_finite() && packed.gain > 0.0 {
-            packed.gain * scale
-        } else {
-            0.0
-        };
-        let (i, q) = distances(packed.unpack().sig, constraint);
+    let mut write = |cell: &super::qam::PackedEqCell, target: &[u16], i: f32, q: f32| {
+        let gain = cell.gain();
+        let reliability = if gain.is_finite() && gain > 0.0 { gain * scale } else { 0.0 };
         metrics[usize::from(target[0])] = quantize(reliability * i);
         metrics[usize::from(target[1])] = quantize(reliability * q);
+    };
+    if let Some((signs, first_order)) = signs {
+        let distances = |position: u16| {
+            let bit = usize::from(position);
+            &MODE_E_DISTANCE[2 + usize::from((signs[bit / 8] >> (bit % 8)) & 1)]
+        };
+        for ((cell, target), first) in cells.iter().zip(order.chunks_exact(2)).zip(first_order.chunks_exact(2)) {
+            let (i, q) = cell.component_codes();
+            write(cell, target, distances(first[0])[i], distances(first[1])[q]);
+        }
+    } else {
+        let distances = &MODE_E_DISTANCE[usize::from(mapping != Mapping::Qam4)];
+        for (cell, target) in cells.iter().zip(order.chunks_exact(2)) {
+            let (i, q) = cell.component_codes();
+            write(cell, target, distances[i], distances[q]);
+        }
     }
 }
 

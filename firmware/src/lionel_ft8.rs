@@ -16,16 +16,18 @@ unsafe extern "C" {
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
-    fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32) -> i32;
+    fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32, start_ms: *mut i32) -> i32;
     fn lionel_ft8_slot(decoder: *mut c_void, slot: u32, tuning: u32);
     fn lionel_ft8_assisted_messages(decoder: *const c_void) -> u32;
     fn lionel_ft8_deep_messages(decoder: *const c_void) -> u32;
-    fn lionel_ft8_step(decoder: *mut c_void, allow_deep: bool, text: *mut u8, hz: *mut i32, snr_db: *mut i32) -> i32;
+    fn lionel_ft8_step(decoder: *mut c_void, allow_deep: bool, text: *mut u8, hz: *mut i32, snr_db: *mut i32, start_ms: *mut i32) -> i32;
 }
 
 #[derive(Debug)]
 pub struct Message {
     pub audio_hz: u16,
+    /// Waveform onset from capture start. Continuation display lines carry no second observation.
+    pub start_ms: Option<i16>,
     pub snr_db: Option<i8>,
     pub text: String<43>,
 }
@@ -130,11 +132,12 @@ impl<'a> Decoder<'a> {
         unsafe { lionel_ft8_prepare(self.state.as_ptr()).max(0) as u32 }
     }
 
-    pub(crate) fn next_js8_candidate(&mut self, metrics: &mut [i16; 174]) -> Option<u16> {
+    pub(crate) fn next_js8_candidate(&mut self, metrics: &mut [i16; 174]) -> Option<(u16, i16)> {
+        let mut start_ms = 0;
         let mut hz = 0;
         let found =
-            unsafe { lionel_js8_candidate(self.state.as_ptr(), metrics.as_mut_ptr(), &mut hz) };
-        (found != 0).then_some(hz as u16)
+            unsafe { lionel_js8_candidate(self.state.as_ptr(), metrics.as_mut_ptr(), &mut hz, &mut start_ms) };
+        (found != 0).then_some((hz as u16, start_ms as i16))
     }
 
     pub fn next_message(&mut self) -> Option<Message> {
@@ -168,8 +171,9 @@ impl<'a> Decoder<'a> {
         use core::task::Poll;
         let mut text = [0u8; 44];
         let mut hz = 0i32;
+        let mut start_ms = 0;
         let mut snr_db = 0i32;
-        match unsafe { lionel_ft8_step(self.state.as_ptr(), allow_deep, text.as_mut_ptr(), &mut hz, &mut snr_db) } {
+        match unsafe { lionel_ft8_step(self.state.as_ptr(), allow_deep, text.as_mut_ptr(), &mut hz, &mut snr_db, &mut start_ms) } {
             -1 => return Poll::Pending,
             1 => {}
             _ => return Poll::Ready(None),
@@ -178,6 +182,7 @@ impl<'a> Decoder<'a> {
         let Ok(message) = core::str::from_utf8(&text[..len]) else { return Poll::Pending };
         let Ok(text) = String::try_from(message) else { return Poll::Pending };
         Poll::Ready(Some(Message {
+            start_ms: Some(start_ms as i16),
             audio_hz: hz.clamp(0, u16::MAX as i32) as u16,
             snr_db: i8::try_from(snr_db).ok(),
             text,
@@ -212,16 +217,19 @@ mod tests {
         let messages = [
             Message {
                 audio_hz: 1234,
+                start_ms: None,
                 snr_db: None,
                 text: String::try_from("CQ TEST AA00").unwrap(),
             },
             Message {
                 audio_hz: 1500,
+                start_ms: None,
                 snr_db: None,
                 text: String::try_from("K1ABC K2XYZ 73").unwrap(),
             },
             Message {
                 audio_hz: 2300,
+                start_ms: None,
                 snr_db: None,
                 text: String::try_from("CQ OTHER BB22").unwrap(),
             },
@@ -430,6 +438,7 @@ mod tests {
         let decoded = decoder.next_message().expect("FT8 reception under a carrier");
         assert_eq!(decoded.text, "CQ K1ABC FN42");
         assert!(decoded.audio_hz.abs_diff(1250) <= 4);
+        assert!(decoded.start_ms.unwrap().abs_diff(1333) <= 80, "{decoded:?}");
         assert!(decoder.next_message().is_none());
     }
 

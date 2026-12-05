@@ -74,6 +74,116 @@ fn station_info_decodes_four_second_snapshots() {
 }
 
 #[test]
+fn packet_mode_accepts_full_mot_groups_and_recovers_after_an_oversize_unit() {
+    use decdrm_embedded_core::drm_data::packet::{
+        MAX_DATA_UNIT_LEN, PacketDemux, PacketHeader, build_packet,
+    };
+
+    let mut demux = PacketDemux::new(75).unwrap();
+    let mut continuity = 0;
+    for (bytes, accepted) in [(8200, true), (MAX_DATA_UNIT_LEN, true), (MAX_DATA_UNIT_LEN + 1, false), (39, true)] {
+        let body: Vec<_> = (0..bytes).map(|n| n as u8).collect();
+        let mut delivered = None;
+        for (index, chunk) in body.chunks(72).enumerate() {
+            let last = index + 1 == bytes.div_ceil(72);
+            let header = PacketHeader { first: index == 0, last, packet_id: 2, continuity, padded: false };
+            continuity = (continuity + 1) % 8;
+            let unit = demux.push_packet(&build_packet(header, chunk, 75).unwrap());
+            if unit.is_some() {
+                assert!(last);
+                delivered = unit;
+            }
+        }
+        assert_eq!(delivered.as_ref().map(|u| u.data.as_slice()), accepted.then_some(body.as_slice()));
+    }
+}
+
+#[cfg(feature = "drm-hf-audio")]
+#[test]
+#[ignore = "requires the three full 120 ksps signed 8-bit interleaved I/Q recordings"]
+fn full_mode_e_speaker_replay() {
+    use astra918_firmware::lionel_drm::receiver::Services;
+    use astra918_firmware::lionel_drm_mode_e::{
+        FrameDecoder, Frontend, MscMetrics, pack_symbol_bin, unpack_symbol_bin,
+    };
+
+    let directory = PathBuf::from(std::env::var_os("LIONEL_DRM_E_REPLAYS").unwrap());
+    for (name, iq_pairs, min_fac, min_sdc, min_msc, min_audio_units, min_samples) in [
+        ("comedy-radio.iq8", 22_268_160, 1851, 388, 1838, 4307, 2_205_184),
+        ("magnifico.iq8", 7_200_000, 599, 149, 586, 1465, 703_200),
+        ("uk-image.iq8", 2_880_000, 239, 59, 226, 0, 0),
+    ] {
+        let iq = std::fs::read(directory.join(name)).unwrap();
+        assert_eq!(iq.len(), iq_pairs * 2, "{name} fixture length");
+        let mut frontend = Frontend::default();
+        let mut radio = FrameDecoder::default();
+        let mut services = Services::for_firmware();
+        #[cfg(feature = "drm-sd")]
+        if min_samples == 0 {
+            services.archive_ready(true, true, |bytes| Some(Vec::with_capacity(bytes)));
+        }
+        let mut metrics = Box::<MscMetrics>::new_uninit();
+        // The firmware work area contains integer weights and permutation tables.
+        let mut metrics = unsafe {
+            metrics.as_mut_ptr().write_bytes(0, 1);
+            metrics.assume_init()
+        };
+        let mut config = Vec::new();
+        let mut audio = None;
+        let mut saved_test_cards = 0;
+        let (mut fac, mut sdc, mut msc, mut units, mut samples) = (0, 0, 0, 0, 0);
+        for pair in iq.chunks_exact(2) {
+            let i = i16::from(pair[0] as i8) * 128;
+            let q = i16::from(pair[1] as i8) * 128;
+            if !frontend.push_filtered(i, q) { continue; }
+            // Exercise the same quantization as the RP2350 inter-core FIFO.
+            let carriers = frontend.carriers().map(|z| unpack_symbol_bin(pack_symbol_bin(z)));
+            if let Some(frame) = radio.push_symbol_with_metrics(&carriers, Some(&mut metrics)) {
+                fac += 1;
+                services.update_mode_e_fac(frame);
+            }
+            if let Some(frame) = radio.take_sdc() {
+                sdc += 1;
+                services.update_sdc(&frame.data);
+            }
+            if let Some(frame) = radio.take_msc() {
+                msc += 1;
+                services.push_mode_e(&frame, |_, params, data, crc| {
+                    if params.type9_bytes != config {
+                        config.clone_from(&params.type9_bytes);
+                        audio = Audio::for_mode_e_speaker(&config, Channel::Mix);
+                    }
+                    let mut packet = Vec::with_capacity(data.len() + 1);
+                    packet.extend(crc);
+                    packet.extend_from_slice(data);
+                    let pcm = audio.as_mut().expect("open Mode E speaker codec")
+                        .decode_mono(&mut packet, Channel::Mix).expect("return speaker PCM");
+                    units += 1;
+                    samples += pcm.len();
+                });
+                #[cfg(feature = "drm-sd")]
+                while let Some(asset) = services.take_archive() {
+                    println!("{name}: {} ({} bytes)", asset.filename, asset.data.len());
+                    if name == "uk-image.iq8" {
+                        assert!(asset.filename.ends_with("test-card.jpg"));
+                        assert_eq!(asset.data.len(), 17_286);
+                        assert_eq!(astra918_firmware::persistence::crc32(&asset.data), 0x0b15_a3d9);
+                        saved_test_cards += 1;
+                    }
+                }
+            }
+        }
+        println!("{name}: FAC {fac}, SDC {sdc}, MSC {msc}, audio units {units}, samples {samples}");
+        assert!(fac >= min_fac && sdc >= min_sdc && msc >= min_msc, "{name} channel recovery");
+        assert!(units >= min_audio_units && samples >= min_samples, "{name} audio recovery");
+        if min_samples == 0 {
+            assert_eq!((units, samples), (0, 0), "{name} is data-only");
+            assert_eq!(saved_test_cards, 1, "save the complete JPEG once across carousel repeats");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the owner's external Mode B I/Q recordings"]
 fn mode_b_integer_trellis_matches_float_payloads() {
     use astra918_firmware::lionel_drm::receiver::HfSampleRate;

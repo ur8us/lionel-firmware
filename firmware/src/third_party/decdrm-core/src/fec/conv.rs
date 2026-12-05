@@ -85,6 +85,11 @@ static PACKED_PARITY: [[u16; 8]; 64] = {
     table
 };
 
+#[inline(always)]
+pub(super) fn punctured_parity(register: usize, mask: PunctureMask) -> u16 {
+    PACKED_PARITY[usize::from(mask)][usize::from(MOTHER_WORDS[register] & 7)]
+}
+
 /// Emit complete bytes in the same order as the individual encoder bits.
 /// The caller supplies a codeword whose length is a multiple of eight.
 #[inline(always)]

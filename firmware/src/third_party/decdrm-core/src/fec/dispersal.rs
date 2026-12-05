@@ -21,13 +21,26 @@ pub fn apply(bits: &mut [u8], vspp_len: usize) {
     scramble(rest);
 }
 
+// The nonzero nine-bit register repeats every 511 bits. Keep the pattern
+// in the byte-per-bit format used by the multilevel decoder.
+const PATTERN: [u8; 511] = {
+    let mut reg = 0x1ffu32;
+    let mut bits = [0; 511];
+    let mut i = 0;
+    while i < bits.len() {
+        let next = ((reg >> 4) ^ (reg >> 8)) & 1;
+        reg = ((reg << 1) | next) & 0x1ff;
+        bits[i] = next as u8;
+        i += 1;
+    }
+    bits
+};
+
 fn scramble(bits: &mut [u8]) {
-    let mut reg: u32 = 0x1FF;
-    for b in bits {
-        // Taps at x⁹ and x⁵: register bits 8 and 4 (bit 0 = most recent output).
-        let prbs = ((reg >> 4) ^ (reg >> 8)) & 1;
-        reg = ((reg << 1) | prbs) & 0x1FF;
-        *b ^= prbs as u8;
+    for chunk in bits.chunks_mut(PATTERN.len()) {
+        for (byte, mask) in chunk.iter_mut().zip(&PATTERN) {
+            *byte ^= mask;
+        }
     }
 }
 

@@ -272,6 +272,11 @@ fn stop_seek_from_touch() -> bool {
 }
 static FM_SEEK_NOISE: AtomicU32 = AtomicU32::new(4000);
 static FM_SEEK_DC: AtomicI32 = AtomicI32::new(2000);
+static TOUCH_PANEL_RESET: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "touch-trace")]
+static TOUCH_DOTS: Shared<(u64, [Option<astra918_firmware::lionel_touch::Point>; 2])> =
+    Mutex::new(RefCell::new((0, [None; 2])));
+static TOUCH_PANEL_RESETS: AtomicU32 = AtomicU32::new(0);
 static TOUCH_READY: AtomicBool = AtomicBool::new(false);
 static TOUCH_IRQ: Signal<CriticalSectionRawMutex, u64> = Signal::new();
 #[cfg(feature = "basic-receiver")]
@@ -297,7 +302,7 @@ enum UiRequest {
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     DrmScan(Option<u32>),
     RdsAf(u32),
-    DecoderTime(lionel_dcf77::DateTime, u64),
+    DecoderTime(u32, BroadcastClock),
 }
 // One-shot contact injection for SWD bench verification. Zero is idle.
 // Bit 31 arms a tap, bit 30 requests press only, bit 29 release only.
@@ -414,16 +419,42 @@ static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_
 #[cfg(not(feature = "basic-receiver"))]
 static CW_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_cw::View)> = Signal::new();
 #[cfg(not(feature = "basic-receiver"))]
-static RDS_REPORT: Signal<CriticalSectionRawMutex, (u32, lionel_rds::Data, lionel_rds::Quality)> = Signal::new();
+static RDS_REPORT: Signal<CriticalSectionRawMutex, (u32, u32, lionel_rds::Data, lionel_rds::Quality)> =
+    Signal::new();
+
+#[derive(Clone, Copy)]
+enum BroadcastClock {
+    Pulse(lionel_dcf77::DateTime, u64),
+    Minute(lionel_rds::ClockSample),
+    Rds(lionel_rds::ClockSample),
+}
+
+#[cfg(feature = "drm-hf")]
+fn offer_drm_clock(
+    generation: u32,
+    previous: &mut Option<lionel_rds::ClockSample>,
+    time: decdrm_embedded_core::mux::sdc::TimeAndDate,
+    received_us: u64,
+) {
+    if let Some(clock) = lionel_rds::ClockSample::from_mjd(time.mjd, time.hour, time.minute, received_us)
+        && previous.is_none_or(|old| !clock.same_minute(old))
+    {
+        if previous.is_some_and(|old| clock.follows(old)) {
+            let _ = DECODER_CLOCK.try_send((generation, BroadcastClock::Minute(clock)));
+        }
+        *previous = Some(clock);
+    }
+}
+
 static DECODER_CLOCK: Channel<
     CriticalSectionRawMutex,
-    (u32, lionel_dcf77::DateTime, u64),
+    (u32, BroadcastClock),
     DECODER_CLOCK_CAPACITY,
 > = Channel::new();
 static DECODER_DROPPED: AtomicU32 = AtomicU32::new(0);
 // A decode is counted once when its slot finishes, independent of history
 // eviction, paging, queue retries and the antenna or band in use.
-use astra918_firmware::lionel_decoder::LastSlotCount;
+use astra918_firmware::lionel_decoder::{LastSlotCount, MAX_SLOT_MESSAGES, nominal_start_in_capture_ms, slot_stats};
 static TIMED_LAST_COUNT: Shared<LastSlotCount> = Mutex::new(RefCell::new(LastSlotCount::new()));
 // Wall time from a completed FT8 input window to delivery of its last result.
 static FT8_ASSISTED_TOTAL: AtomicU32 = AtomicU32::new(0);
@@ -582,7 +613,7 @@ fn ft8_search_limits(history_samples: usize) -> (u64, u32) {
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
     history: TimedHistory<'a>,
-    messages: heapless::Vec<lionel_ft8::Message, 48>,
+    messages: heapless::Vec<lionel_ft8::Message, MAX_SLOT_MESSAGES>,
 }
 
 impl<'a> TimedSession<'a> {
@@ -709,7 +740,7 @@ impl TimedDecoder<'_> {
         &mut self,
         slot: u64,
         active: impl Fn() -> bool,
-        messages: &mut heapless::Vec<lionel_ft8::Message, 48>,
+        messages: &mut heapless::Vec<lionel_ft8::Message, MAX_SLOT_MESSAGES>,
     ) {
         messages.clear();
         match self {
@@ -732,15 +763,22 @@ struct UtcAnchor {
 static DECODER_UTC: Shared<Option<UtcAnchor>> = Mutex::new(RefCell::new(None));
 
 fn observe_decoder_utc(clock: Option<astra918_firmware::lionel_rtc::Reading>, reset: bool) {
+    observe_decoder_utc_at(clock, reset, Instant::now().as_micros());
+}
+
+fn observe_decoder_utc_at(clock: Option<astra918_firmware::lionel_rtc::Reading>, reset: bool, now: u64) {
     let clock = clock.filter(|reading| reading.time.valid);
-    let now = Instant::now().as_micros();
     DECODER_UTC.lock(|value| {
         let mut phase = value.borrow_mut();
         if let Some(reading) = clock {
             let time = reading.time;
             let second_of_day = u32::from(time.hour) * 3600 + u32::from(time.minute) * 60 + u32::from(time.second);
-            let observed_us = phase.filter(|old| !reset && old.second_of_day == second_of_day)
-                .map_or(now, |old| old.observed_us);
+            let observed_us = phase.and_then(|old| {
+                let elapsed = now.checked_sub(old.observed_us)? / 1_000_000;
+                let predicted = (u64::from(old.second_of_day) + elapsed) % 86_400;
+                (!reset && predicted == u64::from(second_of_day))
+                    .then_some(old.observed_us + elapsed * 1_000_000)
+            }).unwrap_or(now);
             *phase = Some(UtcAnchor { second_of_day, observed_us, weekday: reading.weekday });
         } else {
             *phase = None;
@@ -953,6 +991,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut timed_slot: Option<u64> = None;
     let mut timed_collecting = false;
     let mut timed_result_ready = false;
+    let mut capture_nominal_ms = 0;
+    let mut search_nominal_ms = 0;
     let mut ft_pending = false;
     let mut fst_search_slot = None;
     let mut ft_search_started = Instant::now();
@@ -967,6 +1007,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut last_report = 0u32;
     let mut rds_rate_window = None;
     let mut rds_rate = 0;
+    let mut rds_clock = None;
     while command == DECODER_COMMAND.load(Ordering::Acquire) {
         let was_searching = ft_pending;
         if announcement_pending {
@@ -1008,9 +1049,10 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
             }
             if let Some(slot) = completed_slot.take() {
                 history_slot = slot;
+                let stats = slot_stats(timed.messages.iter().filter_map(|m| m.start_ms), search_nominal_ms);
                 TIMED_LAST_COUNT.lock(|state| {
                     if DECODER_COMMAND.load(Ordering::Acquire) == command {
-                        state.borrow_mut().completed(kind, timed.messages.len());
+                        state.borrow_mut().completed(kind, stats);
                     }
                 });
                 defmt::debug!("timed {} slot={} decoded={}", kind.name(), slot, timed.messages.len());
@@ -1067,7 +1109,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         if current_minute.is_some()
                             && previous_minute.and_then(|m| m.checked_add(1)) == current_minute
                         {
-                            let _ = DECODER_CLOCK.try_send((command, utc, block.capture_read_us));
+                            let _ = DECODER_CLOCK.try_send((command, BroadcastClock::Pulse(utc, block.capture_read_us)));
                         }
                         previous_minute = current_minute;
                     }
@@ -1123,7 +1165,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         let seconds = now.saturating_sub(previous);
                         if (1..=120).contains(&seconds) && u64::from(seconds).abs_diff(elapsed) <= 2
                         {
-                            let _ = DECODER_CLOCK.try_send((command, utc, block.capture_read_us));
+                            let _ = DECODER_CLOCK.try_send((command, BroadcastClock::Pulse(utc, block.capture_read_us)));
                         }
                     }
                     if let Some(stamp) = stamp {
@@ -1333,7 +1375,11 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         }
                         replay_pending = 0;
                         let (missing, replay) = timed_replay_samples(phase_us, timed_len);
-                        timed_collecting = if was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2) && timed_len == TIMED_HISTORY_SAMPLES {
+                        let reset_with_history = was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2)
+                            && timed_len == TIMED_HISTORY_SAMPLES;
+                        capture_nominal_ms = nominal_start_in_capture_ms(kind, phase_us,
+                            if reset_with_history { replay } else { missing + replay });
+                        timed_collecting = if reset_with_history {
                             decoder.reset();
                             true
                         } else if join_current_slot {
@@ -1398,6 +1444,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         continue;
                     }
                     if timed_collecting && (filled_in_replay || decoder.push(*sample)) {
+                        search_nominal_ms = capture_nominal_ms;
                         timed_collecting = false;
                         if matches!(decoder, TimedDecoder::Ft(_)) {
                             timed_messages.clear();
@@ -1477,8 +1524,24 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     if !continuous {
                         rds.reset_stream();
                     }
-                    for &sample in &block.samples[..usize::from(block.len)] {
-                        rds.push(sample);
+                    let mut station = rds.data.pi;
+                    let samples = &block.samples[..usize::from(block.len)];
+                    for (offset, &sample) in samples.iter().enumerate() {
+                        if rds.push(sample) {
+                            if station != rds.data.pi {
+                                station = rds.data.pi;
+                                rds_clock = None;
+                            }
+                            if let Some(clock) = lionel_rds::ClockSample::from_group(
+                                rds.data.last_words, lionel_rds::minute_edge_us(block.capture_read_us, samples.len() - 1 - offset),
+                            ) && rds_clock.is_none_or(|previous| !clock.same_minute(previous))
+                            {
+                                if rds_clock.is_some_and(|previous| clock.follows(previous)) {
+                                    let _ = DECODER_CLOCK.try_send((command, BroadcastClock::Rds(clock)));
+                                }
+                                rds_clock = Some(clock);
+                            }
+                        }
                     }
                     let count = rds.data.groups;
                     let (since, previous) = *rds_rate_window.get_or_insert((block.sample_index, 0u32));
@@ -1491,14 +1554,14 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             rds.data.af_len, rds.data.radio_text(),
                             rds.data.group_counts[4] + rds.data.group_counts[5], rds_rate, rds.age_ms());
                     }
-                    if count > 0 && (last_report == 0
-                        || block.sample_index.wrapping_sub(last_report) >= 60_000)
+                    if last_report == 0 || block.sample_index.wrapping_sub(last_report) >= 60_000
                     {
                         last_report = block.sample_index.max(1);
                         let quality = lionel_rds::Quality {
                             age_ms: rds.age_ms(), groups_per_second_tenths: rds_rate,
+                            stereo: rds.stereo(), programme_present: rds.programme_present(),
                         };
-                        RDS_REPORT.signal((command, rds.data, quality));
+                        RDS_REPORT.signal((command, block.frequency_hz, rds.data, quality));
                     }
                 }
             }
@@ -1914,6 +1977,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
     let mut previous = Contact::Released;
     let mut touch = lionel_touch::SingleTouch::default();
     let mut consume_until_release = false;
+    let mut next_panel_reset = 0;
     loop {
         if !TOUCH_READY.load(Ordering::Acquire) {
             touch = lionel_touch::SingleTouch::default();
@@ -1950,10 +2014,31 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             report
         };
         let now = Instant::now().as_micros();
+        use astra918_firmware::lionel_ui::Screen;
+        let showing = PANEL_SCREEN.load(Ordering::Relaxed);
+        let button_menu = [Screen::Mode, Screen::More, Screen::MoreNext, Screen::Settings,
+            Screen::SettingsMore].iter().any(|&s| s as u32 == showing);
         let contacts = match report {
             Ok(Ok(report)) => {
+                #[cfg(feature = "touch-trace")]
+                {
+                    let points = lionel_touch::reported_points(&report);
+                    if points[0].is_some() {
+                        TOUCH_DOTS.lock(|p| *p.borrow_mut() = (now, points));
+                    }
+                }
                 let was_active = touch.active();
-                let contacts = touch.contacts(Some(&report), edge_at, now);
+                let contacts = touch.contacts_for_menu(Some(&report), edge_at, now, button_menu);
+                if now >= next_panel_reset && touch.needs_panel_reset(now) {
+                    // The LCD and capacitive sensor share a controller. Leave its
+                    // reset pin and the subsequent repaint to the display owner.
+                    next_panel_reset = now + 60_000_000;
+                    #[cfg(feature = "touch-trace")]
+                    defmt::info!("touch recovery: repeated contacts us={=u64}", now);
+                    TOUCH_READY.store(false, Ordering::Release);
+                    TOUCH_PANEL_RESET.store(true, Ordering::Release);
+                    continue;
+                }
                 if edge_at.is_some() || was_active || !contacts.is_empty() {
                     defmt::info!(
                     "touch I2C: read_us={=u64} irq_us={=u64} raw={=[u8]:x}",
@@ -1974,7 +2059,7 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             _ => {
                 TOUCH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 defmt::info!("touch I2C error: read_us={=u64} irq_us={=u64}", now, edge_at.unwrap_or(0));
-                touch.contacts(None, edge_at, now)
+                touch.contacts_for_menu(None, edge_at, now, button_menu)
             }
         };
         for (stamp, contact) in contacts {
@@ -1993,6 +2078,8 @@ async fn touch_task(mut bus: touch_bus::Bus) {
             };
             TOUCH_LAST_ACTIVE.store(active_at, Ordering::Relaxed);
             if matches!(contact, Contact::Pressed(_)) && stop_seek_from_touch() {
+                #[cfg(feature = "touch-trace")]
+                defmt::info!("touch consumed: cancel seek us={=u64}", stamp);
                 // Consume the stop tap before the LCD task sees it. A final
                 // retune already sent to the CMX918 may finish, but none starts
                 // once the control task observes the cancellation.
@@ -2058,6 +2145,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut was_down = false;
     let mut dirty = true;
     let mut press_rows: Option<core::ops::Range<usize>> = None;
+    #[cfg(feature = "touch-trace")]
+    let mut next_dot_frame = Instant::now();
     let mut tuning_feedback = false;
     let mut shown_status = None;
     let mut shown_clock = None;
@@ -2114,11 +2203,27 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     #[cfg(not(feature = "basic-receiver"))]
     let mut rds_generation = 0;
     #[cfg(not(feature = "basic-receiver"))]
+    let mut rds_report_at = Instant::now();
+    #[cfg(not(feature = "basic-receiver"))]
     let mut displayed_radio_text = None;
     #[cfg(feature = "drm-hf")]
     let mut drm_status_at = Instant::now();
     'panel: loop {
         dirty |= lionel_screenshot::pending();
+        if TOUCH_PANEL_RESET.swap(false, Ordering::AcqRel) {
+            TOUCH_PANEL_RESETS.fetch_add(1, Ordering::Relaxed);
+            defmt::warn!("touch controller persistent two-point chatter; reinitializing panel");
+            tracker.cancel(&mut panel);
+            hold.observe(Instant::now().as_micros(), None);
+            audio_hold.observe(Instant::now().as_micros(), false);
+            was_down = false;
+            tuning_action_fired = false;
+            press_rows = None;
+            TOUCH_EVENTS.clear();
+            presented.clear();
+            display_ready = false;
+            display_retry_at = Instant::now();
+        }
         if !display_ready && Instant::now() >= display_retry_at {
             presented.clear();
             TOUCH_READY.store(false, Ordering::Release);
@@ -2239,7 +2344,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         {
             deferred_touch = None;
         }
-        let desired_decoder = panel.active_decoder();
+        let foreground_decoder = panel.active_decoder();
+        let wfm_frequency = UI_SETTINGS.lock(|value| value.borrow()
+            .and_then(|(settings, _)| (settings.mode == Mode::Wfm).then_some(settings.frequency)));
+        let background_rds = !cfg!(feature = "basic-receiver") && panel.screen.keeps_home_rds() && wfm_frequency.is_some();
+        let desired_decoder = foreground_decoder.or(background_rds.then_some(DecoderKind::Rds));
         let search = FT_SEARCH_COMMAND.load(Ordering::Acquire);
         panel.ft_searching = search != 0 && search == DECODER_COMMAND.load(Ordering::Acquire)
             && DecoderKind::from_code(search & DECODER_MASK) == desired_decoder;
@@ -2247,8 +2356,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         if counting.is_some() || counting != counted_decoder {
             let count = TIMED_LAST_COUNT.lock(|state| state.borrow_mut().select(counting));
             counted_decoder = counting;
-            if panel.last_slot_decodes != count {
-                panel.last_slot_decodes = count;
+            if panel.last_slot != count {
+                panel.last_slot = count;
                 dirty |= panel.shows_decoder_cycle();
             }
         }
@@ -2262,33 +2371,52 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             dirty = true;
         }
         #[cfg(not(feature = "basic-receiver"))]
-        if panel.screen == Screen::RdsDetails {
+        if panel.screen == Screen::RdsDetails || background_rds {
             let generation = DECODER_COMMAND.load(Ordering::Acquire);
             if rds_generation != generation {
                 rds_generation = generation;
-                dirty |= panel.rds_data.take().is_some();
-                panel.rds_quality = None;
+                dirty |= panel.rds_data.is_some();
+                panel.clear_rds_reception();
             }
-            if let Some((generation, reading, quality)) = RDS_REPORT.try_take()
-                && generation == rds_generation
+            if let Some((generation, frequency, reading, quality)) = RDS_REPORT.try_take()
+                && generation == rds_generation && Some(frequency) == wfm_frequency
             {
-                if let Some(previous) = &panel.rds_data {
-                    dirty |= if panel.decoder_page == lionel_rds::AF_PAGE {
-                        reading.alternate_frequencies() != previous.alternate_frequencies()
-                    } else {
-                        lionel_rds::format_page(&reading, panel.decoder_page)
-                            != lionel_rds::format_page(previous, panel.decoder_page)
-                    };
-                } else {
-                    dirty = true;
+                rds_report_at = Instant::now();
+                let previous_home = panel.home_rds(frequency);
+                if panel.screen == Screen::RdsDetails {
+                    dirty |= panel.rds_data.as_ref().is_none_or(|previous| {
+                        if panel.decoder_page == lionel_rds::AF_PAGE {
+                            reading.alternate_frequencies() != previous.alternate_frequencies()
+                        } else {
+                            lionel_rds::format_page(&reading, panel.decoder_page)
+                                != lionel_rds::format_page(previous, panel.decoder_page)
+                        }
+                    });
+                    dirty |= panel.decoder_page == lionel_rds::STATS_PAGE
+                        && panel.rds_quality.is_none_or(|old|
+                            old.age_ms / 1000 != quality.age_ms / 1000
+                                || old.groups_per_second_tenths != quality.groups_per_second_tenths);
                 }
-                dirty |= panel.decoder_page == lionel_rds::STATS_PAGE
-                    && panel.rds_quality.is_none_or(|old|
-                        old.age_ms / 1000 != quality.age_ms / 1000
-                            || old.groups_per_second_tenths != quality.groups_per_second_tenths);
-                panel.rds_quality = Some(quality);
-                panel.rds_data = Some(reading);
+                panel.receive_rds(frequency, reading, quality);
+                dirty |= panel.screen == Screen::Home && panel.home_rds(frequency) != previous_home;
+            } else if background_rds && panel.rds_quality.is_some()
+                && rds_report_at.elapsed() >= Duration::from_secs(2)
+            {
+                let frequency = wfm_frequency.unwrap_or_default();
+                let old = panel.home_rds(frequency);
+                panel.rds_quality = None;
+                dirty |= panel.screen == Screen::Home && panel.home_rds(frequency) != old;
             }
+        } else if rds_generation != 0 {
+            // Invalidate queued snapshots even if a quick Back arrives before the
+            // asynchronous decoder stop request completes.
+            if rds_generation == DECODER_COMMAND.load(Ordering::Acquire)
+                && DecoderKind::from_code(rds_generation & DECODER_MASK) == Some(DecoderKind::Rds)
+            {
+                decoder_stream_boundary();
+            }
+            rds_generation = 0;
+            panel.clear_rds_reception();
         }
         #[cfg(feature = "drm-hf")]
         if desired_decoder.is_some_and(DecoderKind::uses_drm_iq) {
@@ -2419,12 +2547,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             cortex_m::asm::sev();
         }
         while !pending_ui.is_full() && !UI_REQUESTS.is_full()
-            && let Ok((generation, utc, timestamp)) = DECODER_CLOCK.try_receive()
+            && let Ok((generation, clock)) = DECODER_CLOCK.try_receive()
         {
             if generation == DECODER_COMMAND.load(Ordering::Acquire)
-                && desired_decoder.is_some_and(DecoderKind::can_set_clock)
+                && desired_decoder == DecoderKind::from_code(generation & DECODER_MASK)
             {
-                post_ui_request(&mut pending_ui, UiRequest::DecoderTime(utc, timestamp), UiCompletion::None);
+                post_ui_request(&mut pending_ui, UiRequest::DecoderTime(generation, clock), UiCompletion::None);
             }
         }
         let settings = UI_SETTINGS.lock(|value| *value.borrow());
@@ -2564,6 +2692,18 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             }
             if displayed != Some(settings) {
                 panel.settings_changed();
+            }
+            #[cfg(feature = "touch-trace")]
+            if Instant::now() >= next_dot_frame {
+                let (seen, dots) = TOUCH_DOTS.lock(|p| *p.borrow());
+                let visible = if Instant::now().as_micros().saturating_sub(seen) < 160_000 {
+                    dots
+                } else { [None; 2] };
+                if panel.touch_dots != visible {
+                    panel.touch_dots = visible;
+                    dirty = true;
+                    next_dot_frame = Instant::now() + Duration::from_millis(65);
+                }
             }
             use astra918_firmware::lionel_ui::Screen;
             let shows_save_status = matches!(panel.screen, Screen::Settings | Screen::SettingsMore);
@@ -2825,6 +2965,9 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     }
                 }
                 let Some(contact) = presented.filter_navigation(panel.screen, contact, stamp) else {
+                    #[cfg(feature = "touch-trace")]
+                    defmt::info!("touch filtered: navigation us={=u64} screen={} event={}",
+                        stamp, panel.screen as u8, defmt::Debug2Format(&contact));
                     continue;
                 };
                 let started = matches!(contact, Contact::Pressed(_));
@@ -2835,6 +2978,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     continue;
                 }
                 if started && QUICK_MUTED.load(Ordering::Acquire) {
+                    #[cfg(feature = "touch-trace")]
+                    defmt::info!("touch consumed: unmute us={=u64}", stamp);
                     post_touch_request(&mut pending_ui, &mut deferred_touch, UiRequest::QuickMute(false), UiCompletion::Redraw);
                     tracker.cancel(&mut panel); audio_hold.observe(stamp, false);
                     was_down=true; dirty=true;
@@ -2846,6 +2991,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 #[cfg(feature = "drm-hf")]
                 let volume_pressed = panel.drm_volume_pressed();
                 let old_press = panel.pressed_bounds();
+                #[cfg(feature = "touch-trace")]
+                let old_key = panel.captured_key();
                 let old_tuning = panel.tuning_direction();
                 let old_screen=panel.screen;
                 let old_spectrum_cursor = panel.spectrum_cursor;
@@ -2928,6 +3075,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                     press_rows = None;
                 }
                 let new_press = panel.pressed_bounds();
+                #[cfg(feature = "touch-trace")]
+                if started || contact.is_release() || old_key != panel.captured_key() || screen_changed {
+                    defmt::info!("touch action: us={=u64} screen={}->{} key={}->{} view={} event={}",
+                        stamp, defmt::Debug2Format(&old_screen), defmt::Debug2Format(&panel.screen),
+                        old_key, panel.captured_key(), panel.display_orientation(), defmt::Debug2Format(&contact));
+                }
                 if started || released || old_press.is_some() && matches!(contact, Contact::Invalid | Contact::Multiple) {
                     defmt::info!("panel touch: {} view={} screen={}->{} captured={} saving={} event_us={=u64} queue_us={=u64} handler_us={=u64}",
                         defmt::Debug2Format(&contact), panel.display_orientation(),
@@ -3005,7 +3158,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 tuning_action_fired |= post_ui_request(&mut pending_ui, request, UiCompletion::None);
             }
             if !was_down && !panel.seeking
-                && matches!(selected_decoder, None | Some(DecoderKind::Spectrum | DecoderKind::AudioSpectrum))
+                && (matches!(selected_decoder, None | Some(DecoderKind::Spectrum | DecoderKind::AudioSpectrum))
+                    || (background_rds && selected_decoder == Some(DecoderKind::Rds)))
                 && !DRM_SCANNING.load(Ordering::Acquire)
                 && pending_ui.is_empty()
                 && (saved_settings != Some(settings) || drm_favorites_dirty())
@@ -3104,7 +3258,8 @@ async fn engine_task(mut capture: capture::Capture) {
             // continues independently, so polling every 100 µs wastes IRQs.
             #[cfg(feature = "drm-hf")]
             let poll_us = match stream_drm {
-                Some(DecoderKind::DrmVhf) => 250,
+                // At 120 ksps this drains about three 64-sample blocks per wake.
+                Some(DecoderKind::DrmVhf) => 1_500,
                 Some(DecoderKind::DrmHf) => 1_000,
                 _ => 100,
             };
@@ -3138,7 +3293,10 @@ async fn engine_task(mut capture: capture::Capture) {
                             if previous.squelch != settings.squelch
                                 || previous.squelch_enabled != settings.squelch_enabled
                             {
-                                decoder_stream_boundary();
+                                // RDS uses the multiplex upstream of audio squelch.
+                                if DECODER_COMMAND.load(Ordering::Acquire) & DECODER_MASK != DecoderKind::Rds as u32 {
+                                    decoder_stream_boundary();
+                                }
                                 decoder.set_squelch(settings.effective_squelch());
                             }
                             if previous.audio_agc_mode().enabled() != settings.audio_agc_mode().enabled() {
@@ -3266,7 +3424,10 @@ async fn engine_task(mut capture: capture::Capture) {
                         Ok(Some(accepted)) => {
                             IQ_BLOCKS.fetch_add(1, Ordering::Relaxed);
                             if accepted {
-                                cortex_m::asm::sev();
+                                // Mode E wakes the worker when a whole OFDM symbol is ready.
+                                if capture_mode != DecoderKind::DrmVhf {
+                                    cortex_m::asm::sev();
+                                }
                             } else {
                                 DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
                             }
@@ -3316,13 +3477,16 @@ async fn engine_task(mut capture: capture::Capture) {
                             block_power,
                         ) = {
                             let generation = DECODER_COMMAND.load(Ordering::Acquire);
+                            let kind = DecoderKind::from_code(generation & DECODER_MASK);
                             if audio_generation != generation {
+                                if kind == Some(DecoderKind::Cw) && settings.mode == Mode::Cw {
+                                    decoder.reset_cw_monitor();
+                                }
                                 audio_generation = generation;
                                 audio_index = 0;
                                 decoder_len = 0;
                                 dmr_previous = None;
                             }
-                            let kind = DecoderKind::from_code(generation & DECODER_MASK);
                             let ft_sideband = matches!(kind, Some(DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2))
                                 && matches!(settings.mode, Mode::Usb | Mode::Lsb);
                             let audio_scope = kind == Some(DecoderKind::AudioSpectrum);
@@ -3359,7 +3523,14 @@ async fn engine_task(mut capture: capture::Capture) {
                                 let voice = cfg!(feature = "freedv")
                                     && matches!(settings.mode, Mode::Usb | Mode::Lsb)
                                     && kind.is_some_and(DecoderKind::is_freedv);
+                                // RDS needs the over-air group edge even if core 0 reads
+                                // late or core 1 falls behind. Anchor at the DMA write
+                                // cursor and subtract all later I/Q and MPX samples.
+                                let rds_timing = (kind == Some(DecoderKind::Rds) && settings.mode == Mode::Wfm)
+                                    .then(|| capture.read_timing());
+                                let mut batch_sample = 0usize;
                                 let mut enqueue = |sample| {
+                                    batch_sample += 1;
                                     decoder_samples[decoder_len] = sample;
                                     decoder_len += 1;
                                     if decoder_len == BLOCK_SAMPLES {
@@ -3375,7 +3546,10 @@ async fn engine_task(mut capture: capture::Capture) {
                                             },
                                             frequency_hz: settings.frequency,
                                             mode: settings.mode,
-                                            capture_read_us: started.as_micros(),
+                                            capture_read_us: rds_timing.map_or(started.as_micros(), |(at, queued)| {
+                                                let later = u64::from(queued) + (BATCH - batch_sample * 2) as u64;
+                                                at.saturating_sub(later * 1_000_000 / 480_000)
+                                            }),
                                             len: BLOCK_SAMPLES as u8,
                                             samples: decoder_samples,
                                         };
@@ -3420,12 +3594,14 @@ async fn engine_task(mut capture: capture::Capture) {
                                         let i_scaled = i32::from(i) >> 8;
                                         let q_scaled = i32::from(q) >> 8;
                                         block_power += (i_scaled * i_scaled + q_scaled * q_scaled) as u32;
-                                        let audio = if ft_sideband {
+                                        let audio = if cw_iq {
+                                            decoder.process_cw_visual(i, q)
+                                        } else if ft_sideband {
                                             decoder.process_ft_sideband(i, q, settings.mode == Mode::Lsb)
                                         } else if kind == Some(DecoderKind::Als162) {
                                             decoder.process_nfm_discriminator(i, q)
                                         } else {
-                                            decoder.process_for_decoder(i, q, selected && !cw_iq)
+                                            decoder.process_for_decoder(i, q, selected)
                                         };
                                         if cw_iq {
                                             enqueue(i);
@@ -3621,7 +3797,7 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Output<'stat
                 let filled = speaker.bank(index, count).is_some_and(|bank| {
                     #[cfg(feature = "drm-hf-audio")]
                     if drm {
-                        let _ = lionel_drm_runtime::fill_speaker(bank);
+                        // Prime the amplifier with silence while preserving the decoded samples.
                         bank.fill(0);
                         return true;
                     }
@@ -3676,13 +3852,14 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Output<'stat
         let fill = speaker.bank(completed, count).and_then(|bank| {
             #[cfg(feature = "drm-hf-audio")]
             if drm {
-                if lionel_drm_runtime::fill_speaker(bank) {
-                    if settling {
-                        bank.fill(0);
-                    } else {
-                        fade.apply(bank);
-                        drm_last = bank.last().map(|&word| word as i16);
-                    }
+                if settling {
+                    bank.fill(0);
+                    return Some(0);
+                }
+                let decoded = lionel_drm_runtime::fill_speaker(bank);
+                if decoded != 0 {
+                    fade.apply(&mut bank[..decoded]);
+                    drm_last = bank.last().map(|&word| word as i16);
                 } else {
                     bank.fill(0);
                     if let Some(last) = drm_last.take() {
@@ -4264,6 +4441,7 @@ async fn control_task(
     let mut rtc_at = Instant::now();
     let mut rssi_at=Instant::now();
     let mut rtc_initialized = false;
+    let mut pending_rds_clock: Option<(u32, lionel_rds::ClockSample, Instant)> = None;
     let mut imu_at = Instant::now();
     let mut imu_address = None;
     let mut imu_zero_samples = 0u8;
@@ -4459,6 +4637,43 @@ async fn control_task(
             }
             imu_at = Instant::now() + Duration::from_millis(100);
         }
+        if let Some((generation, clock, when)) = pending_rds_clock {
+            let now = Instant::now();
+            if !receiver.applied().clock_autoset || !clock.is_fresh(now.as_micros())
+                || seek.is_some() || generation != DECODER_COMMAND.load(Ordering::Acquire)
+            {
+                pending_rds_clock = None;
+            } else if now >= when {
+                pending_rds_clock = None;
+                if now.duration_since(when).as_millis() >= 10 {
+                    // A long control transaction missed this edge. Continue
+                    // serving touch and radio while waiting for the next one.
+                    if let Some(at) = clock.restart_at(now.as_micros()) {
+                        pending_rds_clock = Some((generation, clock, Instant::from_micros(at)));
+                    }
+                } else if let Some(utc) = clock.utc_at(now.as_micros()) {
+                    let ok = matches!(with_timeout(Duration::from_millis(20),
+                        astra918_firmware::lionel_rtc::set_phase_aligned_utc(chip.bus_mut(), utc)
+                    ).await, Ok(Ok(true)));
+                    rtc_initialized = ok;
+                    if ok {
+                        let time = astra918_firmware::lionel_rtc::Time {
+                            hour: utc.hour, minute: utc.minute, second: utc.second, valid: true,
+                        };
+                        let edge = clock.second_edge(now.as_micros());
+                        observe_decoder_utc_at(Some(astra918_firmware::lionel_rtc::Reading {
+                            time, weekday: Some(utc.weekday), utc: Some(utc),
+                        }), true, edge);
+                        rtc_at = Instant::from_micros(edge + 1_005_000);
+                    } else {
+                        // Initialization clears STOP even if the transfer
+                        // timed out after resetting the prescaler.
+                        rtc_at = Instant::now();
+                    }
+                    DECODER_CLOCK_STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
+                }
+            }
+        }
         if Instant::now() >= rtc_at {
             if !rtc_initialized {
                 rtc_initialized = matches!(
@@ -4604,6 +4819,7 @@ async fn control_task(
             continue;
         }
         let mut next_poll = retry_at.min(rtc_at).min(imu_at).min(rssi_at);
+        if let Some((_, _, when)) = pending_rds_clock { next_poll = next_poll.min(when); }
         if seek.is_some() {
             next_poll = next_poll.min(seek_at);
         }
@@ -4700,7 +4916,7 @@ async fn control_task(
         }
         // A manual radio/decoder/time action cancels an ongoing search;
         // read-only CAT queries leave it running.
-        if matches!(request, Either::Second(_))
+        if matches!(request, Either::Second(ui) if !matches!(ui, UiRequest::DecoderTime(_, _)))
             || matches!(request, Either::First(Command::Frequency(Some(_)) | Command::Mode(Some(_)) | Command::Width(Some(_))))
         {
             seek = None;
@@ -4710,6 +4926,7 @@ async fn control_task(
             let result = with_timeout(Duration::from_millis(100), async {
                 use astra918_firmware::lionel_rtc as rtc;
                 if let Some(utc) = requested {
+                    pending_rds_clock = None;
                     rtc::initialize(chip.bus_mut()).await.ok()?;
                     if !rtc::set_utc(chip.bus_mut(), utc).await.ok()? { return None; }
                 }
@@ -4724,12 +4941,26 @@ async fn control_task(
             CAT_REPLIES.send(lionel_cat::utc_reply(result.and_then(|reading| reading.utc))).await;
             continue;
         }
-        if let Either::Second(UiRequest::DecoderTime(utc, captured_us)) = request {
-            // Discard delayed/stale timing rather than stepping the clock to
-            // a known-wrong second. Real-world latency must be qualified.
-            let age = Instant::now().as_micros().saturating_sub(captured_us);
-            let ok = age < 500_000
-                && matches!(
+        if let Either::Second(UiRequest::DecoderTime(generation, source)) = request {
+            if !current.clock_autoset || seek.is_some()
+                || generation != DECODER_COMMAND.load(Ordering::Acquire)
+            {
+                reply_to_ui(false);
+                continue;
+            }
+            let now = Instant::now().as_micros();
+            let utc = match source {
+                BroadcastClock::Pulse(utc, at) => (now.saturating_sub(at) < 500_000).then_some(utc),
+                BroadcastClock::Minute(clock) => clock.utc_at(now),
+                BroadcastClock::Rds(clock) => {
+                    pending_rds_clock = clock.restart_at(now).map(|at| (generation, clock, Instant::from_micros(at)));
+                    reply_to_ui(pending_rds_clock.is_some());
+                    continue;
+                }
+            };
+            let mut ok = false;
+            if let Some(utc) = utc {
+                ok = matches!(
                     with_timeout(
                         Duration::from_millis(50),
                         astra918_firmware::lionel_rtc::set_utc(chip.bus_mut(), utc)
@@ -4737,19 +4968,20 @@ async fn control_task(
                     .await,
                     Ok(Ok(true))
                 );
-            if ok {
-                let clock = Some(astra918_firmware::lionel_rtc::Reading {
-                    time: astra918_firmware::lionel_rtc::Time {
-                        hour: utc.hour,
-                        minute: utc.minute,
-                        second: utc.second,
-                        valid: true,
-                    },
-                    weekday: Some(utc.weekday),
-                    utc: Some(utc),
-                });
-                observe_decoder_utc(clock, true);
-                rtc_at = Instant::now() + Duration::from_secs(1);
+                if ok {
+                    let clock = Some(astra918_firmware::lionel_rtc::Reading {
+                        time: astra918_firmware::lionel_rtc::Time {
+                            hour: utc.hour,
+                            minute: utc.minute,
+                            second: utc.second,
+                            valid: true,
+                        },
+                        weekday: Some(utc.weekday),
+                        utc: Some(utc),
+                    });
+                    observe_decoder_utc(clock, true);
+                    rtc_at = Instant::now() + Duration::from_secs(1);
+                }
             }
             DECODER_CLOCK_STATE.store(if ok { 1 } else { 2 }, Ordering::Release);
             reply_to_ui(ok);
@@ -4882,6 +5114,7 @@ async fn control_task(
             continue;
         }
         if let Either::Second(UiRequest::Time(action)) = request {
+            pending_rds_clock = None;
             let ok = matches!(
                 with_timeout(
                     Duration::from_millis(50),

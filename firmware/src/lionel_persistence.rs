@@ -83,7 +83,8 @@ pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favo
     }
     page[251] = u8::from(settings.rf_waterfall) | (u8::from(settings.audio_waterfall) << 1)
         | (match settings.mt63_width { 500 => 1, 2000 => 2, _ => 0 } << 2)
-        | (u8::from(settings.mt63_short) << 4) | (u8::from(!settings.ft8_deep) << 5);
+        | (u8::from(settings.mt63_short) << 4) | (u8::from(!settings.ft8_deep) << 5)
+        | (u8::from(settings.clock_autoset) << 6);
     let crc = crc32(&page[..252]);
     page[252..].copy_from_slice(&crc.to_le_bytes());
     page
@@ -190,13 +191,15 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
         }
     }
     // Older records left the last payload byte erased.
-    let views = if is_v6 && page[251] < 64 { page[251] } else { 0 };
+    let has_extension = is_v6 && page[251] < 128;
+    let views = if has_extension { page[251] } else { 0 };
     let settings = Settings {
         mt63_width: match (views >> 2) & 3 { 1 => 500, 2 => 2000, _ => 1000 },
         mt63_short: views & 16 != 0,
         ft8_deep: views & 32 == 0,
         rf_waterfall: views & 1 != 0,
         audio_waterfall: views & 2 != 0,
+        clock_autoset: if has_extension { views & 64 != 0 } else { Settings::default().clock_autoset },
         squelch_enabled,
         audio_agc,
         wfm_step: if is_v6 && page[58] == 0 { 50_000 } else { crate::lionel::WFM_TUNING_STEP },
@@ -306,7 +309,7 @@ mod tests {
         let mut page = record_with_favorites(settings, 25, &favorites);
         assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 25)));
         assert_eq!(decode_favorites(&page), favorites);
-        page[82..251].fill(0xff);
+        page[82..252].fill(0xff);
         let crc = crc32(&page[..252]);
         page[252..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(decode(&page, &commit_page(&page)).unwrap().0, Settings::default());

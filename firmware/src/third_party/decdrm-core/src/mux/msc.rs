@@ -16,7 +16,7 @@
 //! is counted, as §6.2.3 prescribes (identical results once all services are known).
 
 use super::sdc::{MultiplexDescription, StreamLengths};
-use crate::bits::{pack, unpack};
+use crate::bits::{pack_into, unpack};
 use crate::fec::mlc::MlcParams;
 use crate::rx::MscFrame;
 use alloc::{
@@ -136,8 +136,9 @@ pub fn demultiplex_bits(
                     main.get(p.offset_b..p.offset_b + p.len_b)?,
                 )
             };
-            let mut data = pack(a);
-            data.extend(pack(b));
+            let mut data = Vec::with_capacity(a.len().div_ceil(8) + b.len().div_ceil(8));
+            pack_into(a, &mut data);
+            pack_into(b, &mut data);
             Some(LogicalFrame {
                 stream_id: p.stream_id,
                 data,

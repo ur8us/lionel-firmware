@@ -45,37 +45,43 @@ pub struct EqCell {
     /// Channel power |H|² at this cell (the reliability weight).
     pub chan: f32,
 }
-/// Mode E bank cells. Two bfloat16 components share one 32-bit word,
-/// while the channel magnitude keeps its full precision and dynamic range.
-#[repr(C)]
+/// A Mode E cell in the six-frame deinterleaver. Q4/Q16 linear bit costs
+/// saturate at the outer constellation point (at most 0.949 per dimension).
+/// Store each signed component at 1/128 spacing together with a bfloat16 gain.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PackedEqCell {
-    signal: u32,
-    pub gain: f32,
-}
+pub struct PackedEqCell(u32);
 
 impl PackedEqCell {
     #[inline(always)]
     pub fn pack(input: EqCell) -> Self {
-        let narrow = |value: f32| {
-            let bits = value.to_bits();
-            bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16
-        };
-        Self {
-            signal: narrow(input.sig.re) | narrow(input.sig.im) << 16,
-            gain: crate::dsp::sqrt(input.chan),
-        }
+        let component = |value: f32| ((value * 128.0).clamp(-128.0, 127.0) as i8) as u8;
+        let gain = crate::dsp::sqrt(input.chan).to_bits();
+        let rounded = gain.wrapping_add(0x7fff + ((gain >> 16) & 1));
+        Self((rounded & 0xffff_0000) | u32::from(component(input.sig.re))
+             | (u32::from(component(input.sig.im)) << 8))
+    }
+
+    #[inline(always)]
+    pub(super) fn component_codes(self) -> (usize, usize) {
+        (usize::from(self.0 as u8), usize::from((self.0 >> 8) as u8))
+    }
+
+    #[inline(always)]
+    pub fn gain(self) -> f32 {
+        f32::from_bits(self.0 & 0xffff_0000)
     }
 
     #[inline(always)]
     pub fn unpack(self) -> EqCell {
+        let gain = self.gain();
         EqCell {
-            sig: crate::Cplx::new(f32::from_bits(self.signal << 16), f32::from_bits(self.signal & 0xffff_0000)),
-            chan: self.gain * self.gain,
+            sig: crate::Cplx::new(f32::from(self.0 as i8) * (1.0 / 128.0),
+                f32::from((self.0 >> 8) as i8) * (1.0 / 128.0)),
+            chan: gain * gain,
         }
     }
 }
-
 
 /// How branch metrics are computed from the distance to a constellation point.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -99,14 +105,19 @@ pub enum MetricKind {
 }
 
 /// Half the smallest distance between two points of a PAM axis.
-fn half_spacing(table: &[f32]) -> f32 {
-    let mut v = table.to_vec();
-    v.sort_by(f32::total_cmp);
-    v.windows(2)
-        .map(|w| w[1] - w[0])
-        .filter(|g| *g > 1e-12)
-        .fold(f32::INFINITY, f32::min)
-        / 2.0
+const fn half_spacing(table: &[f32]) -> f32 {
+    let mut smallest = f32::INFINITY;
+    let mut i = 0;
+    while i < table.len() {
+        let mut j = 0;
+        while j < i {
+            let gap = (table[i] - table[j]).abs();
+            if gap > 1e-12 && gap < smallest { smallest = gap; }
+            j += 1;
+        }
+        i += 1;
+    }
+    smallest * 0.5
 }
 
 impl Mapping {
@@ -150,6 +161,17 @@ impl Mapping {
                     &tables::QAM64_HMMIX_IM
                 }
             }
+        }
+    }
+
+    fn pam_half_spacing(self, axis: usize) -> f32 {
+        match self {
+            Self::Qam4 => const { half_spacing(&tables::QAM4) },
+            Self::Qam16 => const { half_spacing(&tables::QAM16) },
+            Self::Qam64Sm => const { half_spacing(&tables::QAM64_SM) },
+            Self::Qam64HmSym => const { half_spacing(&tables::QAM64_HMSYM) },
+            Self::Qam64HmMix if axis == 0 => const { half_spacing(&tables::QAM64_HMMIX_RE) },
+            Self::Qam64HmMix => const { half_spacing(&tables::QAM64_HMMIX_IM) },
         }
     }
 
@@ -307,6 +329,16 @@ impl Mapping {
                 known_count += 1;
             }
         }
+        if let MetricKind::HuberAmplitude(factor) = kind
+            && matches!(self, Self::Qam16 | Self::Qam64Sm)
+            && factor > 0.0 && factor.is_finite()
+            && known_levels[..known_count].iter().all(|(_, bits)| bits.len() >= count)
+        {
+            let target = 1 << target_bit;
+            let delta = factor * crate::real(target as u32) * self.pam_half_spacing(0);
+            write_huber_standard(self.pam(0), target, &known_levels[..known_count], delta, cells, order, out);
+            return;
+        }
         if self == Self::Qam16 && kind == MetricKind::Euclidean
             && write_euclidean_16(cells, order, out, 1 << target_bit, &known_levels[..known_count])
         {
@@ -397,9 +429,9 @@ impl Mapping {
 
         // Huber threshold at this level's scale (see `MetricKind::Huber`).
         let huber_scale = crate::real(1u32 << target_bit);
-        let threshold = |table: &[f32]| match kind {
+        let threshold = |axis: usize| match kind {
             MetricKind::Huber(c) | MetricKind::HuberAmplitude(c) => {
-                c * huber_scale * half_spacing(table)
+                c * huber_scale * self.pam_half_spacing(axis)
             }
             _ => 0.0,
         };
@@ -440,7 +472,7 @@ impl Mapping {
         match axis {
             Some(axis) => {
                 let table = self.pam(axis);
-                let delta = threshold(table);
+                let delta = threshold(axis);
                 for (i, c) in cells.iter().enumerate() {
                     let a = if axis == 0 { c.sig.re } else { c.sig.im };
                     push(a, weight(c.chan), table, delta, i);
@@ -448,7 +480,7 @@ impl Mapping {
             }
             None => {
                 let (t_re, t_im) = (self.pam(0), self.pam(1));
-                let (delta_re, delta_im) = (threshold(t_re), threshold(t_im));
+                let (delta_re, delta_im) = (threshold(0), threshold(1));
                 for (i, c) in cells.iter().enumerate() {
                     let w = weight(c.chan);
                     push(c.sig.re, w, t_re, delta_re, 2 * i);
@@ -497,6 +529,51 @@ fn write_euclidean_16(
         });
     }
     true
+}
+
+// Huber cost increases with distance. Select the nearest admissible point
+// for each bit before applying its cost and channel weight.
+#[inline(never)]
+fn write_huber_standard(
+    table: &[f32], target: usize, known: &[(usize, &[u8])], delta: f32,
+    cells: &[EqCell], order: Option<&BitInterleaver>, out: &mut [BitMetric],
+) {
+    let cost = |distance: f32, weight: f32| {
+        let loss = if distance <= delta { distance * distance } else { 2.0 * delta * distance - delta * delta };
+        (loss * weight).min(f32::INFINITY)
+    };
+    let pair = |value: f32, weight: f32, points: &[[f32; 4]; 2], n: usize| {
+        let one = |points: &[f32; 4]| {
+            let mut distance = (value - points[0]).abs();
+            if n >= 2 { distance = distance.min((value - points[1]).abs()); }
+            if n == 4 { distance = distance.min((value - points[2]).abs()).min((value - points[3]).abs()); }
+            cost(distance, weight)
+        };
+        BitMetric { to0: one(&points[0]), to1: one(&points[1]) }
+    };
+    let mut subsets = [[[0.0; 4]; 2]; 4];
+    let mut counts = [[0; 2]; 4];
+    for (label, &point) in table.iter().enumerate() {
+        let mut subset = 0;
+        for (i, &(place, _)) in known.iter().enumerate() {
+            subset |= usize::from(label & place != 0) << i;
+        }
+        let bit = usize::from(label & target != 0);
+        subsets[subset][bit][counts[subset][bit]] = point;
+        counts[subset][bit] += 1;
+    }
+    let n = counts[0][0];
+    match known {
+        [] => write_axes(cells, order, out, sqrt, |value, weight, _| pair(value, weight, &subsets[0], n)),
+        &[(_, bits)] => write_axes(cells, order, out, sqrt, |value, weight, index| {
+            pair(value, weight, &subsets[usize::from(bits[index] & 1)], n)
+        }),
+        &[(_, first), (_, second)] => write_axes(cells, order, out, sqrt, |value, weight, index| {
+            let subset = usize::from(first[index] & 1) | usize::from(second[index] & 1) << 1;
+            pair(value, weight, &subsets[subset], n)
+        }),
+        _ => unreachable!("standard 64-QAM has at most two other levels"),
+    }
 }
 
 fn qam64_subsets<const N: usize>(target: usize, mask: usize, known: usize) -> [[f32; N]; 2] {
@@ -558,7 +635,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn euclidean_square_qam_matches_exhaustive_hypotheses() {
+    fn square_qam_matches_exhaustive_hypotheses() {
         let cells: Vec<_> = (0..32)
             .map(|i| EqCell {
                 sig: Cplx::new(i as f32 * 0.097 - 1.3, i as f32 * 0.068 - 1.5),
@@ -574,23 +651,33 @@ mod tests {
             for level in 0..mapping.levels() {
                 let target = 1 << mapping.level_bit(level);
                 for iteration in [false, true] {
-                    mapping.metrics(&cells, level, &decisions, iteration, MetricKind::Euclidean, &mut output);
-                    for (index, metric) in output.iter().enumerate() {
-                        let cell = cells[index / 2];
-                        let sample = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
-                        let mut expected = [f32::INFINITY; 2];
-                        for (label, &point) in mapping.pam(0).iter().enumerate() {
-                            if decisions.iter().take(mapping.levels()).enumerate().any(|(j, bits)| {
-                                (j < level || iteration && j != level)
-                                    && usize::from(bits[index]) != ((label >> mapping.level_bit(j)) & 1)
-                            }) {
-                                continue;
+                    for kind in [MetricKind::Euclidean, MetricKind::HuberAmplitude(0.25)] {
+                        mapping.metrics(&cells, level, &decisions, iteration, kind, &mut output);
+                        for (index, metric) in output.iter().enumerate() {
+                            let cell = cells[index / 2];
+                            let sample = if index % 2 == 0 { cell.sig.re } else { cell.sig.im };
+                            let mut expected = [f32::INFINITY; 2];
+                            for (label, &point) in mapping.pam(0).iter().enumerate() {
+                                if decisions.iter().take(mapping.levels()).enumerate().any(|(j, bits)| {
+                                    (j < level || iteration && j != level)
+                                        && usize::from(bits[index]) != ((label >> mapping.level_bit(j)) & 1)
+                                }) {
+                                    continue;
+                                }
+                                let distance = sample - point;
+                                let bit = usize::from(label & target != 0);
+                                let cost = if let MetricKind::HuberAmplitude(factor) = kind {
+                                    let delta = factor * target as f32 * mapping.pam_half_spacing(0);
+                                    let d = distance.abs();
+                                    let loss = if d <= delta { d * d } else { 2.0 * delta * d - delta * delta };
+                                    loss * sqrt(cell.chan)
+                                } else {
+                                    distance * distance * cell.chan
+                                };
+                                expected[bit] = expected[bit].min(cost);
                             }
-                            let distance = sample - point;
-                            let bit = usize::from(label & target != 0);
-                            expected[bit] = expected[bit].min(distance * distance * cell.chan);
+                            assert_eq!([metric.to0, metric.to1], expected, "level {level}, axis {index}");
                         }
-                        assert_eq!([metric.to0, metric.to1], expected, "level {level}, axis {index}");
                     }
                 }
             }

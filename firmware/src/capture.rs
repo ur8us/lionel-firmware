@@ -48,6 +48,13 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Last DMA producer observation and how many I/Q frames remain after
+    /// the returned block. Both refer to the same hardware-pointer poll.
+    #[cfg(not(feature = "basic-receiver"))]
+    pub fn read_timing(&self) -> (u64, u32) {
+        (self.last_poll.as_micros(), self.cursor.available() as u32)
+    }
+
     /// Read a bounded block of consecutive I/Q frames without USB framing.
     #[inline(always)]
     pub fn read_samples(&mut self, data: &mut [(i16, i16)]) -> Result<Option<u64>, Error> {

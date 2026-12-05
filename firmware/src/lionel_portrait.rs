@@ -1,6 +1,6 @@
 //! Portrait layout and translation to the common panel's logical actions.
 use crate::lionel::{Mode, Settings};
-use crate::lionel_ui::{Panel, Screen};
+use crate::lionel_ui::{NAVIGATION, Panel, Screen};
 use core::fmt::Write;
 use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
@@ -114,8 +114,21 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
         let center = decoder_preset_bounds(false, key)?.center();
         return Some((center.x as u16, center.y as u16));
     }
+    if screen == Screen::Time {
+        let point = Point::new(i32::from(x), i32::from(y));
+        if crate::lionel_ui::time_autoset_bounds(true).contains(point) {
+            return Some((50, 40));
+        }
+        if crate::lionel_ui::time_back_bounds(true).contains(point) {
+            return Some((50, 140));
+        }
+    }
+    // The top strip is reserved for Back, including the bezel-side margin.
+    if matches!(screen, Screen::Audio | Screen::Squelch) && y < 60 {
+        return Some((50, 140));
+    }
     if y < 54 {
-        return (!screen.is_drm_playback() && BACK.contains(Point::new(i32::from(x), i32::from(y))))
+        return (screen != Screen::Time && !screen.is_drm_playback() && BACK.contains(Point::new(i32::from(x), i32::from(y))))
             .then_some((50, if screen == Screen::Frequency { 20 } else { 140 }));
     }
     if screen == Screen::DeviceInfo {
@@ -312,6 +325,15 @@ pub fn draw_receive_status<D: DrawTarget<Color = Rgb565>>(
     crate::lionel_ui::draw_recording(target, Point::new(122, 226), recording)
 }
 
+pub(crate) fn draw_dial<D: DrawTarget<Color = Rgb565>>(target: &mut D, panel: &Panel, s: &Settings) -> Result<(), D::Error> {
+    let area = Rectangle::new(Point::new(5, 29), Size::new(162, 105));
+    target.fill_solid(&area, Rgb565::new(3, 13, 10))?;
+    let heading = if s.mode == Mode::Wfm && panel.home_rds(s.frequency).station.is_some() { "Station:" } else { "Frequency:" };
+    Text::with_alignment(heading, Point::new(86,45), MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE),
+        embedded_graphics::text::Alignment::Center).draw(target)?;
+    crate::lionel_ui::draw_frequency(target, panel, s, true)
+}
+
 pub fn draw<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
@@ -348,9 +370,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             }
         }
         crate::lionel_ui::draw_charge(target, 110, panel.charging)?;
-        Rectangle::new(Point::new(5,29),Size::new(162,105)).into_styled(btn).draw(target)?;
-        Text::new("Frequency:",Point::new(36,45),text).draw(target)?;
-        crate::lionel_ui::draw_frequency(target,s,true)?;
+        draw_dial(target, panel, s)?;
         draw_receive_status(target, panel, s, recording)?;
         let mut antenna=String::<16>::new();let _=write!(antenna,"Antenna: {}",s.antenna_label());
         Text::new(&antenna,Point::new((172-antenna.len() as i32*10)/2,268),text).draw(target)?;
@@ -363,7 +383,8 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             Rectangle::new(Point::new(7, y), Size::new(158, 45))
                 .into_styled(btn)
                 .draw(target)?;
-            Text::new(label, Point::new(16, y + 27), text).draw(target)?;
+            let style = if *label == "MORE..." { MonoTextStyle::new(&FONT_10X20, NAVIGATION) } else { text };
+            Text::new(label, Point::new(16, y + 27), style).draw(target)?;
         }
         let mode = match s.mode {
             Mode::Lsb => "LSB",
@@ -441,10 +462,11 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     if panel.screen == Screen::DecoderPresets {
         return crate::lionel_ui::draw_decoder_presets(target, panel, s, true);
     }
-    BACK.into_styled(btn).draw(target)?;
+    let back = if panel.screen == Screen::Time { crate::lionel_ui::time_back_bounds(true) } else { BACK };
+    back.into_styled(btn).draw(target)?;
     let back_label = match panel.screen { Screen::Frequency => "CANCEL", Screen::UsbDrive => "EXIT", _ => "BACK" };
-    crate::lionel_ui::draw_menu_label(target, back_label, BACK, Rgb565::WHITE)?;
-    press_outline(target, panel, 0, BACK)?;
+    crate::lionel_ui::draw_menu_label(target, back_label, back, NAVIGATION)?;
+    press_outline(target, panel, 0, back)?;
     if panel.screen == Screen::UsbDrive {
         return crate::lionel_ui::draw_usb_drive(target, panel.usb_drive_status, true);
     }
@@ -491,7 +513,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         }
         if let Some(kind) = panel.decoder {
             let timed = panel.shows_decoder_cycle();
-            Text::new(kind.name(), Point::new(12, 95), accent).draw(target)?;
+            Text::new(kind.name(), Point::new(12, if timed { 73 } else { 95 }), accent).draw(target)?;
             if timed {
                 crate::lionel_ui::draw_slot_count(target, panel, true)?;
                 crate::lionel_ui::draw_decoder_cycle(target, panel, true)?;
@@ -523,8 +545,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                 Rectangle::new(Point::new(5, 460), Size::new(162, 72))
                     .into_styled(btn)
                     .draw(target)?;
-                Text::new(crate::lionel_ui::decoder_page_button(kind, panel.decoder_page),
-                    Point::new(12, 502), text).draw(target)?;
+                let label = crate::lionel_ui::decoder_page_button(kind, panel.decoder_page);
+                let style = if label == "MORE..." { MonoTextStyle::new(&FONT_10X20, NAVIGATION) } else { text };
+                Text::new(label,
+                    Point::new(12, 502), style).draw(target)?;
                 press_outline(target, panel, 6, Rectangle::new(Point::new(5, 460), Size::new(162, 72)))?;
             }
         }
@@ -532,14 +556,14 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     let labels: [&str; 6] = match panel.screen {
         Screen::More | Screen::MoreNext => panel.more_labels(),
-        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE"],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE..."],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
             "FST4W-120",
             if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
-            "MORE",
+            "MORE...",
         ],
         Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Mt63Settings => crate::lionel_ui::mt63_labels(s),
@@ -560,7 +584,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             "TIME",
             "ROTATION",
             "COLOR",
-            "MORE",
+            "MORE...",
         ],
         Screen::SettingsMore => [
             "DEEMPHASIS",
@@ -600,7 +624,10 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                 .draw(target)?;
         }
         if panel.screen==Screen::Mode {crate::lionel_ui::draw_large_key(target,label,Point::new(5+(162-label.len() as i32*20)/2,y+16))?;}
-        else {crate::lionel_ui::draw_menu_label(target,label,Rectangle::new(Point::new(5,y),Size::new(162,72)),Rgb565::WHITE)?;}
+        else {
+            let color = if *label == "MORE..." { NAVIGATION } else { Rgb565::WHITE };
+            crate::lionel_ui::draw_menu_label(target, label, Rectangle::new(Point::new(5,y),Size::new(162,72)), color)?;
+        }
     }
     if panel.screen == Screen::Filter {
         crate::lionel_ui::draw_menu_label(target, &crate::lionel_ui::filter_mode_label(s),
@@ -613,10 +640,14 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         } else {
             let _ = t.push_str("--:--:--");
         }
-        crate::lionel_ui::draw_menu_label(target,&t,Rectangle::new(Point::new(5,555),Size::new(162,72)),Rgb565::WHITE)?;
+        crate::lionel_ui::draw_menu_label(target,&t,Rectangle::new(Point::new(5,460),Size::new(162,54)),Rgb565::WHITE)?;
+        let autoset = crate::lionel_ui::time_autoset_bounds(true);
+        autoset.into_styled(btn).draw(target)?;
+        crate::lionel_ui::draw_time_autoset(target, s, autoset)?;
+        press_outline(target, panel, crate::lionel_ui::TIME_AUTO_KEY, autoset)?;
     }
     if matches!(panel.screen,Screen::Settings|Screen::SettingsMore) {
-        crate::lionel_ui::draw_menu_label(target,panel.save_label(*s),Rectangle::new(Point::new(5,555),Size::new(162,72)),Rgb565::WHITE)?;
+        crate::lionel_ui::draw_menu_label(target,panel.save_label(*s),Rectangle::new(Point::new(5,555),Size::new(162,72)),crate::lionel_ui::SAVE_STATUS)?;
     }
     if panel.screen == Screen::More && crate::lionel_ui::USB_DRIVE_SUPPORTED {
         let bounds = crate::lionel_ui::more_usb_drive_bounds(true);

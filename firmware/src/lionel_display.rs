@@ -398,6 +398,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "touch-trace")]
+    fn reported_touch_centers_land_on_the_same_glass_pixels_at_every_rotation() {
+        use crate::lionel_touch::Point as TouchPoint;
+        let mut frame = super::Frame::new();
+        let mut panel = Panel::default();
+        panel.touch_dots = [Some(TouchPoint { x: 27, y: 120 }), Some(TouchPoint { x: 639, y: 0 })];
+        for rotation in 0..4 {
+            frame.pixels.fill(0);
+            frame.set_orientation(rotation);
+            panel.orientation = rotation;
+            panel.draw_touch_dots(&mut frame);
+            for (row, column) in [(612,120),(0,0)] {
+                let pos = (row * NATIVE_WIDTH + column) * 2;
+                assert_eq!(&frame.pixels[pos..pos+2], &[0xf8,0]);
+            }
+            assert_ne!(frame.pixels[(612*NATIVE_WIDTH+125)*2], 0xf8);
+        }
+    }
+
+    #[test]
     fn framebuffer_matches_strip_pixels_in_every_orientation() {
         let settings = Settings::default();
         for orientation in 0..4 {
@@ -886,6 +906,38 @@ mod tests {
             lionel_ui::redraw_home_tuning(&mut actual, &panel, &next, true).unwrap();
             lionel_ui::draw(&mut expected, &panel, &next).unwrap();
             assert_eq!(actual.pixels(), expected.pixels(), "updated dial {orientation}");
+        }
+    }
+
+    #[test]
+    fn wfm_station_name_patches_match_full_frames_on_acquisition_and_retune() {
+        use crate::lionel_rds::{Data, Quality};
+        let station = |panel: &mut Panel| {
+            let mut data = Data::default();
+            for (segment, pair) in b" RADIO 1".chunks_exact(2).enumerate() {
+                data.group([0x9357, 0x0410 | segment as u16, 0, u16::from_be_bytes([pair[0], pair[1]])]);
+            }
+            data.group([0x9357, 0x4401, 0xdf82, 0x92c0]);
+            panel.receive_rds(98_300_000, data, Quality { stereo: true, programme_present: true, ..Quality::default() });
+        };
+        for orientation in [0, 1, 2, 3] {
+            let mut panel = Panel::default();
+            panel.orientation = orientation;
+            let mut s = Settings { mode: crate::lionel::Mode::Wfm, frequency: 98_300_000, ..Settings::default() };
+            let mut frame = super::Frame::new();
+            let mut full = super::Frame::new();
+            frame.set_orientation(orientation);
+            full.set_orientation(orientation);
+            lionel_ui::draw(&mut frame, &panel, &s).unwrap();
+            station(&mut panel);
+            for station_known in [true, false] {
+                if !station_known {
+                    s.frequency = 98_400_000;
+                }
+                lionel_ui::redraw_home_tuning(&mut frame, &panel, &s, true).unwrap();
+                lionel_ui::draw(&mut full, &panel, &s).unwrap();
+                assert!(frame.pixels() == full.pixels(), "orientation {orientation}, station {station_known}");
+            }
         }
     }
 

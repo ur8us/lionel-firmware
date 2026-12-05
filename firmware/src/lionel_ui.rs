@@ -22,6 +22,23 @@ pub fn frequency_key_point(index:usize)->(u16,u16) {
 }
 pub const PORTRAIT_FREQUENCY_KEYS: [usize; 12] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 10, 5];
 pub(crate) const TIME_LABELS: [&str; 6] = ["HOUR +", "MIN +", "SEC = 0", "HOUR -", "MIN -", ""];
+pub(crate) const TIME_AUTO_KEY: u8 = 8;
+
+pub(crate) fn time_autoset_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(5, 521), Size::new(162, 50))
+    } else {
+        Rectangle::new(Point::new(1, 1), Size::new(126, 84))
+    }
+}
+
+pub(crate) fn time_back_bounds(portrait: bool) -> Rectangle {
+    if portrait {
+        Rectangle::new(Point::new(5, 580), Size::new(162, 51))
+    } else {
+        Rectangle::new(Point::new(1, 87), Size::new(126, 84))
+    }
+}
 pub(crate) const PORTRAIT_TIME_ORDER: [usize; 5] = [3, 0, 4, 1, 2];
 pub(crate) const CW_STEP_LABELS: [&str; 6] = ["10 Hz", "100 Hz", "1 kHz", "", "", ""];
 
@@ -38,7 +55,7 @@ pub(crate) fn decoder_page_button(kind: crate::lionel_decoder::DecoderKind, page
     if kind == crate::lionel_decoder::DecoderKind::Dmr {
         if page == 0 { "SLOT 1" } else { "SLOT 2" }
     } else {
-        "MORE"
+        "MORE..."
     }
 }
 pub(crate) const CW_PITCH_LABELS: [&str; 6] = ["500 Hz", "600 Hz", "700 Hz", "850 Hz", "900 Hz", ""];
@@ -59,8 +76,9 @@ pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(featur
 pub(crate) const CW_VISUAL_KEY: u8 = 45;
 const MORE_LANDSCAPE_BACK: Rectangle = Rectangle::new(Point::new(1, 87), Size::new(126, 84));
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
-pub(crate) const NAVIGATION: Rgb565 = Rgb565::new(9, 53, 31);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
+pub(crate) const NAVIGATION: Rgb565 = Rgb565::new(9, 53, 31);
+pub(crate) const SAVE_STATUS: Rgb565 = Rgb565::new(21, 42, 22);
 
 pub(crate) const AUDIO_SQUELCH: u8 = 15;
 pub(crate) const AUDIO_AGC: u8 = 17;
@@ -73,7 +91,7 @@ const AUDIO_COMPACT_SQUELCH_BOUNDS: Rectangle =
 /// Translate the shared renderer's semantic colors for the selected theme.
 pub struct ThemeTarget<'a, D> {
     target: &'a mut D,
-    palette: [Rgb565; 5],
+    palette: [Rgb565; 7],
 }
 impl<'a, D> ThemeTarget<'a, D> {
     pub fn new(target: &'a mut D, theme: u8) -> Self {
@@ -84,6 +102,8 @@ impl<'a, D> ThemeTarget<'a, D> {
                 Rgb565::new(31, 47, 8),
                 Rgb565::new(31, 59, 24),
                 Rgb565::new(16,29,10),
+                Rgb565::new(12, 48, 31),
+                Rgb565::new(22, 43, 19),
             ],
             2 => [
                 Rgb565::new(0, 6, 10),
@@ -91,6 +111,8 @@ impl<'a, D> ThemeTarget<'a, D> {
                 Rgb565::new(4, 52, 30),
                 Rgb565::new(28, 61, 31),
                 Rgb565::new(12,34,19),
+                Rgb565::new(31, 49, 10),
+                Rgb565::new(17, 43, 24),
             ],
             3 => [
                 Rgb565::new(4, 2, 3),
@@ -98,6 +120,8 @@ impl<'a, D> ThemeTarget<'a, D> {
                 Rgb565::new(31, 34, 19),
                 Rgb565::new(31, 58, 29),
                 Rgb565::new(18,27,15),
+                Rgb565::new(11, 53, 27),
+                Rgb565::new(22, 41, 20),
             ],
             4 => [
                 Rgb565::new(29, 60, 29),
@@ -105,6 +129,8 @@ impl<'a, D> ThemeTarget<'a, D> {
                 Rgb565::new(0, 28, 12),
                 Rgb565::new(2, 11, 7),
                 Rgb565::new(18,40,19),
+                Rgb565::new(2, 18, 19),
+                Rgb565::new(8, 17, 10),
             ],
             _ => [
                 Rgb565::new(1, 6, 6),
@@ -112,6 +138,8 @@ impl<'a, D> ThemeTarget<'a, D> {
                 Rgb565::new(18, 60, 24),
                 Rgb565::WHITE,
                 DIM,
+                NAVIGATION,
+                SAVE_STATUS,
             ],
         };
         Self { target, palette }
@@ -120,7 +148,7 @@ impl<'a, D> ThemeTarget<'a, D> {
         Self::translate(self.palette, c)
     }
     #[inline(always)]
-    fn translate(palette: [Rgb565; 5], c: Rgb565) -> Rgb565 {
+    fn translate(palette: [Rgb565; 7], c: Rgb565) -> Rgb565 {
         if c == Rgb565::new(1, 6, 6) {
             palette[0]
         } else if c == Rgb565::new(3, 13, 10) {
@@ -131,6 +159,10 @@ impl<'a, D> ThemeTarget<'a, D> {
             palette[4]
         } else if c == Rgb565::WHITE {
             palette[3]
+        } else if c == NAVIGATION {
+            palette[5]
+        } else if c == SAVE_STATUS {
+            palette[6]
         } else {
             c
         }
@@ -214,6 +246,10 @@ pub enum UsbDriveStatus {
 }
 
 impl Screen {
+    pub const fn keeps_home_rds(self) -> bool {
+        matches!(self, Self::Home | Self::Mode | Self::Step | Self::Frequency | Self::Gain | Self::Audio | Self::Squelch)
+    }
+
     pub const fn is_spectrum(self) -> bool {
         matches!(self, Self::Spectrum | Self::AudioSpectrum)
     }
@@ -302,13 +338,25 @@ impl MessageHistory {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct HomeRds {
+    pub stereo: bool,
+    pub present: bool,
+    pub tp: bool,
+    pub ta: bool,
+    pub time: bool,
+    pub station: Option<[u8; 8]>,
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub cw_view: crate::lionel_cw::View,
+    #[cfg(feature = "touch-trace")]
+    pub touch_dots: [Option<crate::lionel_touch::Point>; 2],
     pub screen: Screen,
     pub decoder: Option<crate::lionel_decoder::DecoderKind>,
     pub decoder_text: String<96>,
-    pub last_slot_decodes: Option<u32>,
+    pub last_slot: Option<crate::lionel_decoder::SlotStats>,
     pub decoder_page: u8,
     pub decoder_page_count: u8,
     pub decoder_cycle_percent: u8,
@@ -322,6 +370,7 @@ pub struct Panel {
     pub drm: crate::lionel_drm::Status,
     pub rds_quality: Option<crate::lionel_rds::Quality>,
     pub rds_data: Option<crate::lionel_rds::Data>,
+    rds_frequency: Option<u32>,
     rds_back: Screen,
     rds_af_pressed: Option<u32>,
     rds_af_origin: Option<u32>,
@@ -383,6 +432,22 @@ pub struct Panel {
 }
 
 impl Panel {
+    #[cfg(feature = "touch-trace")]
+    pub fn draw_touch_dots<D: DrawTarget<Color = Rgb565>>(&self, target: &mut D) {
+        use embedded_graphics::primitives::Circle;
+        for p in self.touch_dots.iter().flatten() {
+            let (x, y) = (i32::from(p.x), i32::from(p.y));
+            let center = match self.display_orientation() {
+                1 => Point::new(y, 639 - x),
+                2 => Point::new(639 - x, 171 - y),
+                3 => Point::new(171 - y, x),
+                _ => Point::new(x, y),
+            };
+            let _ = Circle::with_center(center, 9)
+                .into_styled(PrimitiveStyle::with_fill(Rgb565::RED)).draw(target);
+        }
+    }
+
     pub fn is_visual_cw(&self) -> bool {
         self.screen == Screen::Decoder && self.decoder == Some(crate::lionel_decoder::DecoderKind::Cw)
     }
@@ -393,6 +458,33 @@ impl Panel {
 
     fn has_playback_controls(&self) -> bool {
         self.screen.has_playback_controls() || self.is_dmr_view()
+    }
+
+    pub fn clear_rds_reception(&mut self) {
+        self.rds_frequency = None;
+        self.rds_data = None;
+        self.rds_quality = None;
+    }
+
+    pub fn receive_rds(&mut self, frequency: u32, data: crate::lionel_rds::Data, quality: crate::lionel_rds::Quality) {
+        self.rds_frequency = Some(frequency);
+        self.rds_data = Some(data);
+        self.rds_quality = Some(quality);
+    }
+
+    pub fn home_rds(&self, frequency: u32) -> HomeRds {
+        if self.rds_frequency != Some(frequency) { return HomeRds::default(); }
+        let quality = self.rds_quality.unwrap_or_default();
+        let data = self.rds_data.as_ref();
+        let live = data.filter(|d| d.groups != 0 && quality.programme_present);
+        HomeRds {
+            stereo: quality.stereo,
+            present: live.is_some(),
+            tp: live.is_some_and(|d| d.tp),
+            ta: live.is_some_and(|d| d.ta),
+            time: data.is_some_and(|d| d.clock_mjd.is_some()),
+            station: live.and_then(|d| d.station_name()),
+        }
     }
 
     pub(crate) fn is_rds_af_page(&self) -> bool {
@@ -481,8 +573,7 @@ impl Panel {
         self.decoder_text.clear();
         let _ = self.decoder_text.push_str("SEARCHING RDS");
         self.rds_back = back;
-        self.rds_data = None;
-        self.rds_quality = None;
+        self.clear_rds_reception();
         self.rds_af_tuning = false;
         self.rds_af_failed = false;
         self.screen = Screen::RdsDetails;
@@ -704,7 +795,7 @@ impl Panel {
         self.inside_pressed.then(|| self.captured_key()).flatten()
     }
 
-    pub(crate) fn captured_key(&self) -> Option<u8> {
+    pub fn captured_key(&self) -> Option<u8> {
         self.pressed
             .filter(|(screen, _)| *screen == self.screen)
             .map(|(_, key)| key)
@@ -812,6 +903,11 @@ impl Panel {
             return Some(CW_VISUAL_KEY);
         }
         if x < 128 {
+            if self.screen == Screen::Time {
+                let point = Point::new(i32::from(x), i32::from(y));
+                return if time_autoset_bounds(false).contains(point) { Some(TIME_AUTO_KEY) }
+                    else { time_back_bounds(false).contains(point).then_some(0) };
+            }
             if self.screen == Screen::More && USB_DRIVE_SUPPORTED {
                 let point = Point::new(i32::from(x), i32::from(y));
                 return if more_usb_drive_bounds(false).contains(point) { Some(MORE_USB_DRIVE) }
@@ -1521,6 +1617,7 @@ impl Panel {
                     next.theme = index as u8;
                     self.screen = Screen::Settings;
                 }
+                Screen::Time if key == TIME_AUTO_KEY => next.clock_autoset = !settings.clock_autoset,
                 Screen::Time if index < 5 => {
                     self.time_action = Some(
                         [
@@ -1542,6 +1639,9 @@ impl Panel {
                 }
                 _ => {}
             }
+        }
+        if next.frequency != settings.frequency || next.mode != settings.mode || self.screen == Screen::More {
+            self.clear_rds_reception();
         }
         (next != settings).then_some(next)
     }
@@ -1787,6 +1887,16 @@ pub(crate) fn draw_menu_label<D:DrawTarget<Color=Rgb565>>(
     Ok(())
 }
 
+pub(crate) fn draw_time_autoset<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, settings: &Settings, bounds: Rectangle,
+) -> Result<(), D::Error> {
+    let label = if settings.clock_autoset { "AUTOSET ON" } else { "AUTOSET OFF" };
+    Text::with_alignment(label, bounds.center() + Point::new(0, 5),
+        MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE), Alignment::Center)
+        .draw(target)?;
+    Ok(())
+}
+
 pub(crate) fn gain_db_label(value:i16)->String<20> {
     let mut label=String::new();
     let _=write!(label,"{}{}.{:01} dB",if value<0 {"-"} else {"+"},value.abs()/10,value.abs()%10);
@@ -1974,8 +2084,40 @@ pub fn frequency_digit_dimmed(settings:&Settings,index:usize)->bool {
 }
 
 pub(crate) fn draw_frequency<D:DrawTarget<Color=Rgb565>>(
-    target:&mut D,settings:&Settings,portrait:bool,
+    target:&mut D,panel:&Panel,settings:&Settings,portrait:bool,
 )->Result<(),D::Error> {
+    if settings.mode == Mode::Wfm && !cfg!(feature = "basic-receiver") {
+        let rds = panel.home_rds(settings.frequency);
+        let pos = if portrait { Point::new(8, 285) } else { Point::new(240, 77) };
+        target.fill_solid(&Rectangle::new(pos - Point::new(0, 12), Size::new(160, 16)), Rgb565::new(1, 6, 6))?;
+        let label = if rds.present { "RDS" } else { "RDS..." };
+        Text::new(label, pos, MonoTextStyle::new(&FONT_8X13_BOLD,
+            if rds.present { ACCENT } else { DIM })).draw(target)?;
+        let mut x = pos.x + label.len() as i32 * 8;
+        for (on, label) in [(rds.tp, " TP"), (rds.ta, " TA"), (rds.time, " CT")] {
+            if on {
+                Text::new(label, Point::new(x, pos.y), MonoTextStyle::new(&FONT_8X13_BOLD, ACCENT)).draw(target)?;
+                x += label.len() as i32 * 8;
+            }
+        }
+        Text::new("STEREO", pos + Point::new(110, 0), MonoTextStyle::new(&FONT_8X13_BOLD,
+            if rds.stereo { ACCENT } else { DIM })).draw(target)?;
+        if let Some(name) = rds.station {
+            crate::lionel_analyzer_ui::draw_station_name(target, name, portrait)?;
+            let mut dial = String::<20>::new();
+            let _ = write!(dial, "{}.{:06}", settings.frequency / 1_000_000, settings.frequency % 1_000_000);
+            while dial.ends_with('0') && !dial.as_bytes().ends_with(b".0") { dial.pop(); }
+            let _ = dial.push_str(" MHz");
+            if portrait && dial.len() * 15 > 162 {
+                draw_scaled_text::<6, 5, _>(target, &dial,
+                    Point::new((172 - dial.len() as i32 * 12) / 2, 102), Rgb565::WHITE)?;
+            } else {
+                let pos = if portrait { Point::new((172 - dial.len() as i32 * 15) / 2, 100) } else { Point::new(4, 48) };
+                draw_medium_text(target, &dial, pos, Rgb565::WHITE)?;
+            }
+            return Ok(());
+        }
+    }
     let weights=[100_000_000,10_000_000,1_000_000,100_000,10_000,1_000,100,10,1];
     let mut x=4;
     for (index,weight) in weights.into_iter().enumerate() {
@@ -2078,19 +2220,18 @@ pub fn redraw_home_tuning<D: DrawTarget<Color = Rgb565>>(
         let background = Rgb565::new(1, 6, 6);
         if portrait {
             target.fill_solid(&Rectangle::new(Point::new(4, 58), Size::new(1, 35)), background)?;
-            target.fill_solid(&Rectangle::new(Point::new(5, 58), Size::new(162, 35)), Rgb565::new(3, 13, 10))?;
-            target.fill_solid(&Rectangle::new(Point::new(6, 102), Size::new(160, 30)), Rgb565::new(3, 13, 10))?;
+            crate::lionel_portrait::draw_dial(target, panel, settings)?;
         } else {
-            target.fill_solid(&Rectangle::new(Point::new(4, 4), Size::new(260, 56)), background)?;
-            target.fill_solid(&Rectangle::new(Point::new(321, 32), Size::new(80, 30)), background)?;
+            target.fill_solid(&Rectangle::new(Point::new(0, 0), Size::new(412, 81)), background)?;
+            draw_frequency(target, panel, settings, false)?;
         }
-        draw_frequency(target, settings, portrait)?;
     }
     draw_home_arrows(target, portrait, panel.tuning_direction())
 }
 
 pub fn draw_home<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
+    panel: &Panel,
     settings: &Settings,
 ) -> Result<(), D::Error> {
     let background = PrimitiveStyle::with_fill(Rgb565::new(1, 6, 6));
@@ -2104,7 +2245,7 @@ pub fn draw_home<D: DrawTarget<Color = Rgb565>>(
             .draw(target)?;
     }
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    draw_frequency(target, settings, false)?;
+    draw_frequency(target, panel, settings, false)?;
     let mut antenna=String::<12>::new();let _=write!(antenna,"Ant {}",settings.antenna_label());
     Text::new(&antenna,Point::new(416,17),text).draw(target)?;
     draw_home_arrows(target, false, None)?;
@@ -2112,7 +2253,8 @@ pub fn draw_home<D: DrawTarget<Color = Rgb565>>(
         let left=index as i32*128;
         // Two-line controls occupy two 30-pixel cells; More has one centered cell.
         let top=if index==4 {129} else {114};
-        draw_medium_text(target,label,Point::new(left+10,top),Rgb565::WHITE)?;
+        let color = if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE };
+        draw_medium_text(target,label,Point::new(left+10,top),color)?;
     }
     let mode = match settings.mode {
         Mode::Lsb => "LSB",
@@ -2455,7 +2597,7 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
     let back = decoder_preset_bounds(portrait, 0).unwrap();
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
     back.into_styled(fill).draw(target)?;
-    draw_menu_label(target, "BACK", back, Rgb565::WHITE)?;
+    draw_menu_label(target, "BACK", back, NAVIGATION)?;
     if portrait { crate::lionel_portrait::press_outline(target, panel, 0, back)?; }
     let Some(kind) = panel.decoder else { return Ok(()); };
     let pages = panel.decoder_preset_pages();
@@ -2514,7 +2656,7 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
             Text::new(label, bounds.top_left + Point::new(7, 27), style).draw(target)?;
             draw_decoder_frequency(target, preset.hz, bounds.top_left + Point::new(7, 53), style)?;
         } else {
-            let color = if panel.preset_key_enabled(key) { Rgb565::WHITE } else { DIM };
+            let color = if panel.preset_key_enabled(key) { NAVIGATION } else { DIM };
             draw_menu_label(target, label, bounds, color)?;
         }
         if portrait {
@@ -2699,23 +2841,34 @@ fn decoder_cycle_bounds(panel: &Panel, portrait: bool) -> Rectangle {
 pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, portrait: bool,
 ) -> Result<(), D::Error> {
-    let Some(count) = panel.last_slot_decodes else { return Ok(()); };
-    if count > 0 && panel.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8)
+    use embedded_graphics::mono_font::ascii::FONT_8X13;
+    let Some(stats) = panel.last_slot else { return Ok(()); };
+    if stats.count > 0 && panel.decoder == Some(crate::lionel_decoder::DecoderKind::Ft8)
         && panel.message_history.count == 0
     {
         return Ok(());
     }
-    let mut label = String::<11>::new();
-    if count == 0 {
-        let _ = label.push('0');
-    } else {
-        let _ = write!(label, "+{count}");
+    let history = panel.screen == Screen::DecoderHistory;
+    let mut count = String::<4>::new();
+    if stats.count > 0 { let _ = count.push('+'); }
+    let _ = write!(count, "{}", stats.count);
+    let mut peak = String::<9>::new();
+    let _ = write!(peak, "(max.{})", stats.peak);
+    let right = if portrait { 162 } else if history { 568 } else { 458 };
+    let y = if portrait && history { 85 } else if portrait { 95 } else { 22 };
+    let small = MonoTextStyle::new(&FONT_8X13, ACCENT);
+    Text::with_alignment(&peak, Point::new(right, y), small, Alignment::Right).draw(target)?;
+    let count_right = right - peak.len() as i32 * 8 - 3;
+    Text::with_alignment(&count, Point::new(count_right, y),
+        MonoTextStyle::new(&FONT_10X20, ACCENT), Alignment::Right).draw(target)?;
+    if let Some(dt) = stats.offset_tenths {
+        let abs = dt.unsigned_abs();
+        let mut offset = String::<9>::new();
+        let _ = write!(offset, "{}{}.{}s", if dt < 0 { '-' } else { '+' }, abs / 10, abs % 10);
+        let at = if portrait && history { Point::new(right, 100) }
+            else { Point::new(count_right - count.len() as i32 * 10 - 8, y) };
+        Text::with_alignment(&offset, at, small, Alignment::Right).draw(target)?;
     }
-    let at = if portrait { Point::new(162, 95) }
-        else if panel.screen == Screen::DecoderHistory { Point::new(568, 22) }
-        else { Point::new(458, 22) };
-    Text::with_alignment(&label, at, MonoTextStyle::new(&FONT_10X20, ACCENT), Alignment::Right)
-        .draw(target)?;
     Ok(())
 }
 
@@ -2785,14 +2938,14 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
     for (key, bounds) in history_controls(portrait) {
         bounds.into_styled(fill).draw(target)?;
         match key {
-            0 => draw_menu_label(target, "BACK", bounds, Rgb565::WHITE)?,
+            0 => draw_menu_label(target, "BACK", bounds, NAVIGATION)?,
             HISTORY_SETTINGS if !portrait => draw_medium_text(
                 target, "SETTINGS", bounds.top_left + Point::new(3, 26), Rgb565::WHITE,
             )?,
             HISTORY_SETTINGS => draw_menu_label(target, "SETTINGS", bounds, Rgb565::WHITE)?,
             _ => {
                 let down = key == HISTORY_DOWN;
-                let color = if panel.message_history.can_scroll(down, rows) { Rgb565::WHITE } else { DIM };
+                let color = if panel.message_history.can_scroll(down, rows) { NAVIGATION } else { DIM };
                 let center = bounds.center();
                 let direction = if down { 1 } else { -1 };
                 Triangle::new(
@@ -2816,13 +2969,13 @@ pub(crate) fn draw_message_history<D: DrawTarget<Color = Rgb565>>(
     let message_width = 499 - (141 + time_column) as usize;
     let title = MonoTextStyle::new(&FONT_10X20, ACCENT);
     let (heading, frequency, list) = if portrait {
-        (Point::new(9, 95), Point::new(9, 115), Point::new(9, 144))
+        (Point::new(9, 85), Point::new(9, 118), Point::new(9, 144))
     } else {
-        (Point::new(141, 22), Point::new(219, 22), Point::new(141, 50))
+        (Point::new(141, 22), Point::new(192, 22), Point::new(141, 50))
     };
     Text::new(kind.name(), heading, title).draw(target)?;
     if match_message_font && panel.ft_searching {
-        let at = Point::new(if portrait { 51 } else { 395 }, heading.y);
+        let at = if portrait { Point::new(9, 100) } else { Point::new(345, heading.y) };
         Text::new("DECODING", at, MonoTextStyle::new(&FONT_8X13, ACCENT)).draw(target)?;
     }
     draw_decoder_frequency(target, settings.frequency, frequency, title)?;
@@ -2889,7 +3042,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     let screen = panel.screen;
     if screen == Screen::Home {
         let shown=Settings { muted: settings.muted || panel.quick_muted, ..*settings };
-        draw_home(target, &shown)?;
+        draw_home(target, panel, &shown)?;
         draw_signal_meter(target,panel,settings,Point::new(10,100),Rectangle::new(Point::new(80,89),Size::new(224,12)))?;
         let outline = PrimitiveStyle::with_stroke(Rgb565::WHITE, 1);
         Rectangle::new(Point::new(602, 4), Size::new(30, 14))
@@ -2945,7 +3098,14 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         crate::lionel_drm::draw_playback_volume(target, panel, settings, false)?;
     } else {
         let more_with_usb = (screen == Screen::More && USB_DRIVE_SUPPORTED) || screen == Screen::Decoders;
-        let back = if more_with_usb {
+        let back = if screen == Screen::Time {
+            let autoset = time_autoset_bounds(false);
+            autoset.into_styled(button).draw(target)?;
+            draw_time_autoset(target, settings, autoset)?;
+            let back = time_back_bounds(false);
+            back.into_styled(button).draw(target)?;
+            back
+        } else if more_with_usb {
             MORE_LANDSCAPE_BACK
         } else {
             Rectangle::new(Point::new(1, 105), Size::new(126, 65))
@@ -2955,11 +3115,11 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             let usb = more_usb_drive_bounds(false);
             usb.into_styled(button).draw(target)?;
             draw_menu_label(target, if screen == Screen::Decoders { "CW VISUAL" } else { "USB DRIVE" }, usb, Rgb565::WHITE)?;
-        } else {
+        } else if screen != Screen::Time {
             Rectangle::new(Point::new(1, 1), Size::new(126, 170)).into_styled(button).draw(target)?;
         }
         let label = match screen { Screen::Frequency => "CANCEL", Screen::UsbDrive => "EXIT", _ => "BACK" };
-        draw_menu_label(target, label, back, Rgb565::WHITE)?;
+        draw_menu_label(target, label, back, NAVIGATION)?;
     }
     if screen == Screen::UsbDrive { return draw_usb_drive(target, panel.usb_drive_status, false); }
     if screen == Screen::DrmStations {
@@ -2969,7 +3129,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         return crate::lionel_drm_schedule::draw_scan(target, panel, false);
     }
     if screen == Screen::Settings || screen == Screen::SettingsMore {
-        draw_menu_label(target,panel.save_label(*settings),Rectangle::new(Point::new(1,1),Size::new(126,84)),Rgb565::WHITE)?;
+        draw_menu_label(target,panel.save_label(*settings),Rectangle::new(Point::new(1,1),Size::new(126,84)),SAVE_STATUS)?;
     }
     if screen == Screen::Filter {
         draw_menu_label(target, &filter_mode_label(settings),
@@ -2988,7 +3148,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     if screen == Screen::Frequency {
         Rectangle::new(Point::new(1,1),Size::new(126,170)).into_styled(background).draw(target)?;
         Rectangle::new(Point::new(1,1),Size::new(126,64)).into_styled(button).draw(target)?;
-        Text::new("CANCEL",Point::new(15,40),text).draw(target)?;
+        Text::new("CANCEL", Point::new(15, 40), MonoTextStyle::new(&FONT_10X20, NAVIGATION)).draw(target)?;
         let enabled=panel.entry_frequency().is_some();
         Rectangle::new(Point::new(1,71),Size::new(126,100))
             .into_styled(if enabled { button } else { background }).draw(target)?;
@@ -3017,11 +3177,11 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             if kind == crate::lionel_decoder::DecoderKind::Dmr {
                 draw_dmr_text(target, &panel.decoder_text, settings, false)?;
             } else {
-                draw_decoder_text(target, &panel.decoder_text, 145, 65, 32, 4)?;
+                draw_decoder_text(target, &panel.decoder_text, 145, if timed { 79 } else { 65 }, 32, 4)?;
             }
             let presets = !panel.decoder_presets().is_empty();
             if presets || matches!(kind, crate::lionel_decoder::DecoderKind::Dmr | crate::lionel_decoder::DecoderKind::Dpmr) || kind.is_freedv() {
-                draw_decoder_frequency(target, settings.frequency, Point::new(300, heading_y), text)?;
+                draw_decoder_frequency(target, settings.frequency, if timed { Point::new(145, 54) } else { Point::new(300, heading_y) }, text)?;
             }
             if presets || kind.is_freedv() {
                 let label = if kind.is_freedv() { "MODE" } else { "SETTINGS" };
@@ -3034,21 +3194,23 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
                 Rectangle::new(Point::new(470, 88), Size::new(168, 82))
                     .into_styled(button)
                     .draw(target)?;
-                Text::new(decoder_page_button(kind, panel.decoder_page), Point::new(490, 135), text).draw(target)?;
+                let label = decoder_page_button(kind, panel.decoder_page);
+                let style = if label == "MORE..." { MonoTextStyle::new(&FONT_10X20, NAVIGATION) } else { text };
+                Text::new(label, Point::new(490, 135), style).draw(target)?;
             }
         }
         return Ok(());
     }
     let labels = match screen {
         Screen::More | Screen::MoreNext => panel.more_labels(),
-        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE"],
+        Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE..."],
         Screen::DecodersMore => [
             "FT4",
             "WSPR",
             "FST4W-120",
             if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
-            "MORE",
+            "MORE...",
         ],
         Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline | Screen::DrmStations | Screen::DrmScan => unreachable!(),
@@ -3073,7 +3235,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             "TIME",
             "ROTATION",
             "COLOR",
-            "MORE",
+            "MORE...",
         ],
         Screen::SettingsMore => [
             "DEEMPHASIS",
@@ -3114,7 +3276,10 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
                 .draw(target)?;
         }
         if screen==Screen::Mode {draw_large_key(target,label,Point::new(x+(171-label.len() as i32*20)/2,y+22))?;}
-        else {draw_menu_label(target,label,Rectangle::new(Point::new(x+1,y+1),Size::new(169,84)),Rgb565::WHITE)?;}
+        else {
+            let color = if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE };
+            draw_menu_label(target, label, Rectangle::new(Point::new(x+1,y+1),Size::new(169,84)), color)?;
+        }
     }
     if screen == Screen::Time {
         let mut label: String<16> = String::new();
@@ -3244,11 +3409,18 @@ impl Panel {
             return Some(bounds);
         }
         if screen == Screen::RdsDetails && key != 0 {
-            return if key == 6 {
-                Some(crate::lionel_analyzer_ui::rds_more_bounds(false))
-            } else {
-                crate::lionel_analyzer_ui::af_bounds(false, key)
+            use crate::lionel_analyzer_ui::{af_bounds, rds_more_bounds};
+            return match key {
+                6 => Some(rds_more_bounds(false)),
+                _ => af_bounds(false, key),
             };
+        }
+        if screen == Screen::Time {
+            match key {
+                0 => return Some(time_back_bounds(false)),
+                TIME_AUTO_KEY => return Some(time_autoset_bounds(false)),
+                _ => {}
+            }
         }
         if screen == Screen::StationDecoder && key == STATION_SELECT_KEY {
             return Some(station_selector_bounds(false));
@@ -3307,6 +3479,50 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wfm_home_flags_belong_to_one_reception() {
+        use crate::lionel_rds::{Data, Quality};
+        let settings = Settings { mode: Mode::Wfm, frequency: 97_300_000, clock_autoset: false, ..Settings::default() };
+        let f = settings.frequency;
+        let mut panel = Panel::default();
+        let mut data = Data::default();
+        let quality = Quality { stereo: true, programme_present: true, ..Quality::default() };
+        for (i, chars) in b"  KRANJ ".chunks_exact(2).enumerate() {
+            data.group([0x9422, 0x0410 | i as u16, 0, u16::from_be_bytes([chars[0], chars[1]])]);
+        }
+        panel.receive_rds(f, data, quality);
+        let home = panel.home_rds(f);
+        assert!(home.present && home.tp && home.ta && !home.time);
+        assert_eq!(home.station, Some(*b"  KRANJ "));
+        data.group([0x9422, 0x4400, 0, 0]); // Unusable broadcast date.
+        panel.receive_rds(f, data, quality);
+        assert!(!panel.home_rds(f).time);
+        data.group([0x9422, 0x4401, 0xdf82, 0x92c0]);
+        data.group([0x9422, 0x0400, 0, 0]);
+        panel.receive_rds(f, data, quality);
+        let home = panel.home_rds(f);
+        assert!(home.tp && !home.ta && home.time);
+        assert!(panel.home_rds(f + 100_000) == HomeRds::default());
+        panel.down(445, 139);
+        panel.up(445, 139, settings);
+        assert!(panel.screen == Screen::Audio && panel.screen.keeps_home_rds());
+        assert!(panel.home_rds(f).time);
+        panel.screen = Screen::Home;
+        panel.rds_quality = None;
+        let faded = panel.home_rds(f);
+        assert!(faded.time && !faded.present && !faded.stereo);
+        panel.down(600, 130);
+        panel.up(600, 130, settings);
+        assert_eq!(panel.screen, Screen::More);
+        assert!(!panel.screen.keeps_home_rds());
+        assert!(panel.home_rds(f) == HomeRds::default());
+        panel.screen = Screen::Home;
+        panel.receive_rds(f, data, quality);
+        panel.down(580, 66);
+        assert!(panel.up(580, 66, settings).is_some());
+        assert!(panel.home_rds(f) == HomeRds::default());
+    }
 
     #[test]
     fn lf_capacitor_readout_matches_nominal_bank_endpoints() {
@@ -3916,7 +4132,7 @@ mod tests {
                 };
                 let add = |panel: &mut Panel, text| {
                     let result = DecoderResult::received_message(32, kind, 0, &Message {
-                        text: String::try_from(text).unwrap(), audio_hz: 1500, snr_db: None,
+                        text: String::try_from(text).unwrap(), audio_hz: 1500, start_ms: None, snr_db: None,
                     });
                     panel.add_received_messages(result.history_text().unwrap());
                 };
@@ -4030,6 +4246,7 @@ mod tests {
         let message = Message {
             text: String::try_from("0123456789012345678901234567890123456789012").unwrap(),
             audio_hz: 1500,
+            start_ms: None,
             snr_db: Some(-17),
         };
         let result = DecoderResult::received_message(32, kind, 5759, &message);

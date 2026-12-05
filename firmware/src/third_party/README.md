@@ -1,6 +1,6 @@
 # Bundled non-MIT sources
 
-The combined Lionel program is distributed under GPL-3.0-or-later. Each component retains its upstream license and notices. [GPLv3 text](COPYING) · [Project licenses](../../../README.md#licenses)
+The combined Lionel program is distributed under GPL-3.0-or-later. Each component retains its upstream license and notices. [GPLv3 text](COPYING) · [Project licenses](../../../README.md#license-and-source-references)
 
 | Source | License | Origin and notices |
 | --- | --- | --- |

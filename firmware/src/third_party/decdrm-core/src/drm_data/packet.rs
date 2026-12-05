@@ -37,8 +37,11 @@ pub const OVERHEAD: usize = HEADER_LEN + CRC_LEN;
 pub const MIN_PACKET_LEN: usize = OVERHEAD + 1;
 /// Largest total packet length (the SDC packet length field has 8 bits).
 pub const MAX_PACKET_LEN: usize = OVERHEAD + 255;
-/// Data units longer than this are discarded by the demultiplexer (memory guard).
-pub const MAX_DATA_UNIT_LEN: usize = 4092;
+/// Bound one reassembled packet-mode unit, including a full MOT segment.
+/// EN 301 234 uses a 13-bit segment size and a two-byte segmentation header.
+/// EN 300 401 adds the group header (2), extension (2), segment field (2),
+/// user access (1 + at most 15) and CRC (2). Buffers grow only as packets arrive.
+pub const MAX_DATA_UNIT_LEN: usize = 0x1fff + 2 + 2 + 2 + 2 + 1 + 15 + 2;
 
 /// The one-byte packet header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -288,14 +291,14 @@ impl PacketDemux {
             ch.started = true;
         }
         if ch.started {
-            ch.buf.extend_from_slice(payload);
-            if ch.buf.len() > MAX_DATA_UNIT_LEN {
+            if payload.len() > MAX_DATA_UNIT_LEN - ch.buf.len() {
                 st.data_units_dropped += 1;
                 ch.started = false;
                 ch.ok = false;
                 ch.buf.clear();
                 return None;
             }
+            ch.buf.extend_from_slice(payload);
         }
         if !header.last {
             return None;

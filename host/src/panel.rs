@@ -554,7 +554,11 @@ fn render_ft8_screens(directory: &std::path::Path) -> Result<(), Box<dyn std::er
     let output = OutputSettingsBuilder::new().scale(1).build();
     let ft8_settings = Settings { mode: Mode::Usb, frequency: 3_573_000, ..Settings::default() };
     panel.decoder_cycle_percent = 52;
-    panel.last_slot_decodes = Some(6);
+    panel.last_slot = Some(astra918_firmware::lionel_decoder::SlotStats {
+        count: 6,
+        peak: 6,
+        offset_tenths: None,
+    });
     panel.add_received_messages(concat!(
         "17:14:15\tCQ K1ABC FN42\t-12 dB\n17:14:15\tG4ABC ON5ABC -11\t-8 dB\n17:14:15\tON5ABC G4ABC R-09\t-14 dB\n",
         "17:14:15\tCQ EA3ABC JN11\t-17 dB\n17:14:15\tCQ DX DL1ABC JO62\t+3 dB\n17:14:15\tDL1ABC K3ABC -06\t-2 dB\n",

@@ -117,36 +117,37 @@ def validate_uf2(data):
 
 def build_variant(environ):
     requested_drm = environ.get("LIONEL_DRM")
-    basic_requested = environ.get("LIONEL_BASIC_RECEIVER") == "1"
-    drm = requested_drm if requested_drm is not None else "off"
     drm_features = {"off": (), "receive": ("drm-sd",), "audio": ("drm-hf-audio",)}
-    if drm not in drm_features:
-        raise ValueError("LIONEL_DRM must be off, receive or audio")
+    if requested_drm is not None and requested_drm not in drm_features:
+        raise ValueError("LIONEL_DRM must be receive or audio (off is for basic bring-up only)")
     clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "150")
     if clock_mhz not in ("150", "180", "240", "252", "288"):
         raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
     js8_dictionary = bool(environ.get("LIONEL_JS8_SOURCE"))
-    basic = basic_requested and drm == "off" and not js8_dictionary
+    basic = (environ.get("LIONEL_BASIC_RECEIVER") == "1"
+             and requested_drm in (None, "off") and not js8_dictionary)
+    if requested_drm == "off" and not basic:
+        raise ValueError("The standard receiver includes DRM. Use LIONEL_BASIC_RECEIVER=1 for bring-up.")
+    drm = "off" if basic else requested_drm or "receive"
     codec2 = not basic
     if basic:
         directory = "lionel-basic"
-    elif drm == "off" and requested_drm is not None:
-        directory = "lionel-full"
-    elif drm != "off":
+    elif requested_drm is not None:
         directory = "drm-" + drm
     else:
         directory = ""
     if js8_dictionary:
-        directory = ("lionel" if drm == "off" else directory) + "-js8"
+        directory = (directory or "lionel") + "-js8"
     if clock_mhz != "150":
         directory = f"{directory or 'lionel'}-{clock_mhz}mhz"
     features = ["device", "board-lionel", *drm_features[drm]]
     if basic:
         features.append("basic-receiver")
-    elif drm == "off":
-        features.append("usb-drive")
     if codec2:
         features.append("freedv")
+    if environ.get("LIONEL_TOUCH_TRACE") == "1":
+        features.append("touch-trace")
+        directory = f"{directory or 'lionel'}-touch-trace"
     return directory, features, drm, clock_mhz, basic, codec2, js8_dictionary
 
 

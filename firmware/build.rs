@@ -179,6 +179,7 @@ fn main() {
             PathBuf::from(env::var_os("LIONEL_FDK_LIB_DIR").expect(
                 "set LIONEL_FDK_LIB_DIR to the target-specific build containing libfdk-aac.a",
             ));
+        println!("cargo:rerun-if-changed={}", lib.join("libfdk-aac.a").display());
         cc::Build::new()
             .file("src/lionel_drm_fdk.c")
             .include(source.join("libAACdec/include"))

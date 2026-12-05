@@ -48,7 +48,7 @@ impl<'a> Decoder<'a> {
         let mut seen = heapless::Vec::<(u16, [bool; 75]), 16>::new();
         let mut metrics = [0i16; 174];
         while !result.is_full() && !seen.is_full() && active() {
-            let Some(audio_hz) = self.monitor.next_js8_candidate(&mut metrics) else {
+            let Some((audio_hz, start_ms)) = self.monitor.next_js8_candidate(&mut metrics) else {
                 break;
             };
             let Some(frame) = crate::lionel_ldpc::decode(metrics, &CHECKS, frame) else {
@@ -69,10 +69,11 @@ impl<'a> Decoder<'a> {
             }
             let complete = self.assemble(audio_hz, slot, first, last, &text);
             if let Some(complete) = complete {
-                for part in split_message(&complete) {
+                for (i, part) in split_message(&complete).into_iter().enumerate() {
                     if result
                         .push(Message {
                             audio_hz,
+                            start_ms: (i == 0).then_some(start_ms),
                             snr_db: None,
                             text: part,
                         })
@@ -82,7 +83,7 @@ impl<'a> Decoder<'a> {
                     }
                 }
             } else {
-                let _ = result.push(Message { audio_hz, snr_db: None, text });
+                let _ = result.push(Message { audio_hz, start_ms: Some(start_ms), snr_db: None, text });
             }
         }
         result

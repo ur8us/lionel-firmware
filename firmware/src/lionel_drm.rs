@@ -210,7 +210,7 @@ pub mod receiver {
                     complete_msc_only: true,
                     quantized_msc: true,
                     msc_iterations: 0,
-                    metric: decdrm_embedded_core::fec::qam::MetricKind::Euclidean,
+                    metric: decdrm_embedded_core::rx::MSC_METRIC,
                     ..ReceiverConfig::default()
                 }),
                 config: None,
@@ -225,6 +225,7 @@ pub mod receiver {
     #[derive(Default)]
     pub struct Services {
         ensemble: Ensemble,
+        pending_clock: Option<decdrm_embedded_core::mux::sdc::TimeAndDate>,
         digital: DigitalStream,
         digital_only: bool,
         requested_service: Option<u8>,
@@ -293,11 +294,18 @@ pub mod receiver {
 
         pub fn update_sdc(&mut self, data: &[u8]) {
             self.digital.sdc = self.digital.sdc.saturating_add(1);
-            self.ensemble.update_sdc(data);
+            if self.ensemble.update_sdc(data).time {
+                self.pending_clock = self.ensemble.time().copied();
+            }
+        }
+
+        pub fn take_clock(&mut self) -> Option<decdrm_embedded_core::mux::sdc::TimeAndDate> {
+            self.pending_clock.take()
         }
 
         pub fn reset(&mut self) {
             self.ensemble.reset();
+            self.pending_clock = None;
             self.digital = DigitalStream::default();
             self.program = Program::default();
             self.journaline = None;
@@ -639,7 +647,7 @@ pub mod receiver {
             self.push_with_metrics(input, None, audio);
         }
 
-        /// The live receiver yields the optional MSC pass to pending capture work.
+        /// The live receiver skips extra MSC passes when the input queue needs service.
         pub fn allow_msc_refinement(&mut self, allowed: bool) {
             self.allow_refinement = allowed;
         }
@@ -655,7 +663,7 @@ pub mod receiver {
                 && self.services.ensemble.channel().is_some_and(|channel| {
                     matches!(channel.msc_mode, MscMode::Qam16Sm | MscMode::Qam64Sm)
                 });
-            self.rx.set_msc_iterations(usize::from(refine));
+            self.rx.set_msc_iterations(if refine { 2 } else { 0 });
             for event in self.rx.push_with_metrics(input, metrics) {
                 match event {
                     ReceiverEvent::Fac(fac) => {
@@ -1059,7 +1067,7 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
     target: &mut D, panel: &crate::lionel_ui::Panel, settings: &crate::lionel::Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    use crate::lionel_ui::{ACCENT, DIM, draw_menu_label};
+    use crate::lionel_ui::{ACCENT, DIM, NAVIGATION, draw_menu_label};
     use core::fmt::Write;
     use embedded_graphics::{
         mono_font::{MonoTextStyle, ascii::FONT_10X20},
@@ -1100,7 +1108,8 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
         };
         let Some(bounds) = bounds else { continue };
         bounds.into_styled(fill).draw(target)?;
-        draw_menu_label(target, label, bounds, if enabled { Rgb565::WHITE } else { DIM })?;
+        let color = if key == 0 { NAVIGATION } else if enabled { Rgb565::WHITE } else { DIM };
+        draw_menu_label(target, label, bounds, color)?;
         if portrait {
             crate::lionel_portrait::press_outline(target, panel, key, bounds)?;
         }
@@ -1117,7 +1126,7 @@ pub fn draw<
     settings: &crate::lionel::Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    use crate::lionel_ui::{ACCENT, Screen, draw_decoder_text};
+    use crate::lionel_ui::{ACCENT, NAVIGATION, Screen, draw_decoder_text};
     use core::fmt::Write;
     use embedded_graphics::{
         mono_font::{MonoTextStyle, ascii::{FONT_7X13, FONT_10X20}},
@@ -1130,13 +1139,14 @@ pub fn draw<
     let status = &panel.drm;
     let accent = MonoTextStyle::new(&FONT_10X20, Rgb565::new(18, 60, 24));
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
+    let navigation = MonoTextStyle::new(&FONT_10X20, NAVIGATION);
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
     let x = if portrait { 8 } else { 146 };
     let heading_y = if portrait { 31 } else { 25 };
 
     draw_playback_volume(target, panel, settings, portrait)?;
 
-    let button = |index: usize, label: &str, second: &str, highlight: bool, target: &mut D| {
+    let button = |index: usize, label: &str, second: &str, style: MonoTextStyle<'_, Rgb565>, target: &mut D| {
         let bounds = if portrait {
             portrait_option_bounds(index)
         } else {
@@ -1151,7 +1161,7 @@ pub fn draw<
         Text::new(
             label,
             Point::new(x + 7, y + line),
-            if highlight { accent } else { text },
+            style,
         )
         .draw(target)?;
         Text::new(second, Point::new(x + 7, y + line + 23), text).draw(target)
@@ -1341,7 +1351,7 @@ pub fn draw<
                     i,
                     label,
                     &description,
-                    status.selected == Some(service.id),
+                    if status.selected == Some(service.id) { accent } else { text },
                     target,
                 )?;
             }
@@ -1356,7 +1366,7 @@ pub fn draw<
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
             if !status.journaline_links.is_empty() {
                 for (i, (_, label)) in status.journaline_links.iter().enumerate() {
-                    button(i, label_prefix(label, 15), "", false, target)?;
+                    button(i, label_prefix(label, 15), "", text, target)?;
                 }
             } else if status.journaline_text.is_empty() {
                 draw_decoder_text(target, "Waiting for pages", x, heading_y + 33, 15, 2)?;
@@ -1388,9 +1398,9 @@ pub fn draw<
                     Rectangle::new(Point::new(471, y), Size::new(168, 56))
                         .into_styled(fill)
                         .draw(target)?;
-                    Text::new(name, Point::new(479, y + 32), text).draw(target)?;
+                    Text::new(name, Point::new(479, y + 32), navigation).draw(target)?;
                 } else if visible {
-                    button(index, name, "", false, target)?;
+                    button(index, name, "", navigation, target)?;
                 }
             }
         }

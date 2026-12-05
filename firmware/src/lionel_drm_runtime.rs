@@ -16,7 +16,7 @@ use core::{
 };
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 #[cfg(feature = "drm-hf-audio")]
-use embassy_sync::channel::Channel;
+use alloc::collections::VecDeque;
 use linked_list_allocator::Heap;
 use decdrm_embedded_core::{Cplx, fec::BitMetric};
 use astra918_firmware::lionel_drm_mode_e::{
@@ -44,17 +44,25 @@ pub(super) fn workspace_end(drm: bool) -> usize {
     critical_section::with(|cs| {
         let mut storage = HEAP.0.borrow_ref_mut(cs);
         if storage.sram_end == 0 { return end; }
-        let fast_start = end - (FAST_HEAP_BYTES - IQ_BYTES);
-        if drm {
-            if storage.fast.size() == 0 {
-                let bytes = storage.sram_end - fast_start;
-                // SAFETY: the exclusive workspace ends before this disjoint range.
-                unsafe { storage.fast.init(fast_start as *mut u8, bytes); }
-            }
-        } else if storage.fast.used() == 0 {
+        let extra = if drm && crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
+            // Mode E reads the completed cell bank in place in PSRAM. Lend
+            // some of the freed workspace to the audio codec for this session.
+            40 * 1024
+        } else {
+            0
+        };
+        let fast_start = end - (FAST_HEAP_BYTES - IQ_BYTES + extra);
+        // A queued audio unit can outlive a session. Keep its original heap
+        // boundaries until the last allocation in that heap has been freed.
+        if storage.fast.used() == 0 && (!drm || storage.fast.bottom().addr() != fast_start) {
             storage.fast = Heap::empty();
         }
-        if storage.fast.size() == 0 { storage.sram_end } else { fast_start }
+        if drm && storage.fast.size() == 0 {
+            let bytes = storage.sram_end - fast_start;
+            // SAFETY: the exclusive workspace ends before this disjoint range.
+            unsafe { storage.fast.init(fast_start as *mut u8, bytes); }
+        }
+        if storage.fast.size() == 0 { storage.sram_end } else { storage.fast.bottom().addr() }
     })
 }
 
@@ -86,10 +94,9 @@ unsafe impl GlobalAlloc for PsramHeap {
             let mode = crate::drm_capture();
             let has_receive_heap = !heap.receive_range.is_empty()
                 && embassy_rp::pac::SIO.cpuid().read() == 1;
-            // Mode B has spare decoder workspace. Use it before the
-            // shared SRAM heap so AAC state can stay closer to core 0.
-            let prefer_receive = has_receive_heap && mode == Some(crate::DecoderKind::DrmHf);
-            if prefer_receive && let Ok(ptr) = heap.receive.allocate_first_fit(layout) {
+            // Keep core 1 allocations in its session workspace first, leaving
+            // the independently owned fast heap available to the speaker codec.
+            if has_receive_heap && let Ok(ptr) = heap.receive.allocate_first_fit(layout) {
                 return ptr.as_ptr();
             }
             // Keep HF acquisition arrays and the Mode E bit order and
@@ -105,11 +112,6 @@ unsafe impl GlobalAlloc for PsramHeap {
             if matches!(mode, Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf))
                 && heap.fast.size() != 0 && layout.size() <= fast_limit
                 && let Ok(ptr) = heap.fast.allocate_first_fit(layout)
-            {
-                return ptr.as_ptr();
-            }
-            if has_receive_heap && !prefer_receive
-                && let Ok(ptr) = heap.receive.allocate_first_fit(layout)
             {
                 return ptr.as_ptr();
             }
@@ -309,7 +311,7 @@ fn archive_capture_ready() -> bool {
 pub fn archive_io_allowed() -> bool {
     let queues_ready = archive_capture_ready();
     #[cfg(feature = "drm-hf-audio")]
-    let queues_ready = queues_ready && background_redraw_ready() && UNITS.len() <= 8;
+    let queues_ready = queues_ready && background_redraw_ready() && UNITS.lock(|q| q.borrow().len()) <= 8;
     queues_ready
 }
 
@@ -348,6 +350,17 @@ pub fn with_capture(
 ) -> bool {
     let Some((ring, rest)) = memory.split_at_mut_checked(IQ_BYTES.div_ceil(8)) else { return false; };
     let Some(mut spill) = psram_vec::<MaybeUninit<u64>>(SPILL_BYTES.div_ceil(8)) else { return false; };
+    #[cfg(feature = "drm-hf-audio")]
+    let _audio_queue = {
+        let mode_e = command & crate::DECODER_MASK == crate::DecoderKind::DrmVhf as u32;
+        // Core 1 can deliver several seconds of compressed audio in a burst
+        // while catching up with a full symbol queue. The entries and their
+        // payloads live in PSRAM only for the active receiver session.
+        let slots = if mode_e { 192 } else { 32 };
+        let Some(backing) = psram_vec::<AccessUnit>(slots) else { return false; };
+        UNITS.lock(|queue| *queue.borrow_mut() = backing.into());
+        AudioQueueLease
+    };
     for (write, read) in [(&IQ.write, &IQ.read), (&IQ_SPILL.write, &IQ_SPILL.read),
         (&MODE_E_SYMBOLS.write, &MODE_E_SYMBOLS.read), (&MODE_E_SPILL.write, &MODE_E_SPILL.read)] {
         read.store(write.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -624,6 +637,8 @@ impl Drop for ModeESession<'_> {
     }
 }
 
+#[inline(never)]
+#[unsafe(link_section = ".data.drm_e_capture")]
 pub fn capture_mode_e(
     capture: &mut crate::capture::Capture,
     generation: u32,
@@ -688,6 +703,7 @@ pub fn capture_mode_e(
                 } else {
                     MODE_E_SPILL.publish(write);
                 }
+                cortex_m::asm::sev();
             } else {
                 accepted = false;
             }
@@ -721,12 +737,25 @@ static AUDIO_EPOCH: AtomicU32 = AtomicU32::new(0);
 pub struct AccessUnit {
     pub generation: u32,
     pub epoch: u32,
+    selected_service: u32,
     pub service: u8,
     config_len: usize,
     payload: Vec<u8>,
 }
 #[cfg(feature = "drm-hf-audio")]
-pub static UNITS: Channel<CriticalSectionRawMutex, AccessUnit, 32> = Channel::new();
+static UNITS: embassy_sync::blocking_mutex::Mutex<CriticalSectionRawMutex, RefCell<VecDeque<AccessUnit>>> =
+    embassy_sync::blocking_mutex::Mutex::new(RefCell::new(VecDeque::new()));
+
+#[cfg(feature = "drm-hf-audio")]
+struct AudioQueueLease;
+
+#[cfg(feature = "drm-hf-audio")]
+impl Drop for AudioQueueLease {
+    fn drop(&mut self) {
+        let old = UNITS.lock(|queue| core::mem::take(&mut *queue.borrow_mut()));
+        drop(old);
+    }
+}
 #[cfg(feature = "drm-hf-audio")]
 static AUDIO_QUEUE_DROPS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "drm-hf-audio")]
@@ -736,6 +765,7 @@ pub static LCD_TRANSFER: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, ()>
 fn queue_audio(
     command: u32,
     current: &AtomicU32,
+    selected_service: u32,
     service: u8,
     config: &[u8],
     data: &[u8],
@@ -760,18 +790,26 @@ fn queue_audio(
             let unit = AccessUnit {
                 generation: command,
                 epoch: AUDIO_EPOCH.load(Ordering::Acquire),
+                selected_service,
                 service,
                 config_len: config.len(),
                 payload,
             };
-            if UNITS.try_send(unit).is_ok() {
+            let mut unsent = Some(unit);
+            UNITS.lock(|q| {
+                let mut queue = q.borrow_mut();
+                if queue.len() < queue.capacity() {
+                    queue.push_back(unsent.take().unwrap());
+                }
+            });
+            if unsent.is_none() {
                 return;
             }
         }
         AUDIO_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(not(feature = "drm-hf-audio"))]
-    let _ = (command, current, service, config, data, crc);
+    let _ = (command, current, selected_service, service, config, data, crc);
 }
 
 fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mut [BitMetric]> {
@@ -804,6 +842,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
     let mut service = u32::MAX;
     let mut gaps = 0u32;
     let mut peak_decode_us = 0u64;
+    let mut previous_clock = None;
     #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
     let mut reception_log = Default::default();
     while command == current.load(Ordering::Acquire) {
@@ -834,6 +873,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", expected, index, gaps);
             drop(decoder);
             decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+            previous_clock = None;
             service = u32::MAX;
             previous = Status::default();
             AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -863,8 +903,11 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
         // catching up as soon as the internal queue grows or PSRAM spill is in use.
         decoder.allow_msc_refinement(IQ.pending() <= 32 && IQ_SPILL.pending() == 0);
         decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
-            queue_audio(command, current, id, &params.type9_bytes, data, crc);
+            queue_audio(command, current, request, id, &params.type9_bytes, data, crc);
         });
+        if let Some(clock) = decoder.services.take_clock() {
+            crate::offer_drm_clock(command, &mut previous_clock, clock, started.as_micros());
+        }
         #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
         crate::lionel_sd::drain(&mut decoder.services, command);
         peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
@@ -983,13 +1026,16 @@ mod playback {
     // decoded frame as well so the realtime task never waits for a resize.
     const PREBUFFER: usize = 14_400;
     const TARGET: usize = 18_000;
+    // The stereo USAC service can deliver variably expensive access units
+    // in the same 200 ms superframe. Keep additional decoded audio in PSRAM.
+    const USAC_PREBUFFER: usize = 28_800;
+    const USAC_TARGET: usize = 36_000;
     const MAX_MONO_FRAME: usize = 8192;
-    const CAPACITY: usize = TARGET + MAX_MONO_FRAME;
+
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Selection {
         generation: u32,
-        epoch: u32,
         service: u32,
         channel: AudioChannel,
     }
@@ -1005,7 +1051,6 @@ mod playback {
         }
         Some(Selection {
             generation,
-            epoch: AUDIO_EPOCH.load(Ordering::Acquire),
             service: SELECT.load(Ordering::Relaxed),
             channel: match CHANNEL.load(Ordering::Relaxed) {
                 1 => AudioChannel::Left,
@@ -1029,12 +1074,16 @@ mod playback {
     struct Pcm {
         selection: Option<Selection>,
         samples: VecDeque<i16>,
+        prebuffer: usize,
+        target: usize,
         playing: bool,
     }
 
     static PCM: Mutex<CriticalSectionRawMutex, RefCell<Pcm>> = Mutex::new(RefCell::new(Pcm {
         selection: None,
         samples: VecDeque::new(),
+        prebuffer: PREBUFFER,
+        target: TARGET,
         playing: false,
     }));
     static PCM_SENT: AtomicU32 = AtomicU32::new(0);
@@ -1042,13 +1091,13 @@ mod playback {
 
     pub fn background_redraw_ready() -> bool {
         // Keep refilling a low PCM queue whenever there are units ready.
-        UNITS.is_empty() || PCM.lock(|pcm| pcm.borrow().samples.len() >= 4_800)
+        UNITS.lock(|q| q.borrow().is_empty()) || PCM.lock(|pcm| pcm.borrow().samples.len() >= 4_800)
     }
 
     pub fn speaker_ready() -> bool {
         PCM.lock(|pcm| {
             let pcm = pcm.borrow();
-            pcm.samples.len() >= PREBUFFER
+            pcm.samples.len() >= pcm.prebuffer
                 && pcm.selection.zip(selection()).is_some_and(|(old, selected)| old.same_program(selected))
         })
     }
@@ -1056,36 +1105,38 @@ mod playback {
     /// The speaker's DMA bank clock is the only consumer of the PCM FIFO.
     /// A short RF gap can drain it, but the DAC continues clocking silence
     /// until a new prebuffer is ready.
-    pub fn fill_speaker(output: &mut [u32]) -> bool {
+    pub fn fill_speaker(output: &mut [u32]) -> usize {
         let want = selection();
         PCM.lock(|pcm| {
             let mut pcm = pcm.borrow_mut();
-            let minimum = if pcm.playing { output.len() } else { PREBUFFER };
             if !pcm.selection.zip(want).is_some_and(|(old, selected)| old.same_program(selected))
-                || pcm.samples.len() < minimum
+                || (!pcm.playing && pcm.samples.len() < pcm.prebuffer)
+                || pcm.samples.is_empty()
             {
-                if pcm.playing {
-                    PCM_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
-                }
+                if pcm.playing { PCM_UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
                 pcm.playing = false;
                 AUDIO_GENERATION.store(0, Ordering::Release);
-                return false;
+                return 0;
             }
-            for word in output.iter_mut() {
+            // Play the tail of a stream even when it ends inside a DMA bank.
+            let count = pcm.samples.len().min(output.len());
+            for word in &mut output[..count] {
                 let sample = u32::from(pcm.samples.pop_front().unwrap() as u16);
                 *word = sample | sample << 16;
             }
-            pcm.playing = true;
-            PCM_SENT.fetch_add(output.len() as u32, Ordering::Relaxed);
+            output[count..].fill(0);
+            pcm.playing = count == output.len();
+            if !pcm.playing { PCM_UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
+            PCM_SENT.fetch_add(count as u32, Ordering::Relaxed);
             AUDIO_GENERATION.store(want.unwrap().generation, Ordering::Release);
-            true
+            count
         })
     }
 
     #[embassy_executor::task]
     pub async fn audio_task() {
         let mut codec = None;
-        let mut config_key: Option<(u8, Vec<u8>)> = None;
+        let mut config_key: Option<(u32, u8, Vec<u8>)> = None;
         let mut active = None;
         let mut report_at = Instant::now() + Duration::from_secs(1);
         let mut decoded = 0u32;
@@ -1095,15 +1146,17 @@ mod playback {
         loop {
             let selected = selection();
             if active != selected {
-                if active.zip(selected).is_none_or(|(old, new): (Selection, Selection)| {
-                    old.generation != new.generation || old.epoch != new.epoch || old.service != new.service
-                }) {
-                    codec = None;
-                    config_key = None;
-                }
-                let same_program = active.zip(selected).is_some_and(|(old, new)| old.same_program(new));
+                codec = None;
+                config_key = None;
+                let capacity = if crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
+                    USAC_TARGET + MAX_MONO_FRAME
+                } else {
+                    TARGET + MAX_MONO_FRAME
+                };
                 let replacement = match (active, selected) {
-                    (None, Some(_)) => Some(VecDeque::with_capacity(CAPACITY)),
+                    (old, Some(new)) if old.is_none_or(|old: Selection|
+                        (old.generation ^ new.generation) & crate::DECODER_MASK != 0
+                    ) => Some(VecDeque::with_capacity(capacity)),
                     (Some(_), None) => Some(VecDeque::new()),
                     _ => None,
                 };
@@ -1111,11 +1164,8 @@ mod playback {
                 let old = PCM.lock(|pcm| {
                     let mut pcm = pcm.borrow_mut();
                     pcm.selection = active;
-                    if same_program {
-                        // Already decoded samples are safe to play during RF
-                        // reacquisition. Reset only the codec and its framing.
-                        return None;
-                    }
+                    pcm.prebuffer = PREBUFFER;
+                    pcm.target = TARGET;
                     pcm.playing = false;
                     AUDIO_GENERATION.store(0, Ordering::Release);
                     if let Some(samples) = replacement {
@@ -1132,11 +1182,14 @@ mod playback {
                 PCM_UNDERRUNS.store(0, Ordering::Relaxed);
             }
             let Some(selected) = selected else {
-                while UNITS.try_receive().is_ok() {}
+                while UNITS.lock(|q| q.borrow_mut().pop_front()).is_some() {}
                 Timer::after_millis(2).await;
                 continue;
             };
-            let pending = PCM.lock(|pcm| pcm.borrow().samples.len());
+            let (pending, target) = PCM.lock(|pcm| {
+                let pcm = pcm.borrow();
+                (pcm.samples.len(), pcm.target)
+            });
             let now = Instant::now();
             if now >= report_at {
                 defmt::info!(
@@ -1150,16 +1203,30 @@ mod playback {
             }
             // The LCD and codec run on the same executor. Finish an active
             // transfer before a synchronous FDK call can delay its commands.
-            if pending < TARGET && LCD_TRANSFER.try_lock().is_ok()
-                && let Ok(mut unit) = UNITS.try_receive()
+            if pending < target && LCD_TRANSFER.try_lock().is_ok()
+                && let Some(mut unit) = UNITS.lock(|q| q.borrow_mut().pop_front())
             {
-                if unit.generation == selected.generation && unit.epoch == selected.epoch
+                if unit.generation == selected.generation && unit.selected_service == selected.service
                     && (selected.service == u32::MAX || selected.service == u32::from(unit.service))
                 {
                     let (config, bytes) = unit.payload.split_at_mut(unit.config_len);
-                    if !config_key.as_ref().is_some_and(|(id, key)| *id == unit.service && key == config) {
-                        codec = Audio::new(config);
-                        config_key = Some((unit.service, config.to_vec()));
+                    // RF can reacquire while earlier valid audio is still queued.
+                    // Reset at the discontinuity in FIFO order.
+                    if !config_key.as_ref().is_some_and(|(epoch, id, key)| {
+                        *epoch == unit.epoch && *id == unit.service && key == config
+                    }) {
+                        codec = if crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
+                            let usac = config.first().is_some_and(|byte| byte >> 6 == 3);
+                            PCM.lock(|pcm| {
+                                let mut pcm = pcm.borrow_mut();
+                                pcm.prebuffer = if usac { USAC_PREBUFFER } else { PREBUFFER };
+                                pcm.target = if usac { USAC_TARGET } else { TARGET };
+                            });
+                            Audio::for_mode_e_speaker(config, selected.channel)
+                        } else {
+                            Audio::for_speaker(config, selected.channel)
+                        };
+                        config_key = Some((unit.epoch, unit.service, config.to_vec()));
                         defmt::info!("DRM audio service={} codec_ready={}", unit.service, codec.is_some());
                     }
                     if let Some(codec) = codec.as_mut() {
@@ -1232,6 +1299,7 @@ pub fn receive_mode_e(
     let mut peak_us = 0u32;
     let mut selected = u32::MAX;
     let mut capture_resets = 0u32;
+    let mut previous_clock = None;
     #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
     let mut reception_log = Default::default();
     let mut bins = [Cplx::new(0.0, 0.0); FFT_BINS];
@@ -1248,6 +1316,7 @@ pub fn receive_mode_e(
                 epoch = symbol.epoch;
                 decoder.reset();
                 services.reset();
+                previous_clock = None;
                 last_fac = None;
                 AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
                 capture_resets = capture_resets.saturating_add(1);
@@ -1265,6 +1334,9 @@ pub fn receive_mode_e(
             if let Some(block) = decoder.take_sdc() {
                 sdc = sdc.saturating_add(1);
                 services.update_sdc(&block.data);
+                if let Some(clock) = services.take_clock() {
+                    crate::offer_drm_clock(command, &mut previous_clock, clock, started.as_micros());
+                }
             }
             if let Some(block) = decoder.take_msc() {
                 msc = msc.saturating_add(1);
@@ -1278,7 +1350,7 @@ pub fn receive_mode_e(
                 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
                 services.archive_ready(crate::lionel_sd::ready(), archive_capture_ready(), psram_buffer);
                 services.push_mode_e(&block, |id, params, data, crc| {
-                    queue_audio(command, current, id, &params.type9_bytes, data, crc);
+                    queue_audio(command, current, request, id, &params.type9_bytes, data, crc);
                 });
                 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
                 crate::lionel_sd::drain(&mut services, command);

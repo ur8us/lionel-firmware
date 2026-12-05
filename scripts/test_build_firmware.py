@@ -18,16 +18,26 @@ def block(address, number=0, total=1):
 
 class Uf2Validation(unittest.TestCase):
     def test_basic_build_cannot_replace_the_full_receiver_artifact(self):
-        standard_dir, standard_features, *_ = build_variant({})
-        basic_dir, basic_features, *_ = build_variant({"LIONEL_BASIC_RECEIVER": "1"})
+        standard_dir, standard_features, standard_drm, *_ = build_variant({})
+        basic_dir, basic_features, basic_drm, *_ = build_variant({"LIONEL_BASIC_RECEIVER": "1"})
         self.assertEqual(standard_dir, "")
-        self.assertIn("usb-drive", standard_features)
+        self.assertEqual(standard_drm, "receive")
         self.assertIn("freedv", standard_features)
-        self.assertNotIn("drm-sd", standard_features)
+        self.assertIn("drm-sd", standard_features)
+        self.assertNotIn("drm-hf-audio", standard_features)
         self.assertNotIn("basic-receiver", standard_features)
         self.assertEqual(basic_dir, "lionel-basic")
+        self.assertEqual(basic_drm, "off")
         self.assertIn("basic-receiver", basic_features)
+        self.assertNotIn("drm-sd", basic_features)
         self.assertNotIn("freedv", basic_features)
+
+    def test_full_receiver_always_includes_drm(self):
+        with self.assertRaises(ValueError):
+            build_variant({"LIONEL_DRM": "off"})
+        directory, features, *_ = build_variant({"LIONEL_JS8_SOURCE": "/src/js8call"})
+        self.assertEqual(directory, "lionel-js8")
+        self.assertIn("drm-sd", features)
 
     def test_drm_builds_also_link_freedv(self):
         for drm, drm_feature in (("receive", "drm-sd"), ("audio", "drm-hf-audio")):

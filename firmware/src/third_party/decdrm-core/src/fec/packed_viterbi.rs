@@ -177,7 +177,62 @@ fn stable_prefix(
     Some(end)
 }
 
+/// Append a maximal zero-cost stretch. Only this loop needs fast instruction
+/// memory; the soft repair and fallback can execute from flash.
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_hardscan"))]
+fn append_hard_stretch(
+    costs: &[i16], masks: &[PunctureMask], state: &mut usize, out: &mut Vec<u8>,
+) -> (usize, usize) {
+    let mut reg = *state;
+    let mut input = 0;
+    let mut steps = 0;
+    let initial_length = out.len();
+    let sign = |value: i16| u8::from(value < 0);
+    for (&mask, slot) in masks.iter().zip(out.spare_capacity_mut()) {
+        let Some(values) = costs.get(input..) else { break; };
+        let predicted = super::conv::MOTHER_WORDS[reg << 1];
+        // The normal DRM puncturing patterns have one, two or three outputs.
+        // Leave irregular patterns and the last short slice to the same loop.
+        let (diff, length, ones) = match (mask, values) {
+            (1, [a, ..]) => ((predicted ^ sign(*a)) & 1, 1, 1),
+            (3, [a, b, ..]) => ((predicted ^ (sign(*a) | sign(*b) << 1)) & 3, 2, 3),
+            (5, [a, b, ..]) => ((predicted ^ (sign(*a) | sign(*b) << 2)) & 5, 2, 5),
+            (7, [a, b, c, ..]) => ((predicted ^ (sign(*a) | sign(*b) << 1 | sign(*c) << 2)) & 7, 3, 7),
+            (0 | 64..=255, _) => break,
+            _ => {
+                let parity = super::conv::punctured_parity(reg << 1, mask);
+                let length = usize::from(parity >> 8);
+                let Some(values) = values.get(..length) else { break; };
+                let hard = values.iter().rev().fold(0, |acc, &value| (acc << 1) | sign(value));
+                (hard ^ parity as u8, length, (1 << length) - 1)
+            }
+        };
+        if diff != 0 && diff != ones { break; }
+        let bit = u8::from(diff != 0);
+        slot.write(bit);
+        input += length;
+        steps += 1;
+        reg = ((reg << 1) | usize::from(bit)) & (NUM_STATES - 1);
+    }
+    // SAFETY: exactly these consecutive spare slots were initialized above.
+    unsafe { out.set_len(initial_length + steps); }
+    *state = reg;
+    (steps, input)
+}
+
 impl ViterbiDecoder {
+    /// All received signs agree with a single terminated codeword.
+    pub(crate) fn verify_packed(costs: &[i16], masks: &[PunctureMask], out: &mut Vec<u8>) -> bool {
+        let Some(data_len) = masks.len().checked_sub(CONSTRAINT_LENGTH - 1) else { return false; };
+        out.clear();
+        out.reserve_exact(masks.len());
+        let mut state = 0;
+        let (steps, consumed) = append_hard_stretch(costs, masks, &mut state, out);
+        if steps != masks.len() || consumed != costs.len() || state != 0 { return false; }
+        out.truncate(data_len);
+        true
+    }
+
     /// Decode bounded signed cost differences. Keep a short history until
     /// surviving paths fail to merge, then retain the undecided suffix.
     pub(crate) fn decode_packed_costs(
@@ -186,7 +241,93 @@ impl ViterbiDecoder {
         masks: &[PunctureMask],
         out: &mut Vec<u8>,
     ) -> Option<()> {
-        self.decode_packed_inner::<true>(costs.iter().copied(), masks, out)
+        if masks.len() >= 512 && self.decode_sparse_errors(costs, masks, out) {
+            return Some(());
+        }
+        self.decode_packed_inner::<true>(costs.iter().copied(), masks, out, None).map(|_| ())
+    }
+
+    /// Sliced, consistent stretches cost zero. At an inconsistent bit, find
+    /// the minimum soft cost in a local trellis with free boundary states.
+    /// Accept only when these independently optimal pieces join into a
+    /// terminated codeword. Their summed costs then attain a lower bound on
+    /// the full trellis. Otherwise the caller runs the ordinary full search.
+    #[cfg_attr(target_arch = "arm", inline(never))]
+    fn decode_sparse_errors(&mut self, costs: &[i16], masks: &[PunctureMask], out: &mut Vec<u8>) -> bool {
+        const BEFORE: usize = 24;
+        const AFTER: usize = 48;
+        let mut window = Vec::new();
+        let mut state = 0usize;
+        let mut pos = 0;
+        let mut input = 0;
+        let mut last_repair = 0;
+        let mut repaired_steps = 0;
+        out.clear();
+        out.reserve_exact(masks.len());
+        while pos < masks.len() {
+            let (steps, consumed) = append_hard_stretch(&costs[input..], &masks[pos..], &mut state, out);
+            input += consumed;
+            pos += steps;
+            if pos == masks.len() { break; }
+            if masks[pos] == 0 || masks[pos] >= 64 { return false; }
+            let start = pos.saturating_sub(BEFORE).max(last_repair);
+            let end = (pos + AFTER).min(masks.len());
+            repaired_steps += end - start;
+            if repaired_steps > masks.len() / 2 { return false; }
+            let count = |slice: &[PunctureMask]| slice.iter().map(|m| m.count_ones() as usize).sum::<usize>();
+            let first = input - count(&masks[start..pos]);
+            let next = input + count(&masks[pos..end]);
+            let Some(weights) = costs.get(first..next) else { return false; };
+            let state_at = |bits: &[u8]| {
+                bits[bits.len().saturating_sub(CONSTRAINT_LENGTH - 1)..].iter()
+                    .fold(0usize, |s, &bit| (s << 1) | usize::from(bit))
+            };
+            // Try a smaller, free-boundary trellis around the disagreement.
+            // Matching the already verified prefix and a zero-cost suffix
+            // proves the candidate also attains the full window's lower bound.
+            let left = pos.saturating_sub(10).max(start);
+            let right = (pos + 14).min(end);
+            let central_first = input - count(&masks[left..pos]);
+            let central_end = input + count(&masks[pos..right]);
+            if (left, right) != (start, end) {
+                let initial = self.decode_packed_inner::<true>(
+                    costs[central_first..central_end].iter().copied(), &masks[left..right],
+                    &mut window, Some((left == 0, right == masks.len())));
+                if initial == Some(state_at(&out[..left])) {
+                    let mut tail_state = window.iter().rev().take(CONSTRAINT_LENGTH - 1)
+                        .enumerate().fold(0, |s, (i, &b)| s | (usize::from(b) << i));
+                    if window.len() < CONSTRAINT_LENGTH - 1 {
+                        tail_state |= (initial.unwrap_or(0) << window.len()) & (NUM_STATES - 1);
+                    }
+                    window.reserve(end - right);
+                    let (steps, consumed) = append_hard_stretch(
+                        &costs[central_end..next], &masks[right..end], &mut tail_state, &mut window);
+                    if steps == end - right && consumed == next - central_end
+                        && (end != masks.len() || tail_state == 0)
+                    {
+                        out.truncate(left);
+                        out.extend_from_slice(&window);
+                        state = tail_state;
+                        input = next;
+                        pos = end;
+                        last_repair = end;
+                        continue;
+                    }
+                }
+            }
+            let initial = self.decode_packed_inner::<true>(weights.iter().copied(),
+                &masks[start..end], &mut window, Some((start == 0, end == masks.len())));
+            if initial != Some(state_at(&out[..start])) { return false; }
+            out.truncate(start);
+            out.extend_from_slice(&window);
+            state = state_at(out);
+            input = next;
+            pos = end;
+            last_repair = end;
+        }
+        if state != 0 || input != costs.len() { return false; }
+        out.truncate(masks.len() - (CONSTRAINT_LENGTH - 1));
+        true
     }
 
     /// Scale each level's finite soft differences to the packed trellis range.
@@ -246,18 +387,22 @@ impl ViterbiDecoder {
         mut coded: impl Iterator<Item = i16>,
         masks: &[PunctureMask],
         out: &mut Vec<u8>,
-    ) -> Option<()> {
-        let mut initial = [COST_START; NUM_STATES];
+        // Local searches can begin and end in any state except at the
+        // physical start or end of the transmitted codeword.
+        repair: Option<(bool, bool)>,
+    ) -> Option<usize> {
+        let start_cost = if repair.is_some_and(|(first, _)| !first) { 0 } else { COST_START };
+        let mut initial = [start_cost; NUM_STATES];
         initial[0] = 0;
         let mut a = States { scalar: initial };
         let mut b = States { packed: [0; PAIRS] };
         let (mut old, mut next) = (&mut a, &mut b);
         let mut history = [0; HISTORY];
-        let size = masks.len().checked_sub(CONSTRAINT_LENGTH - 1)?;
+        let size = if repair.is_some() { masks.len() } else { masks.len().checked_sub(CONSTRAINT_LENGTH - 1)? };
         let mut emitted = 0;
         let mut processed = 0;
         let mut next_prefix = TRACEBACK + CHUNK;
-        let mut long_history = !WINDOW;
+        let mut long_history = !WINDOW || repair.is_some();
         out.clear();
         out.resize(size, 0);
         self.decisions.clear();
@@ -358,7 +503,10 @@ impl ViterbiDecoder {
             return None;
         }
 
-        let mut state = 0usize;
+        let mut state = if repair.is_some_and(|(_, last)| !last) {
+            // The final swap makes old the initialized survivor costs.
+            unsafe { &old.scalar }.iter().enumerate().min_by_key(|(_, value)| *value)?.0
+        } else { 0 };
         if long_history {
             for (offset, &decision) in self.decisions.iter().enumerate().rev() {
                 let step = emitted + offset;
@@ -376,7 +524,7 @@ impl ViterbiDecoder {
                 state = parent(&history, step, state);
             }
         }
-        Some(())
+        Some(state)
     }
 }
 
@@ -387,6 +535,35 @@ mod tests {
         conv,
         puncture::{PunctureSpec, TailRule, mask_table},
     };
+
+    #[test]
+    fn packed_codeword_check_matches_scalar_for_errors_and_termination() {
+        let data: Vec<_> = (0..83u32).map(|i| (i.wrapping_mul(2654435761) >> 31) as u8).collect();
+        let masks: Vec<_> = (0..data.len() + CONSTRAINT_LENGTH - 1)
+            .map(|i| [1, 3, 5, 7, 15, 23, 63][i % 7]).collect();
+        let mut encoded = Vec::new();
+        conv::encode(&data, &masks, &mut encoded);
+        let mut costs: Vec<_> = encoded.iter().map(|&bit| if bit == 0 { 1 } else { -1 }).collect();
+        let mut scalar = Vec::new();
+        let mut packed = Vec::new();
+        let mut check = |costs: &[i16]| {
+            let expected = ViterbiDecoder::verify_bits(
+                costs.iter().map(|&v| u8::from(v < 0)), &masks, &mut scalar);
+            let accepted = ViterbiDecoder::verify_packed(costs, &masks, &mut packed);
+            assert_eq!(accepted, expected);
+            if accepted { assert_eq!(packed, scalar); }
+            accepted
+        };
+        assert!(check(&costs));
+        for n in 0..costs.len() {
+            costs[n] *= -1;
+            check(&costs);
+            costs[n] *= -1;
+        }
+        assert!(!check(&costs[1..]));
+        costs.push(1);
+        assert!(!check(&costs));
+    }
 
     #[test]
     fn parent_bitsets_match_individual_traceback() {
@@ -411,6 +588,71 @@ mod tests {
             }
             assert_eq!(parent_set(active, decision), expected);
         }
+    }
+
+    #[test]
+    fn short_repairs_recover_the_reference_bits_near_changes_and_termination() {
+        let data: Vec<_> = (0..640u32).map(|i| (i.wrapping_mul(2654435761) >> 31) as u8).collect();
+        let masks: Vec<_> = (0..data.len() + CONSTRAINT_LENGTH - 1).map(|i| {
+            if i < 160 { [3, 5][i % 2] } else { [7, 3, 1][i % 3] }
+        }).collect();
+        let mut encoded = Vec::new();
+        conv::encode(&data, &masks, &mut encoded);
+        let clean: Vec<i16> = encoded.iter().map(|&bit| if bit == 0 { 125 } else { -125 }).collect();
+        for positions in [[0, 2, 4], [150, 159, 161], [265, 300, 305], [627, 638, 644]] {
+            let mut weights = clean.clone();
+            for step in positions {
+                let first = masks[..step].iter().map(|m| m.count_ones() as usize).sum::<usize>();
+                weights[first] = -weights[first].signum();
+            }
+            let mut decoder = ViterbiDecoder::new();
+            let mut reference = Vec::new();
+            decoder.decode_packed_inner::<false>(weights.iter().copied(), &masks, &mut reference, None).unwrap();
+            assert_eq!(reference, data);
+            let mut result = Vec::new();
+            decoder.decode_packed_costs(&weights, &masks, &mut result).unwrap();
+            assert_eq!(result, reference);
+        }
+    }
+
+    #[test]
+    fn sparse_repairs_attain_the_full_trellis_cost_at_block_edges_and_tail() {
+        let data: Vec<u8> = (0..1000u32)
+            .map(|n| (n.wrapping_mul(2654435761) >> 31) as u8).collect();
+        let masks: Vec<_> = (0..data.len() + CONSTRAINT_LENGTH - 1)
+            .map(|step| [1, 3, 5, 15][step % 4]).collect();
+        let mut encoded = Vec::new();
+        conv::encode(&data, &masks, &mut encoded);
+        let mut repaired = 0;
+        for offset in [0, 1, 23, 24, 47, 48, 101, 380, 999, encoded.len() - 3] {
+            for gap in [1, 6, 70] {
+                let mut weights: Vec<_> = encoded.iter().enumerate().map(|(i, &bit)| {
+                    let cost = 11 + (i % 49) as i16;
+                    if bit == 0 { cost } else { -cost }
+                }).collect();
+                for index in [offset, (offset + gap) % encoded.len()] {
+                    weights[index] = -weights[index].signum() * 3;
+                }
+                let score = |bits: &[u8]| {
+                    let mut code = Vec::new();
+                    conv::encode(bits, &masks, &mut code);
+                    weights.iter().zip(code).filter(|(w,b)| u8::from(**w < 0) != *b)
+                        .map(|(w,_)| i32::from(*w).abs()).sum::<i32>()
+                };
+                let mut decoder = ViterbiDecoder::new();
+                let mut reference = Vec::new();
+                decoder.decode_packed_inner::<false>(weights.iter().copied(), &masks,
+                    &mut reference, None).unwrap();
+                let mut result = Vec::new();
+                if decoder.decode_sparse_errors(&weights, &masks, &mut result) {
+                    repaired += 1;
+                    assert_eq!(score(&result), score(&reference));
+                }
+                decoder.decode_packed_costs(&weights, &masks, &mut result).unwrap();
+                assert_eq!(score(&result), score(&reference));
+            }
+        }
+        assert!(repaired > 0);
     }
 
     #[test]
@@ -455,7 +697,7 @@ mod tests {
                 let mut exact = Vec::new();
                 let mut window = Vec::new();
                 let mut decoder = ViterbiDecoder::new();
-                decoder.decode_packed_inner::<false>(costs.iter().copied(), &masks, &mut exact).unwrap();
+                decoder.decode_packed_inner::<false>(costs.iter().copied(), &masks, &mut exact, None).unwrap();
                 decoder.decode_packed_costs(&costs, &masks, &mut window).unwrap();
                 assert_eq!(window, exact, "code rate {rate}");
                 switched_after_prefix |= (1..masks.len()).contains(&decoder.decisions.len());

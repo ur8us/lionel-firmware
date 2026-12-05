@@ -119,7 +119,8 @@ impl SymbolFft {
     }
 }
 
-#[inline]
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_fft"))]
+#[cfg_attr(not(target_arch = "arm"), inline)]
 fn rotate3(rows: &mut [Row], width: usize, k: usize, [w1, w2]: [Cplx; 2]) {
     let [second, third] = rows.get_disjoint_mut([k + width, k + 2 * width]).unwrap();
     for (b, c) in second.iter_mut().zip(third) {
@@ -128,7 +129,8 @@ fn rotate3(rows: &mut [Row], width: usize, k: usize, [w1, w2]: [Cplx; 2]) {
     }
 }
 
-#[inline]
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_fft"))]
+#[cfg_attr(not(target_arch = "arm"), inline)]
 fn radix3_row(first: &mut Row, second: &mut Row, third: &mut Row) {
     for ((a, b), c) in first.iter_mut().zip(second).zip(third) {
         (*a, *b, *c) = radix3(*a, *b, *c);

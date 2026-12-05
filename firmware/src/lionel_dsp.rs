@@ -319,6 +319,23 @@ impl ReceiveDsp {
         frame
     }
 
+    pub fn reset_cw_monitor(&mut self) {
+        self.sideband.reset_history();
+    }
+
+    /// Translate signed I/Q to the visual decoder's audio scale before selecting
+    /// its positive 0..3 kHz band. At 12 ksps the existing Fs/4 tap fits exactly.
+    pub fn process_cw_visual(&mut self, i: i16, q: i16) -> AudioFrame {
+        let ActiveDsp::Cw(cw) = &self.active else { return self.process(i, q) };
+        let (sin, cos) = cw.oscillator();
+        let (di, dq) = (f32::from(i), f32::from(q));
+        self.sideband.push_iq(di * cos - dq * sin, di * sin + dq * cos);
+        let monitor = self.sideband.ft_audio(false);
+        let mut frame = self.process(i, q);
+        frame.speaker = Some((f32::from(monitor) * self.gate_gain) as i16);
+        frame
+    }
+
     /// ALS162 needs the sub-audible phase modulation before the NFM voice
     /// path removes discriminator DC.
     pub fn process_nfm_discriminator(&mut self, i: i16, q: i16) -> AudioFrame {
@@ -1010,13 +1027,18 @@ impl Cw {
         })
     }
 
+    fn oscillator(&self) -> (f32, f32) {
+        let index = (self.phase >> 22) as usize;
+        let sin = f32::from(crate::dsp_tables::SINE[index]) / 32768.0;
+        let cos = f32::from(crate::dsp_tables::SINE[(index + 256) & 1023]) / 32768.0;
+        (sin, cos)
+    }
+
     pub fn process(&mut self, i: i16, q: i16) -> f32 {
         self.i.push(f32::from(i) / 32768.0);
         self.q.push(f32::from(q) / 32768.0);
-        let index = (self.phase >> 22) as usize;
+        let (sin, cos) = self.oscillator();
         self.phase = self.phase.wrapping_add(self.increment);
-        let sin = f32::from(crate::dsp_tables::SINE[index]) / 32768.0;
-        let cos = f32::from(crate::dsp_tables::SINE[(index + 256) & 1023]) / 32768.0;
         self.i.output() * cos - self.q.output() * sin
     }
 }
@@ -1024,6 +1046,51 @@ impl Cw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cw_visual_speaker_follows_display_pitch_and_rejects_mirrored_tones() {
+        use crate::lionel::{Mode, Settings};
+        // Audio frequencies after adding the user's CW pitch to signed I/Q.
+        let tones = [75, 1200, 2925, -450, 3375];
+        for pitch in [500, 900] {
+            let settings = Settings { mode: Mode::Cw, cw_pitch: pitch, ..Settings::default() };
+            let mut monitor = ReceiveDsp::new(&settings).unwrap();
+            let mut normal = ReceiveDsp::new(&settings).unwrap();
+            let mut power = [(0.0, 0.0); 5];
+            let mut narrow_peak = 0;
+            for n in 0..3600 {
+                let t = core::f64::consts::TAU * f64::from(n) / 12000.0;
+                let (mut i, mut q) = (0.0, 0.0);
+                for hz in tones {
+                    let phase = f64::from(hz - i32::from(pitch)) * t;
+                    i += 2500.0 * phase.cos();
+                    q += 2500.0 * phase.sin();
+                }
+                let (i, q) = (i as i16, q as i16);
+                let frame = monitor.process_cw_visual(i, q);
+                let filtered = normal.process(i, q);
+                assert_eq!(frame.usb, filtered.usb);
+                if n >= 1200 {
+                    narrow_peak = narrow_peak.max(filtered.speaker.unwrap().unsigned_abs());
+                    for (hz, (re, im)) in tones.iter().zip(&mut power) {
+                        let phase = f64::from(*hz) * t;
+                        let sample = f64::from(frame.speaker.unwrap());
+                        *re += sample * phase.cos();
+                        *im += sample * phase.sin();
+                    }
+                }
+            }
+            for (hz, (re, im)) in tones.into_iter().zip(power) {
+                let amplitude = re.hypot(im) / 1200.0;
+                if (0..3000).contains(&hz) {
+                    assert!((2400.0..2600.0).contains(&amplitude), "{pitch} {hz} {amplitude}");
+                } else {
+                    assert!(amplitude < 15.0, "{pitch} {hz} {amplitude}");
+                }
+            }
+            assert!(narrow_peak < 100);
+        }
+    }
 
     #[test]
     fn ft_tap_passes_both_edges_without_changing_listening_audio() {

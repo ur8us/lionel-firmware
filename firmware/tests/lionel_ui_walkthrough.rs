@@ -846,6 +846,41 @@ fn rds_af_tap_keeps_its_frequency_when_the_station_snapshot_changes() {
 }
 
 #[test]
+fn autoset_toggles_and_persists_in_every_orientation() {
+    use astra918_firmware::{
+        lionel::{Edit, Settings},
+        lionel_persistence::{decode, record},
+        lionel_touch::{Contact, Point, Tracker},
+        persistence::commit_page,
+    };
+    let settings = Settings::default();
+    assert!(settings.clock_autoset);
+    for (orientation, autoset, back) in [
+        (0, (60, 42), (60, 130)), (1, (93, 86), (34, 86)),
+        (2, (579, 129), (579, 41)), (3, (546, 85), (605, 85)),
+    ] {
+        let mut panel = Panel::default();
+        panel.screen = Screen::Time;
+        panel.orientation = orientation;
+        let mut tracker = Tracker::default();
+        let click = |tracker: &mut Tracker, panel: &mut Panel, (x, y), state| {
+            let at = Point { x, y };
+            assert!(tracker.update(panel, Contact::Pressed(at), state).is_none());
+            tracker.update(panel, Contact::Lifted(at), state)
+        };
+        let disabled = click(&mut tracker, &mut panel, autoset, settings).unwrap();
+        assert!(!disabled.clock_autoset);
+        assert!(panel.take_time_action().is_none());
+        let rebased = Edit { base: settings, next: disabled, relative_frequency: false }.rebase(settings);
+        let page = record(rebased, 3);
+        assert_eq!(decode(&page, &commit_page(&page)), Some((disabled, 3)));
+        assert!(click(&mut tracker, &mut panel, autoset, disabled).unwrap().clock_autoset);
+        assert!(click(&mut tracker, &mut panel, back, disabled).is_none());
+        assert_eq!(panel.screen, Screen::Settings);
+    }
+}
+
+#[test]
 fn mt63_settings_persist_and_band_picker_keeps_the_antenna() {
     use astra918_firmware::{lionel_decoder::DecoderKind, lionel_persistence, persistence};
     let mut panel = Panel::default();
@@ -897,22 +932,22 @@ fn timed_decoder_headers_show_the_slot_count_in_both_orientations() {
             panel.orientation = orientation;
             frame.set_orientation(orientation);
             panel.clear_received_messages();
-            panel.last_slot_decodes = None;
+            panel.last_slot = None;
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             let pending = frame.pixels().to_vec();
-            panel.last_slot_decodes = Some(0);
+            panel.last_slot = Some(Default::default());
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             assert_ne!(frame.pixels().as_slice(), pending.as_slice(), "first empty search, {kind:?}, orientation {orientation}");
             if kind == DecoderKind::Ft8 {
-                panel.last_slot_decodes = Some(45);
+                panel.last_slot = Some(astra918_firmware::lionel_decoder::SlotStats { count: 45, peak: 48, offset_tenths: Some(32) });
                 draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
                 assert_eq!(frame.pixels().as_slice(), pending.as_slice(), "empty FT8 list, orientation {orientation}");
                 panel.add_received_messages("22:01:00\tCQ K1ABC FN42\t-14 dB");
             }
-            panel.last_slot_decodes = Some(0);
+            panel.last_slot = Some(Default::default());
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             let zero = frame.pixels().to_vec();
-            panel.last_slot_decodes = Some(45);
+            panel.last_slot = Some(astra918_firmware::lionel_decoder::SlotStats { count: 45, peak: 48, offset_tenths: Some(32) });
             draw(&mut frame, &panel, &Receiver::default().applied()).unwrap();
             assert_ne!(frame.pixels().as_slice(), zero.as_slice(), "{kind:?} orientation {orientation}");
         }

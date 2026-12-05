@@ -156,10 +156,14 @@ impl Sideband {
         }
     }
 
-    pub(crate) fn configure(&mut self, mode: Mode, low: u16, high: u16) {
+    pub(crate) fn reset_history(&mut self) {
         self.history.fill((0., 0.));
         self.head = 0;
         self.phase = false;
+    }
+
+    pub(crate) fn configure(&mut self, mode: Mode, low: u16, high: u16) {
+        self.reset_history();
         let width = f32::from(high - low);
         let center = f32::from(high + low) / 2.;
         let sign = if mode == Mode::Usb { 1. } else { -1. };
@@ -171,19 +175,23 @@ impl Sideband {
         }
     }
 
+    #[inline]
+    pub(crate) fn push_iq(&mut self, di: f32, dq: f32) {
+        self.history[self.head] = (di, dq);
+        self.history[self.head + SSB_TAPS] = (di, dq);
+        self.head = (self.head + 1) % SSB_TAPS;
+    }
+
     #[inline(never)]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.rx_dsp"))]
     pub(crate) fn process(&mut self, di: f32, dq: f32) -> Option<f32> {
-        self.history[self.head] = (di, dq);
-        self.history[self.head + SSB_TAPS] = (di, dq);
-        let newest = self.head;
-        self.head = (self.head + 1) % SSB_TAPS;
+        self.push_iq(di, dq);
         self.phase = !self.phase;
         if self.phase {
             return None;
         }
         let mut value = 0.;
-        let history = &self.history[newest + 1..newest + 1 + SSB_TAPS];
+        let history = &self.history[self.head..self.head + SSB_TAPS];
         for ((&(re, im), &(i1, q1)), &(i2, q2)) in self.coeff[..SSB_TAPS / 2]
             .iter()
             .zip(history.iter().rev())

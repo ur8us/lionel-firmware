@@ -8,6 +8,11 @@ pub(crate) const FFT: usize = 512;
 const SYMBOL_SAMPLES: usize = FFT / 2;
 const HOP: usize = SYMBOL_SAMPLES / 4;
 pub(crate) const RATE: f32 = 375.0;
+// Both 375 Hz spectrograms use this hop and the same decimation FIR.
+pub(crate) fn row_start_ms(row: usize) -> i16 {
+    ((row as i32 * (HOP as i32 * 32) - 128) / 12) as i16
+}
+
 const BINS: usize = 301;
 const ROWS: usize = 680;
 const POLY: [u32; 2] = [0xf2d05351, 0xe4613c47];
@@ -538,6 +543,7 @@ impl<'a> Decoder<'a> {
             1500.0 + (candidate.bin as f32 - (BINS / 2) as f32 + 3.0) * RATE / FFT as f32;
         Some(Message {
             audio_hz: (audio_hz + 0.5) as u16,
+            start_ms: Some(row_start_ms(candidate.row)),
             snr_db: self.estimate_snr(candidate, payload),
             text,
         })
@@ -808,6 +814,7 @@ mod tests {
                 assert!(
                     messages.iter().any(|m| {
                         m.text == "K1ABC FN42 33DBM" && m.audio_hz.abs_diff(1477) <= 1
+                            && m.start_ms.unwrap().abs_diff(1893) <= 171
                             && m.snr_db.is_some_and(|snr| (-17..=-7).contains(&snr))
                     }),
                     "{messages:?}"

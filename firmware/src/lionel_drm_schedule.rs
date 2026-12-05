@@ -12,7 +12,7 @@ use embedded_graphics::{
     text::Text,
 };
 
-use crate::lionel_ui::{ACCENT, DIM, Panel};
+use crate::lionel_ui::{ACCENT, DIM, NAVIGATION, Panel};
 
 pub const ROWS: usize = 4;
 
@@ -403,18 +403,18 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         Text::new("No favorites yet", p, small).draw(target)?;
         Text::new("Use + FAV in DRM", p + Point::new(0, 16), small).draw(target)?;
     }
-    for (key, label, ready) in [
-        (5, band.label(), true),
-        (6, "Prev", page > 0),
-        (7, "Next", page + 1 < pages),
-        (8, if favorites { "LIST" } else { "FAV" }, true),
+    for (key, label, color) in [
+        (5, band.label(), Rgb565::WHITE),
+        (6, "Prev", if page > 0 { NAVIGATION } else { DIM }),
+        (7, "Next", if page + 1 < pages { NAVIGATION } else { DIM }),
+        (8, if favorites { "LIST" } else { "FAV" }, Rgb565::WHITE),
     ] {
         if key == 5 && favorites { continue; }
         let rect = bounds(portrait, key).unwrap();
         rect.into_styled(fill).draw(target)?;
         let (font, width) = if key == 8 && portrait { (&FONT_7X13, 7) } else { (&FONT_10X20, 10) };
         let center = rect.center() + Point::new(-(label.len() as i32 * width / 2), 4);
-        let style = MonoTextStyle::new(font, if ready { Rgb565::WHITE } else { DIM });
+        let style = MonoTextStyle::new(font, color);
         Text::new(label, center, style).draw(target)?;
         if portrait {
             crate::lionel_portrait::press_outline(target, panel, key, rect)?;
@@ -470,11 +470,15 @@ pub(crate) fn draw_scan<D: DrawTarget<Color = Rgb565>>(
         if portrait { crate::lionel_portrait::press_outline(target, panel, i as u8 + 1, rect)?; }
     }
     let available = matches!(panel.drm_scan_state, ScanState::Complete { .. } | ScanState::Failed);
-    for (key, label, enabled) in [(5, "Scan", available), (6, "Prev", page > 0), (7, "Next", page + 1 < pages)] {
+    for (key, label, color) in [
+        (5, "Scan", if available { Rgb565::WHITE } else { DIM }),
+        (6, "Prev", if page > 0 { NAVIGATION } else { DIM }),
+        (7, "Next", if page + 1 < pages { NAVIGATION } else { DIM }),
+    ] {
         let rect = bounds(portrait, key).unwrap();
         rect.into_styled(fill).draw(target)?;
         Text::new(label, rect.center() + Point::new(-(label.len() as i32 * 5), 4),
-            MonoTextStyle::new(&FONT_10X20, if enabled { Rgb565::WHITE } else { DIM })).draw(target)?;
+            MonoTextStyle::new(&FONT_10X20, color)).draw(target)?;
         if portrait { crate::lionel_portrait::press_outline(target, panel, key, rect)?; }
     }
     Ok(())

@@ -36,9 +36,9 @@ pub(crate) fn af_key(portrait: bool, point: Point) -> Option<u8> {
         .find(|&key| af_bounds(portrait, key).unwrap().contains(point))
 }
 
-pub(crate) fn rds_more_label(page: u8, count: u8) -> String<12> {
+pub(crate) fn rds_more_label(page: u8, count: u8) -> String<14> {
     let mut text = String::new();
-    let _ = write!(text, "MORE {}/{}", page.saturating_add(1), count);
+    let _ = write!(text, "MORE... {}/{}", page.saturating_add(1), count);
     text
 }
 
@@ -117,6 +117,38 @@ fn draw_rds_text<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+/// Render the RDS character repertoire at the height of the dial's Hz digits.
+pub(crate) fn draw_station_name<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D, bytes: [u8; 8], portrait: bool,
+) -> Result<(), D::Error> {
+    struct Enlarged<'a, D> { inner: &'a mut D, origin: Point, scale: i32 }
+    impl<D> OriginDimensions for Enlarged<'_, D> {
+        fn size(&self) -> Size { Size::new(80, 20) }
+    }
+    impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Enlarged<'_, D> {
+        type Color = Rgb565;
+        type Error = D::Error;
+        fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), D::Error> {
+            for Pixel(p, _) in pixels {
+                let left = p.x * self.scale / 2;
+                let top = p.y * self.scale / 2;
+                self.inner.fill_solid(&Rectangle::new(self.origin + Point::new(left, top),
+                    Size::new(((p.x+1)*self.scale/2-left) as u32, ((p.y+1)*self.scale/2-top) as u32)),
+                    ACCENT)?;
+            }
+            Ok(())
+        }
+    }
+    let text: String<32> = bytes.into_iter().map(|b| match b {
+        0..=31 => ' ', _ => crate::lionel_rds::decode_character(b),
+    }).collect();
+    let name = text.trim();
+    let scale = if portrait { 3 } else { 5 };
+    let x = if portrait { (172 - name.chars().count() as i32 * 15) / 2 } else { 4 };
+    let origin = Point::new(x, if portrait { 60 } else { 0 });
+    draw_rds_text(&mut Enlarged { inner: target, origin, scale }, name, 0, 15, 8, 1)
+}
+
 pub(crate) fn draw_rds_details<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, panel: &Panel, settings: &Settings, portrait: bool,
 ) -> Result<(), D::Error> {
@@ -182,7 +214,7 @@ pub(crate) fn draw_rds_details<D: DrawTarget<Color = Rgb565>>(
     if panel.decoder_page_count > 1 {
         let bounds = rds_more_bounds(portrait);
         target.fill_solid(&bounds, BUTTON)?;
-        draw_menu_label(target, &rds_more_label(panel.decoder_page, panel.decoder_page_count), bounds, Rgb565::WHITE)?;
+        draw_menu_label(target, &rds_more_label(panel.decoder_page, panel.decoder_page_count), bounds, crate::lionel_ui::NAVIGATION)?;
         if portrait {
             crate::lionel_portrait::press_outline(target, panel, 6, bounds)?;
         }
@@ -260,7 +292,7 @@ pub(crate) fn draw_spectrum<D: DrawTarget<Color = Rgb565>>(
             Text::with_alignment(label, bounds.center() + Point::new(0, 5),
                 MonoTextStyle::new(&FONT_10X20, color), Alignment::Center).draw(target)?;
         } else {
-            draw_menu_label(target, label, bounds, color)?;
+            draw_menu_label(target, label, bounds, crate::lionel_ui::NAVIGATION)?;
         }
     }
     let mode = if audio { "AUDIO" } else if view.scanning() { "SWEEP" } else { "LIVE" };
