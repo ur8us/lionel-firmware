@@ -1,6 +1,6 @@
 # Lionel standalone receiver
 
-Rust firmware for the Lionel CMX918 add-on on a Waveshare RP2350-Touch-LCD-3.49. Core 0 handles analog reception, and the standard build runs digital decoders on core 1. The firmware links the full 520 KiB of shared SRAM, including bounded queues and a core-1 stack when decoders are enabled. The PC interface provides USB CDC CAT and 12 kHz, 16-bit mono recording. The private DRM audio build temporarily disconnects both USB functions during programme playback and restores them on exit. The local speaker uses 12 kHz in narrowband modes and 48 kHz in WFM.
+Rust firmware for the Lionel CMX918 add-on on a Waveshare RP2350-Touch-LCD-3.49. Core 0 handles analog reception, USB and the display. Core 1 runs the digital decoders. In FT8 Extra, core 0 also searches for weak signals in the time left between receiver tasks. The firmware links the full 520 KiB of shared SRAM, including bounded queues and a core-1 stack when decoders are enabled. The PC interface provides USB CDC CAT and 12 kHz, 16-bit mono recording. The private DRM audio build temporarily disconnects both USB functions during programme playback and restores them on exit. The local speaker uses 12 kHz in narrowband modes and 48 kHz in WFM.
 
 [Lionel hardware repository — receiver schematic, PCB layout and Waveshare module modifications](https://github.com/ur8us/cmx918-lionel)
 
@@ -9,7 +9,7 @@ Once the Lionel add-on is installed and wired as shown in the hardware repositor
 - **Internal SRAM only.** The standard build supports LSB, USB, CW, AM including synchronous AM, narrow FM, and broadcast FM. FT8, FT4, FT2, WSPR, FST4W-120, JS8 Normal, MT63, SITOR-B/NAVTEX, Pinneberg RTTY, DCF/EFR and ALS162 time signals, RDS, DMR, dPMR, and FreeDV 700D and 1600 also run without an added memory chip.
 - **Added 8 MiB PSRAM.** The standard firmware includes DRM Mode B (medium wave and shortwave) and Mode E (VHF). The DRM menus appear when the receiver detects 8 MiB PSRAM at startup. The optional DMR callsign and talkgroup directory also needs PSRAM and the directory files on a microSD card. DMR voice and numeric IDs work in internal SRAM. [DRM reception details](#drm-b-shortwave)
 
-**PSRAM is optional for FT8.** Both Normal and Deep decoding work in internal SRAM. Deep uses a packed waveform and a shorter search deadline in SRAM. With 8 MiB PSRAM, Deep can keep a 16-bit waveform for subtracting decoded signals and buffer the next slot’s incoming audio while it spends more time searching for weak signals in the previous slot. Both configurations use 15-second FT8 slots. [FT8 decoder details](#ft8-ft4-and-ft2)
+**PSRAM is optional for FT8.** Both Normal and Deep decoding work in internal SRAM. Deep uses a packed waveform and a shorter search deadline in SRAM. With 8 MiB PSRAM, Deep can keep a 16-bit waveform for subtracting decoded signals and buffer the next slot’s incoming audio while it spends more time searching for weak signals in the previous slot. Extra is the default for new settings. With PSRAM it adds a second search on core 0. A receiver with internal SRAM uses the core 1 Deep search when Extra is selected. All three settings use 15-second FT8 slots. [FT8 decoder details](#ft8-ft4-and-ft2)
 
 ## USB Drive
 
@@ -46,16 +46,28 @@ FT8, FT4, FT2, WSPR, FST4W-120 and JS8 Normal display a progress bar for the cur
 
 ### FT8, FT4 and FT2
 
-FT8, FT4 and FT2 share kgoba’s C decoder **ft8_lib** at `9fec6ca` (MIT) and its KISS FFT backend (BSD-3-Clause). Rust handles UTC timing, audio delivery, workspace allocation and display. All three search 0–3 kHz in 12 ksample/s USB or LSB audio before the listening filter. **FT8** uses 15-second slots and adds layered LDPC, retries ordered by bit reliability, interference compensation and drift tracking. Its optional Deep processing refines timing and frequency, uses recent callsigns, and subtracts verified transmissions for up to three further searches. On PSRAM-equipped receivers, Deep retains a 16-bit residual, and a separate 13-second audio buffer covers the next slot’s one second of pre-roll and the 11.4-second handoff limit, with about 0.6 seconds to spare. The SRAM-only path uses a packed waveform and a shorter search deadline. **FT4** uses 7.5-second slots, refines timing and phase across all four synchronization groups, and supports ARRL RTTY Roundup exchanges. **FT2** adapts the FT4 coding and search to 3.75-second slots and 288 samples per symbol at 12 kHz. Decodium’s GPLv3 transmitter supplied the FT2 test waveform. [FT8/FT4/FT2 source and provenance](firmware/vendor/ft8/README.md) · [Rust interface](firmware/src/lionel_ft8.rs) · [FT4 test waveform](firmware/tests/data/ft4-k1abc.wav) · [FT2 test waveform](firmware/tests/data/ft2-roundup.wav) · [Decodium transmitter](https://github.com/iu8lmc/Decodium-3.0-Shannon/tree/master/lib/ft2)
+FT8, FT4 and FT2 share kgoba’s C decoder **ft8_lib** at `9fec6ca` (MIT) and its KISS FFT backend (BSD-3-Clause). Rust handles UTC timing, audio delivery, workspace allocation and display. All three search 0–3 kHz in 12 ksample/s USB or LSB audio before the listening filter. **FT8** uses 15-second slots and adds layered LDPC, retries ordered by bit reliability, interference compensation and drift tracking. Its optional Deep processing refines timing and frequency, uses recent callsigns, and subtracts verified transmissions for up to three further searches. On PSRAM-equipped receivers, Deep retains a 16-bit residual. A separate buffer holds up to 16 seconds of incoming audio, including the next slot’s one second of pre-roll. Deep hands off to the next slot by 11.4 seconds into it. Extra can continue until 13.6 seconds into the next slot when the larger buffer is available. The SRAM-only path uses a packed waveform and a shorter search deadline. **FT4** uses 7.5-second slots, refines timing and phase across all four synchronization groups, and supports ARRL RTTY Roundup exchanges. **FT2** adapts the FT4 coding and search to 3.75-second slots and 288 samples per symbol at 12 kHz. Decodium’s GPLv3 transmitter supplied the FT2 test waveform. [FT8/FT4/FT2 source and provenance](firmware/vendor/ft8/README.md) · [Rust interface](firmware/src/lionel_ft8.rs) · [FT4 test waveform](firmware/tests/data/ft4-k1abc.wav) · [FT2 test waveform](firmware/tests/data/ft2-roundup.wav) · [Decodium transmitter](https://github.com/iu8lmc/Decodium-3.0-Shannon/tree/master/lib/ft2)
 
-**FT8 tests.** On identical 80 m recordings from 1–2 December 2026, Lionel Deep ran on RP2350B core 1 at 288 MHz with PSRAM. After audio collection, Deep decoding averaged **10.57 s per slot** across all 33 slots. The debugger parked core 0 for this replay. Live reception runs on core 0, and its utilization was not measured in this test. The upstream `ft8_lib` reference decoder, WSJT-X and JTDX ran on the PC. Counts are distinct decoded message texts per UTC slot, summed over the recording.
+On the FT8 screen, open **Settings** and tap the depth button to cycle through **Normal**, **Deep** and **Extra**. The receiver saves the selection. In Extra, core 0 starts subtracting confirmed signals as core 1 finds them. Both cores then search the cleaned audio. Core 0 uses a grid shifted by 40 ms and 1.5625 Hz, full-resolution audio for coherent retries, and up to three bit flips in its ordered-statistics search. A message returned by both cores appears once. Retuning or leaving FT8 cancels outstanding work.
 
-| Decoder | 1 Dec (21 slots) | 2 Dec (12 slots) | Total (33 slots) |
-| --- | ---: | ---: | ---: |
-| Upstream `ft8_lib` (PC reference) | 388 | 180 | **568** |
-| Lionel Deep | 648 | 303 | **951** |
-| WSJT-X 3.0.2 Deep | 692 | 360 | **1,052** |
-| JTDX 2.2.159 SWL | 721 | 368 | **1,089** |
+**FT8 tests.** Lionel replayed the same 33 off-air slots from 3.573 MHz at 288 MHz with 8 MiB PSRAM. The receiver, display and USB ran during the replay. Core 1 searched in all three modes. Extra also ran the core 0 worker. Counts are distinct decoded message texts per UTC slot, summed over each recording. The last column measures wall-clock time after audio collection. For Extra, the two cores run concurrently and share one deadline. Their execution times overlap. An earlier Deep replay with core 0 parked averaged **10.57 s per slot**.
+
+| Decoder | 1 Dec (21 slots) | 2 Dec (12 slots) | Total (33 slots) | Mean search time on Lionel |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream `ft8_lib` (PC reference) | 388 | 180 | **568** | — |
+| Lionel Normal | 409 | 196 | **605** | 0.72 s |
+| Lionel Deep | 646 | 303 | **949** | 11.07 s |
+| Lionel Extra | 677 | 321 | **998** | 13.76 s |
+| WSJT-X 3.0.2 Deep | 692 | 360 | **1,052** | — |
+| JTDX 2.2.159 SWL | 721 | 368 | **1,089** | — |
+
+Across the 33 hardware slots, Extra and Deep agreed on 949 messages. Extra alone recovered 49, of which 40 also appeared in WSJT-X or JTDX at the same UTC slot and within 6 Hz. Deep alone recovered 0. That gives Extra a net gain of **49 messages (5.2%)**.
+
+In a separate desktop test, WSJT-X supplied the transmitted symbols for 720 known messages spread over 24 slots. The test mixed 30 overlapping or adjacent signals per slot with noise, timing offsets and frequency drift. Deep recovered 548 of the transmitted messages and Extra recovered 577. Both returned zero unexpected messages. A further 160 noise and carrier controls produced zero messages.
+
+**Overrun test on Lionel.** With the receiver running, a diagnostic build allowed three searches to take 18.24, 26.00 and 26.00 seconds. The touch-poll counter kept advancing throughout 51 simulated touches, and CAT continued answering. In a separate live 80 m run, a forced 18.5-second delay triggered the late-slot counter once. Lionel retained the detections it already had and later reported 21 messages in a slot. The production firmware bounds optional work and checks for a slot change between decoder steps. The audio history is finite, so an indefinitely blocked core cannot preserve every slot.
+
+In separate one-minute live runs on 3.573 MHz with USB audio recording, neither mode missed a slot or reported an I/Q fault. Deep reported zero speaker DMA and PIO stalls. Extra reported four DMA stalls and two PIO stalls, and the USB recording contained gaps. Deep currently gives the more reliable audio stream when using Lionel as a PC sound card during FT8 reception.
 
 ### WSPR
 
