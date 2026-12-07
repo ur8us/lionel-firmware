@@ -16,13 +16,28 @@ checks. The protocol and desktop decoder are described in Franke, Somerville
 and Taylor, [The FT4 and FT8 Communication Protocols](https://wsjt.sourceforge.io/FT4_FT8_QEX.pdf).
 
 FT8 Deep can subtract decoded stations and search the remaining audio up to
-three more times. It reconstructs the Gaussian-shaped transitions between
-tones and fits the amplitude and phase every half symbol. Three- and
+three more times. Before subtracting a verified transmission, it estimates
+how far the carrier lies between frequency bins. It measures the phase change
+between the two 80 ms halves of alternate symbols, combines the estimates at
+the best timing offset and uses the corrected carrier to reconstruct the signal.
+The reconstruction follows the Gaussian-shaped tone transitions and fits the
+amplitude and phase every half symbol. Three- and
 seven-symbol phase windows give weak candidates additional soft-bit estimates.
 On PSRAM-equipped receivers the active FT8 session can retain the 16-bit
 residual at 6 ksample/s and up to sixteen seconds of incoming audio history. Core 1
 stops optional work at a deadline so it can process the next slot. The
 SRAM-only layout uses four-bit waveform storage and a shorter deadline.
+
+On a generated clean transmission 1.45 Hz to either side of a 1,250 Hz
+search bin, carrier refinement increased suppression from 21.1 to 31.6 dB.
+This measures power in the middle third of each tone. The slot replay results
+in the main README measure how many messages the receiver recovered.
+
+For examples of the search and subtraction process, see [KD0BTO’s slides 10–12](https://github.com/PAARA-org/paara.org-attachments/blob/main/meetings/2026/202605_PAARA_FT8_Talk_Final.pdf)
+and [ON8WR’s demonstration](https://youtu.be/FyuwnT3QEsY?t=32).
+[DG2YCB’s 20 m overlap report and recording](https://sourceforge.net/p/wsjt/mailman/wsjt-devel/thread/006701d501ad%2419b85b20%244d291160%24%40gmx.de/)
+provide a single-slot replay. Both Lionel and WSJT-X decoded the report as
+`DG2YCB <...> -10` without prior callsign history.
 
 FT8 Extra adds a low-priority worker on core 0 when PSRAM is available.
 It subtracts verified transmissions while core 1 finishes the original search.

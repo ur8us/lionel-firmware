@@ -8,6 +8,44 @@ pub const TIMED_HISTORY_SAMPLES: usize = 12_000;
 pub const TIMED_HISTORY_WORDS: usize = TIMED_HISTORY_SAMPLES * size_of::<i16>() / size_of::<u64>();
 pub const MAX_HISTORY_LINE_BYTES: usize = 60;
 
+pub const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
+pub const FT8_EXTRA_HISTORY: usize = 16 * TIMED_HISTORY_SAMPLES;
+pub const FT8_SRAM_HISTORY: usize = 54_000;
+
+#[derive(Clone, Copy)]
+pub struct Ft8SearchWindow {
+    stop_phase_us: u32,
+    pub handover_phase_us: u32,
+    relative_limit_us: Option<u64>,
+}
+
+impl Ft8SearchWindow {
+    pub fn new(history_samples: usize, extra: bool) -> Self {
+        let (stop_phase_us, handover_phase_us, relative_limit_us) =
+            if extra && history_samples >= FT8_EXTRA_HISTORY {
+                // In the following slot the 16 s ring still contains its 1 s pre-roll.
+                // Leave at least half a second to finish a search step before handover.
+                (13_250_000, 13_800_000, None)
+            } else if history_samples >= FT8_EXTENDED_HISTORY {
+                (11_000_000, 11_400_000, Some(11_750_000))
+            } else if history_samples >= FT8_SRAM_HISTORY {
+                (3_300_000, 3_550_000, Some(11_750_000))
+            } else {
+                (1_600_000, 1_850_000, Some(11_750_000))
+            };
+        Self { stop_phase_us, handover_phase_us, relative_limit_us }
+    }
+
+    /// Convert the next slot's UTC cutoff to the monotonic capture clock.
+    /// If capture caught up late, that slot may already have started.
+    pub fn deadline(self, now_us: u64, capture_us: u64, phase_us: u32, same_slot: bool) -> u64 {
+        let offset = i64::from(self.stop_phase_us) - i64::from(phase_us)
+            + if same_slot { 15_000_000 } else { 0 };
+        let cutoff = capture_us.saturating_add_signed(offset);
+        self.relative_limit_us.map_or(cutoff, |limit| cutoff.min(now_us.saturating_add(limit)))
+    }
+}
+
 /// A short logarithmic PCM history retains two seconds of FT8 audio in
 /// the same SRAM as one second of linear PCM. Live samples stay linear.
 pub enum TimedHistory<'a> {
@@ -307,7 +345,7 @@ impl DecoderKind {
     }
 }
 
-pub const MAX_SLOT_MESSAGES: usize = 48;
+pub const MAX_SLOT_MESSAGES: usize = 96;
 
 /// Signed arrival time relative to the normal waveform start on Lionel's UTC clock.
 /// Positive values mean late arrival. Use the actual replay/padding length even
@@ -346,7 +384,7 @@ pub fn slot_stats(starts: impl Iterator<Item = i16>, nominal_ms: i32) -> SlotSta
     SlotStats { count: n as u8, peak: n as u8, offset_tenths }
 }
 
-/// Message count from the last completed search in this decoder visit.
+/// Latest search statistics and high-water count for this decoder visit.
 pub struct LastSlotCount {
     kind: Option<DecoderKind>,
     last: Option<SlotStats>,
@@ -365,7 +403,7 @@ impl LastSlotCount {
         self.last
     }
 
-    pub fn completed(&mut self, kind: DecoderKind, mut stats: SlotStats) {
+    pub fn update(&mut self, kind: DecoderKind, mut stats: SlotStats) {
         if self.kind == Some(kind) {
             stats.peak = self.last.map_or(stats.count, |last| last.peak.max(stats.count));
             self.last = Some(stats);
@@ -535,6 +573,23 @@ mod tests {
 
     use super::*;
     #[test]
+    fn ft8_extra_stops_at_the_same_utc_edge_even_if_capture_runs_late() {
+        let window = Ft8SearchWindow::new(FT8_EXTRA_HISTORY, true);
+        let edge = 50_000_000;
+        for (now, phase, same_slot) in [(63_560_000, 13_560_000, true),
+            (64_600_000, 14_500_000, true), (65_300_000, 300_000, false)] {
+            let capture = edge + u64::from(phase) + if same_slot { 0 } else { 15_000_000 };
+            assert_eq!(window.deadline(now, capture, phase, same_slot), 78_250_000);
+        }
+        assert!(window.deadline(78_350_000, 78_350_000, 13_350_000, false) < 78_350_000);
+        assert!(window.handover_phase_us > 13_250_000);
+        let deep = Ft8SearchWindow::new(FT8_EXTRA_HISTORY, false);
+        assert_eq!(deep.deadline(edge, edge, 0, true), edge + 11_750_000);
+        let small = Ft8SearchWindow::new(2 * TIMED_HISTORY_SAMPLES, true);
+        assert_eq!(small.deadline(edge, edge, 0, false), edge + 1_600_000);
+    }
+
+    #[test]
     fn ft8_history_compands_extremes_and_retains_the_next_slot() {
         let mut bytes = std::vec![0u8; 2 * TIMED_HISTORY_SAMPLES];
         let mut history = TimedHistory::Ft8(&mut bytes);
@@ -571,11 +626,11 @@ mod tests {
         for kind in [DecoderKind::Ft8, DecoderKind::Ft4, DecoderKind::Ft2, DecoderKind::Wspr, DecoderKind::Fst4w, DecoderKind::Js8] {
             assert_eq!(count.select(Some(kind)), None);
             for (n, peak) in [(0,0), (2,2), (0,2), (0,2), (3,3)] {
-                count.completed(kind, SlotStats { count: n, ..Default::default() });
+                count.update(kind, SlotStats { count: n, ..Default::default() });
                 assert_eq!(count.select(Some(kind)), Some(SlotStats { count: n, peak, offset_tenths: None }));
             }
             assert_eq!(count.select(None), None);
-            count.completed(kind, SlotStats { count: 1, ..Default::default() });
+            count.update(kind, SlotStats { count: 1, ..Default::default() });
             assert_eq!(count.select(Some(kind)), None);
         }
     }

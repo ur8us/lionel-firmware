@@ -7,6 +7,9 @@
 #include "constants.h"
 #include "message.h"
 
+#define FTX_FT8_BLOCKS 91
+#define FTX_FT8_LATE_BLOCKS 6
+
 #ifdef __cplusplus
 extern "C"
 {

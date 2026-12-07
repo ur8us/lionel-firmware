@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, fmt::Write as _, path::PathBuf};
 
 fn write_ui_font_rows() {
     use embedded_graphics::{image::GetPixel, mono_font::ascii::FONT_10X20, pixelcolor::BinaryColor, prelude::*};
@@ -61,6 +61,49 @@ fn write_ft_sideband_weights() {
     }).collect();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ft_sideband_weights.rs");
     fs::write(output, format!("{weights:?}")).expect("write FT sideband coefficients");
+
+    // At 24 ksample/s the quarter-rate mixer repeats every four taps.
+    // Pack the I and Q coefficients together for the Cortex-M33 DSP MAC.
+    let pack = |i: i16, q: i16| u32::from(i as u16) | (u32::from(q as u16) << 16);
+    let fixed: Vec<_> = weights.chunks_exact(4).map(|w| {
+        let quantize = |value: f32| (value * (1 << 17) as f32).round() as i16;
+        let first = quantize(w[0]);
+        let second = quantize(2.0 * w[1]);
+        let third = quantize(w[2]);
+        [
+            [pack(first, first), pack(first, -first)],
+            [pack(0, second), pack(0, -second)],
+            [pack(-third, third), pack(-third, -third)],
+        ]
+    }).collect();
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ft_sideband_fixed.rs");
+    fs::write(output, format!("{fixed:?}")).expect("write packed FT sideband coefficients");
+}
+
+// Derive the packed OSD parity masks from the standard parity graph.
+fn write_ft8_parity_masks(out: &std::path::Path) {
+    let source = fs::read_to_string("vendor/ft8/ft8/constants.c").expect("read FT8 parity graph");
+    let (_, rows) = source.split_once("kFTX_LDPC_Nm[FTX_LDPC_M][7] = {")
+        .expect("find FT8 parity graph");
+    let (rows, _) = rows.split_once("};").expect("find end of FT8 parity graph");
+    let mut words = String::new();
+    let mut count = 0;
+    for row in rows.split('{').skip(1) {
+        let (row, _) = row.split_once('}').expect("read one FT8 parity check");
+        let bits: Vec<usize> = row.split(',').map(|bit| bit.trim().parse::<usize>().expect("FT8 bit index"))
+            .filter(|&bit| bit != 0).map(|bit| bit - 1).collect();
+        assert!(bits.len() == 6 || bits.len() == 7);
+        let mut mask = [0u32; 6];
+        for bit in bits {
+            assert!(bit < 174);
+            mask[bit / 32] |= 1 << (bit % 32);
+        }
+        writeln!(&mut words, "    {{ {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x} }},",
+            mask[0], mask[1], mask[2], mask[3], mask[4], mask[5]).unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 83);
+    fs::write(out.join("ft8_parity_words.inc"), words).expect("write FT8 OSD parity masks");
 }
 
 fn main() {
@@ -86,6 +129,17 @@ fn main() {
     }
 
     let mut ft8 = cc::Build::new();
+    if env::var("TARGET").as_deref() == Ok("thumbv8m.main-none-eabihf") {
+        // The RP2350 implements the optional DSP extension used by the paired FT8 mixer.
+        ft8.flag("-march=armv8-m.main+dsp+fp");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        write_ft8_parity_masks(&out);
+        ft8.include(&out).define("LIONEL_OSD_PARITY_MASKS", None);
+        if env::var("OPT_LEVEL").as_deref() == Ok("3") {
+            // Keep the release debug information while freeing a register in FT search loops.
+            ft8.force_frame_pointer(false).flag("-fomit-frame-pointer");
+        }
+    }
     ft8.include("vendor/ft8/ft8")
         .include("src/third_party/kissfft")
         .define("KISS_FFT_USE_ALLOCA", None)

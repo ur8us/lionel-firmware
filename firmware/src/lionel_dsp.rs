@@ -310,13 +310,18 @@ impl ReceiveDsp {
         self.process_for_decoder_scaled(i, q, enabled, 1.0)
     }
 
-    /// FT8/4/2 need the selected sideband before the listening filter.
+    /// Share the wide FT sideband with the speaker and USB audio.
     pub fn process_ft_sideband(&mut self, i: i16, q: i16, lower: bool) -> AudioFrame {
-        let mut frame = self.process(i, q);
-        if frame.speaker.is_some() {
-            frame.decoder = Some(self.sideband.ft_audio(lower));
+        let gated = self.gate_needed();
+        if gated {
+            self.update_gate(i, q);
         }
-        frame
+        if !self.sideband.push_ft_iq(i, q) {
+            return AudioFrame::default();
+        }
+        let sample = self.sideband.ft_audio_multistage(lower);
+        let monitor = if gated { (f32::from(sample) * self.gate_gain) as i16 } else { sample };
+        AudioFrame { speaker: Some(monitor), usb: Some(monitor), decoder: Some(sample) }
     }
 
     pub fn reset_cw_monitor(&mut self) {
@@ -344,6 +349,19 @@ impl ReceiveDsp {
         AudioFrame { speaker: audio.map(pcm), usb: audio.map(pcm), decoder: discriminator.map(pcm) }
     }
 
+    fn gate_needed(&self) -> bool {
+        self.gate_threshold > 0.0 && !matches!(self.active, ActiveDsp::Wfm(_) | ActiveDsp::Nfm(_))
+    }
+
+    fn update_gate(&mut self, i: i16, q: i16) {
+        let i = f32::from(i) / 32768.0;
+        let q = f32::from(q) / 32768.0;
+        self.gate_power += 0.001 * ((i * i + q * q) - self.gate_power);
+        let threshold = self.gate_threshold * if self.gate_open { 0.64 } else { 1.0 };
+        self.gate_open = self.gate_power >= threshold;
+        self.gate_gain += 0.01 * ((if self.gate_open { 1.0 } else { 0.0 }) - self.gate_gain);
+    }
+
     // Keep the high-rate discriminator/filter loop in internal SRAM. Its
     // execution time must not depend on LCD code evicting XIP cache lines.
     #[inline(never)]
@@ -351,13 +369,9 @@ impl ReceiveDsp {
     pub fn process_for_decoder_scaled(
         &mut self, i: i16, q: i16, enabled: bool, multiplex_scale: f32,
     ) -> AudioFrame {
-        let gate_needed=self.gate_threshold>0.0 && !matches!(self.active,ActiveDsp::Wfm(_)|ActiveDsp::Nfm(_));
+        let gate_needed = self.gate_needed();
         if gate_needed {
-            let i=f32::from(i)/32768.0;let q=f32::from(q)/32768.0;
-            self.gate_power+=0.001*((i*i+q*q)-self.gate_power);
-            let threshold=self.gate_threshold*if self.gate_open {0.64} else {1.0};
-            self.gate_open=self.gate_power>=threshold;
-            self.gate_gain+=0.01*((if self.gate_open {1.0} else {0.0})-self.gate_gain);
+            self.update_gate(i, q);
         }
         let mut frame=match &mut self.active {
             ActiveDsp::Am(decoder) => {
@@ -379,9 +393,7 @@ impl ReceiveDsp {
             }
             other => {
                 let audio = match other {
-                    ActiveDsp::Sideband => self
-                        .sideband
-                        .process(f32::from(i), f32::from(q))
+                    ActiveDsp::Sideband => self.sideband.process(f32::from(i), f32::from(q))
                         .map(|v| v.clamp(-32768., 32767.) as i16),
                     ActiveDsp::Cw(d) => Some(pcm(d.process(i, q))),
                     ActiveDsp::Nfm(d) => d.process(i, q).map(pcm),
@@ -1093,11 +1105,11 @@ mod tests {
     }
 
     #[test]
-    fn ft_tap_passes_both_edges_without_changing_listening_audio() {
+    fn ft_tap_feeds_wide_sideband_to_all_outputs() {
         use crate::lionel::{Mode, Settings};
         for mode in [Mode::Usb, Mode::Lsb] {
             let lower = mode == Mode::Lsb;
-            for hz in [125.0, 1500.0, 2975.0, -180.0, -2900.0, 9850.0] {
+            for hz in [125.0, 1500.0, 2975.0, 4200.0, -180.0, -2900.0, 9850.0] {
                 let mut settings = Settings { mode, ..Settings::default() };
                 assert!(settings.set_filter(1800));
                 let mut tapped = ReceiveDsp::new(&settings).unwrap();
@@ -1110,23 +1122,23 @@ mod tests {
                     let q = (12000.0 * phase.sin() * if lower { -1.0 } else { 1.0 }) as i16;
                     let ft = tapped.process_ft_sideband(i, q, lower);
                     let reference = normal.process(i, q);
-                    assert_eq!((ft.speaker, ft.usb), (reference.speaker, reference.usb));
-                    assert_eq!(ft.decoder.is_some(), ft.speaker.is_some());
+                    assert_eq!(ft.decoder.is_some(), reference.speaker.is_some());
+                    assert_eq!((ft.speaker, ft.usb), (ft.decoder, ft.decoder));
                     if let Some(sample) = ft.decoder {
                         count += 1;
                         if n > 1024 {
                             peaks[0] = peaks[0].max(sample.unsigned_abs());
-                            peaks[1] = peaks[1].max(ft.speaker.unwrap().unsigned_abs());
+                            peaks[1] = peaks[1].max(reference.speaker.unwrap().unsigned_abs());
                         }
                     }
                 }
                 assert_eq!(count, 2048);
-                if (0.0..3000.0).contains(&hz) {
+                if (0.0..6000.0).contains(&hz) {
                     assert!(peaks[0] > 11000, "{mode:?} {hz} Hz {peaks:?}");
                 } else {
                     assert!(peaks[0] < 12, "{mode:?} {hz} Hz {peaks:?}");
                 }
-                if hz == 125.0 || hz == 2975.0 {
+                if [125.0, 2975.0, 4200.0].contains(&hz) {
                     assert!(peaks[1] < 12);
                 }
             }

@@ -77,6 +77,11 @@ static void ft8_residual_baseband(const ftx_waterfall_t *wf, const ftx_candidate
         re_weight[i] = ft8_sin1920((480 + i * step) % 1920);
         im_weight[i] = -ft8_sin1920(i * step % 1920);
     }
+#if defined(__ARM_FEATURE_DSP) && defined(__GNUC__)
+    uint32_t wr[6], wi[6];
+    memcpy(wr, re_weight, sizeof wr);
+    memcpy(wi, im_weight, sizeof wi);
+#endif
     unsigned peak = 1;
     for (int h = 0; h < 2 * wf->num_blocks; ++h) if (scale[h] > peak) peak = scale[h];
     const float gain = 28000.f / (peak * 12.f * 32768.f * 32768.f);
@@ -88,10 +93,21 @@ static void ft8_residual_baseband(const ftx_waterfall_t *wf, const ftx_candidate
         if (g < groups) {
             int64_t re = 0, im = 0;
             const int16_t *pcm = wf->residual + 12 * g;
+#if defined(__ARM_FEATURE_DSP) && defined(__GNUC__)
+            // Two signed 16-bit products per instruction. Full-scale 12-tap
+            // sums need a 64-bit accumulator on both the scalar and DSP paths.
+            for (int i = 0; i < 6; ++i) {
+                uint32_t pair;
+                memcpy(&pair, pcm + 2 * i, sizeof pair);
+                re = __smlald(pair, wr[i], re);
+                im = __smlald(pair, wi[i], im);
+            }
+#else
             for (int i = 0; i < 12; ++i) {
                 re += (int32_t)pcm[i] * re_weight[i];
                 im += (int32_t)pcm[i] * im_weight[i];
             }
+#endif
             float a = ft8_sin1920((phase + 480) % 1920) * gain;
             float b = -ft8_sin1920(phase) * gain;
             sample.re = (float)re * a - (float)im * b;
@@ -575,6 +591,7 @@ void ft8_subtract(uint8_t *audio, int length, const ftx_candidate_t *c, const ui
     // Refine timing from alternate symbols of the verified 79-tone waveform. A
     // sliding 16-block rectangular filter avoids a separate mix per delay.
     float scores[13] = {0};
+    ft8_phasor_t phase_change[13] = {0};
     for (int k = 0; k < 79; k += 2) {
         uint32_t step = (uint32_t)((uint64_t)(base + 2 * tones[k]) * (1ull << 32) / 1920);
         uint32_t phase = 0;
@@ -595,6 +612,12 @@ void ft8_subtract(uint8_t *audio, int length, const ftx_candidate_t *c, const ui
         for (int t = 0; t < 13; t++) {
             float x = re[t + 16] - re[t], y = im[t + 16] - im[t];
             scores[t] += sqrtf(x * x + y * y);
+            // Correlate adjacent 80 ms halves of the same known tone. Its
+            // unknown phase cancels, so different symbols can be accumulated.
+            float ar = re[t + 8] - re[t], ai = im[t + 8] - im[t];
+            float br = re[t + 16] - re[t + 8], bi = im[t + 16] - im[t + 8];
+            phase_change[t].re += ar * br + ai * bi;
+            phase_change[t].im += ai * br - ar * bi;
         }
     }
     int best = 0;
@@ -602,51 +625,63 @@ void ft8_subtract(uint8_t *audio, int length, const ftx_candidate_t *c, const ui
         if (scores[t] > scores[best])
             best = t;
     int start = coarse - 360 + 60 * best;
-    // Fit complex amplitudes on half-symbol intervals. The reference keeps
-    // continuous phase through each tone transition.
-    float re[158], im[158];
-    uint32_t phase = 0;
-    for (int h = 0; h < 158; h++) {
-        uint32_t step = (uint32_t)((uint64_t)(base + 2 * tones[h / 2]) * (1ull << 32) / 1920);
-        int pos = start + 480 * h;
-        int delta = ft8_transition(tones, h);
-        float x = 0, y = 0;
-        int16_t block[480];
-        ft8_load_audio(block, audio, pos, 480, length);
-        for (int j = 0; j < 480; j++, phase += step) {
-            int16_t a = block[j];
-            unsigned ph = ft8_shaped_phase(phase, delta, h, j);
-            x += (float)a * ft8_sin1024[(ph + 256) & 1023];
-            y += (float)a * ft8_sin1024[ph];
-        }
-        re[h] = x * (2.f / (480.f * 32768.f * 32768.f));
-        im[h] = y * (2.f / (480.f * 32768.f * 32768.f));
-    }
-    phase = 0;
-    for (int h = 0; h < 158; h++) {
-        uint32_t step = (uint32_t)((uint64_t)(base + 2 * tones[h / 2]) * (1ull << 32) / 1920);
-        int pos = start + 480 * h;
-        int delta = ft8_transition(tones, h);
-        // A half-symbol can straddle the beginning or end of the slot.
-        // Perform individual sample updates in SRAM and burst the result
-        // back, including when the residual waveform lives in PSRAM.
-        int first = pos < 0 ? -pos : 0;
-        int end = length - pos < 480 ? length - pos : 480;
-        int16_t part[480];
-        if (first < end) memcpy(part + first, audio + 2 * (pos + first), (end - first) * sizeof(*part));
-        for (int half = 0; half < 2; half++) {
-            int p = half ? h : (h > 0 ? h - 1 : h), q = half ? (h < 157 ? h + 1 : h) : h;
-            float dx = (re[q] - re[p]) / 480, dy = (im[q] - im[p]) / 480;
-            float x = half ? re[p] : .5f * (re[p] + re[q]), y = half ? im[p] : .5f * (im[p] + im[q]);
-            for (int j = 0; j < 240; j++, phase += step, x += dx, y += dy) {
-                int offset = 240 * half + j;
-                if (offset < first || offset >= end) continue;
-                unsigned ph = ft8_shaped_phase(phase, delta, h, offset);
-                float residual = part[offset] - x * ft8_sin1024[(ph + 256) & 1023]
-                                              - y * ft8_sin1024[ph];
-                part[offset] = (int16_t)(residual > 32767 ? 32767 : residual < -32768 ? -32768 : residual);
+    // Convert the measured phase advance to oscillator counts per sample.
+    // Outside +/- pi/2 the estimate is more than one 3.125 Hz search
+    // interval away. Keep the candidate frequency in that case.
+    float angle = atan2f(phase_change[best].im, phase_change[best].re);
+    int32_t correction = 0;
+    if (fabsf(angle) <= 1.57f)
+        correction = (int32_t)(angle * (4294967296.f / (6.28318530718f * 480.f)));
+    // Fit one half-symbol ahead so the amplitude interpolation can use
+    // both neighbors. Keep the two original PCM slices in SRAM until use.
+    int16_t blocks[2][480];
+    ft8_phasor_t previous = {0}, current = {0};
+    uint32_t fit_phase = 0, render_phase = 0;
+    for (int h = 0; h <= 158; ++h) {
+        ft8_phasor_t next = current;
+        if (h < 158) {
+            uint32_t step = (uint32_t)((uint64_t)(base + 2 * tones[h / 2]) * (1ull << 32) / 1920);
+            step += (uint32_t)correction;
+            int delta = ft8_transition(tones, h);
+            int16_t *block = blocks[h & 1];
+            ft8_load_audio(block, audio, start + 480 * h, 480, length);
+            float x = 0, y = 0;
+            for (int j = 0; j < 480; ++j, fit_phase += step) {
+                unsigned ph = ft8_shaped_phase(fit_phase, delta, h, j);
+                x += (float)block[j] * ft8_sin1024[(ph + 256) & 1023];
+                y += (float)block[j] * ft8_sin1024[ph];
             }
+            next.re = x * (2.f / (480.f * 32768.f * 32768.f));
+            next.im = y * (2.f / (480.f * 32768.f * 32768.f));
         }
-        if (first < end) memcpy(audio + 2 * (pos + first), part + first, (end - first) * sizeof(*part));
+        if (h > 0) {
+            int completed = h - 1;
+            uint32_t step = (uint32_t)((uint64_t)(base + 2 * tones[completed / 2]) * (1ull << 32) / 1920);
+            step += (uint32_t)correction;
+            int pos = start + 480 * completed;
+            int delta = ft8_transition(tones, completed);
+            int first = pos < 0 ? -pos : 0;
+            int end = length - pos < 480 ? length - pos : 480;
+            int16_t *block = blocks[completed & 1];
+            for (int half = 0; half < 2; ++half) {
+                ft8_phasor_t p = half || !completed ? current : previous;
+                ft8_phasor_t q = half ? next : current;
+                float dx = (q.re - p.re) / 480, dy = (q.im - p.im) / 480;
+                float x = half ? p.re : .5f * (p.re + q.re);
+                float y = half ? p.im : .5f * (p.im + q.im);
+                for (int j = 0; j < 240; ++j, render_phase += step, x += dx, y += dy) {
+                    int offset = 240 * half + j;
+                    if (offset < first || offset >= end) continue;
+                    unsigned ph = ft8_shaped_phase(render_phase, delta, completed, offset);
+                    float residual = block[offset] - x * ft8_sin1024[(ph + 256) & 1023]
+                                                   - y * ft8_sin1024[ph];
+                    block[offset] = (int16_t)(residual > 32767 ? 32767 : residual < -32768 ? -32768 : residual);
+                }
+            }
+            if (first < end)
+                memcpy(audio + 2 * (pos + first), block + first, (end - first) * sizeof(*block));
+        }
+        previous = current;
+        current = next;
     }
 }

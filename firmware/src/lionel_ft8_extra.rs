@@ -41,8 +41,36 @@ pub static FT8_EXTRA_RESULTS: AtomicU32 = AtomicU32::new(0);
 pub struct Search {
     ticket: u32,
     sent: u32,
+    start_by: u64,
     searching: bool,
     handoff: Option<Job>,
+    tail: Option<LateTail>,
+}
+
+struct LateTail {
+    pcm: Vec<MaybeUninit<u64>>,
+    samples: usize,
+}
+
+impl LateTail {
+    fn new(decoder: &Decoder<'_>) -> Option<Self> {
+        let mut pcm = allocate_timed_workspace(Decoder::late_tail_words())?;
+        let samples = decoder.tail_prefix(&mut pcm);
+        (samples != 0).then_some(Self { pcm, samples })
+    }
+
+    fn ready(&self) -> bool {
+        self.samples == self.pcm.len() * 4
+    }
+
+    fn push(&mut self, decoder: &mut Decoder<'_>, sample: i16) {
+        if !self.ready() && let Some(value) = decoder.tail_sample(sample) {
+            // SAFETY: Each word provides four aligned i16 slots. samples
+            // advances exactly once per output and is bounded by ready().
+            unsafe { self.pcm.as_mut_ptr().cast::<i16>().add(self.samples).write(value) };
+            self.samples += 1;
+        }
+    }
 }
 
 impl Search {
@@ -53,9 +81,16 @@ impl Search {
         tuning: u32,
         deadline: u64,
     ) -> Option<Self> {
-        let mut grid = allocate_timed_workspace(Decoder::grid_words(FtMode::Ft8))?;
+        let words = Decoder::grid_words(FtMode::Ft8);
+        let extended = LateTail::new(decoder).and_then(|tail| {
+            allocate_timed_workspace(Decoder::late_grid_words()).map(|grid| (grid, Some(tail)))
+        });
+        let (mut grid, tail) = match extended {
+            Some(extended) => extended,
+            None => (allocate_timed_workspace(words)?, None),
+        };
         let half = grid.len() / 2;
-        if !decoder.snapshot(&mut grid[half..]) {
+        if !decoder.snapshot(&mut grid[half..half + words / 2]) {
             return None;
         }
         while RESULTS.try_receive().is_ok() {}
@@ -75,13 +110,25 @@ impl Search {
         Some(Self {
             ticket,
             sent: 0,
+            start_by: deadline.saturating_sub(6_000_000),
             searching: false,
             handoff: None,
+            tail,
         })
     }
 
+    pub fn push_tail(&mut self, decoder: &mut Decoder<'_>, sample: i16) {
+        if let Some(tail) = &mut self.tail {
+            tail.push(decoder, sample);
+        }
+    }
+
+    pub fn needs_tail(&self) -> bool {
+        self.tail.as_ref().is_some_and(|tail| !tail.ready())
+    }
+
     pub fn seed(&mut self, decoder: &Decoder<'_>) {
-        if decoder.residual_pass() == 0
+        if !self.searching && decoder.residual_pass() == 0
             && let Some(signal) = decoder.last_signal()
         {
             self.sent += 1;
@@ -90,7 +137,11 @@ impl Search {
     }
 
     pub fn service(&mut self, decoder: &mut Decoder<'_>, primary_done: bool) {
-        if self.searching || (!primary_done && decoder.residual_pass() == 0) {
+        let primary_ready = primary_done || decoder.residual_pass() != 0;
+        // A busy primary can spend the whole slot on its first pass. Give the
+        // auxiliary search time to use its own partially cleaned waveform.
+        let start_due = Instant::now().as_micros() >= self.start_by;
+        if self.searching || (!primary_ready && !start_due) || self.needs_tail() {
             return;
         }
         REQUEST.store(self.ticket, Ordering::Release);
@@ -99,14 +150,22 @@ impl Search {
         }
         let Some(job) = &mut self.handoff else { return };
         // One owner at a time; the worker counted only the contiguous prefix.
-        if unsafe { decoder.exchange_residual(&mut job.grid, job.prefix) } {
-            let mut job = self.handoff.take().unwrap();
-            job.residual = true;
-            if JOB.try_send(job).is_err() {
-                DONE.store(self.ticket, Ordering::Release);
-            }
-            self.searching = true;
+        // Prefer the full first-pass residual if the primary has it ready.
+        let exchanged = primary_ready && unsafe { decoder.exchange_residual(&mut job.grid, job.prefix) };
+        if !exchanged {
+            if !start_due { return; }
+            decoder.snapshot_calls(&mut job.grid);
         }
+        let mut job = self.handoff.take().unwrap();
+        job.residual = true;
+        if let Some(tail) = self.tail.take() {
+            // The ready check above verified the complete contiguous tail.
+            unsafe { Decoder::install_tail(&mut job.grid, &tail.pcm) };
+        }
+        if JOB.try_send(job).is_err() {
+            DONE.store(self.ticket, Ordering::Release);
+        }
+        self.searching = true;
     }
 
     pub fn take(&self) -> Option<Message> {
@@ -156,9 +215,11 @@ async fn prepare(mut job: Job) {
         if let Ok((ticket, ordinal, seed)) = SEEDS.try_receive() {
             if ticket == job.ticket && ordinal == job.prefix + 1 {
                 let half = job.grid.len() / 2;
-                // The initial snapshot filled the complete residual half.
+                // Only the original window has arrived while collecting seeds.
+                // The primary copies back this same prefix during exchange.
                 let pcm = unsafe {
-                    core::slice::from_raw_parts_mut(job.grid[half..].as_mut_ptr().cast(), half * 4)
+                    core::slice::from_raw_parts_mut(job.grid[half..].as_mut_ptr().cast(),
+                        Decoder::grid_words(FtMode::Ft8) * 2)
                 };
                 seed.subtract(pcm);
                 job.prefix += 1;

@@ -387,6 +387,51 @@ static bool osd_list_has_crc(uint16_t base, const uint16_t changes[], unsigned c
     return false;
 }
 
+// For finite IEEE-754 beliefs the unsigned magnitude bits have the same order
+// as fabsf(). Stable byte passes keep the original column order for ties.
+struct reliability_sort_workspace {
+    uint32_t magnitude[FTX_LDPC_N];
+    uint8_t temporary[FTX_LDPC_N];
+    uint8_t offset[256];
+};
+
+static inline void order_by_reliability(const float belief[], uint8_t order[],
+                                        struct reliability_sort_workspace *work)
+{
+    _Static_assert(FTX_LDPC_N <= UINT8_MAX, "column offsets must fit in one byte");
+    uint32_t varying = 0;
+    for (unsigned i = 0; i < FTX_LDPC_N; ++i) {
+        work->magnitude[i] = float_bits(belief[i]) & UINT32_C(0x7fffffff);
+        varying |= work->magnitude[i] ^ work->magnitude[0];
+        order[i] = i;
+    }
+
+    uint8_t *source = order;
+    uint8_t *destination = work->temporary;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        if (((varying >> shift) & 255) == 0) continue;
+        memset(work->offset, 0, sizeof(work->offset));
+        for (unsigned i = 0; i < FTX_LDPC_N; ++i)
+            ++work->offset[(work->magnitude[i] >> shift) & 255];
+
+        unsigned start = 0;
+        for (unsigned bucket = 0; bucket < 256; ++bucket) {
+            unsigned count = work->offset[bucket];
+            work->offset[bucket] = start;
+            start += count;
+        }
+        for (unsigned i = 0; i < FTX_LDPC_N; ++i) {
+            unsigned column = source[i];
+            unsigned bucket = (work->magnitude[column] >> shift) & 255;
+            destination[work->offset[bucket]++] = column;
+        }
+        uint8_t *swap = source;
+        source = destination;
+        destination = swap;
+    }
+    if (source != order) memcpy(order, source, FTX_LDPC_N);
+}
+
 // Reprocess the most reliable independent bits after iterative decoding.
 // The 83 least reliable independent columns of H are solved from parity;
 // the other 91 form an information set. Score trials against the received
@@ -394,23 +439,28 @@ static bool osd_list_has_crc(uint16_t base, const uint16_t changes[], unsigned c
 int ft8_osd(const float channel[], const float belief[], uint8_t bits[], bool extra)
 {
     enum { WORDS = (FTX_LDPC_N + 31) / 32, FLIPS = 16 };
-    uint32_t rows[FTX_LDPC_M][WORDS] = {{0}};
+    // Sorting is finished before elimination needs the matrix.
+    union {
+        struct reliability_sort_workspace sort;
+        uint32_t rows[FTX_LDPC_M][WORDS];
+    } workspace;
     uint8_t order[FTX_LDPC_N], dependent[FTX_LDPC_M], free_cols[FLIPS];
     unsigned free_count = 0, rank = 0;
-    for (int i = 0; i < FTX_LDPC_N; ++i) {
-        float magnitude = fabsf(belief[i]);
-        int j = i;
-        while (j > 0 && fabsf(belief[order[j-1]]) > magnitude) {
-            order[j] = order[j-1];
-            --j;
-        }
-        order[j] = i;
-    }
+    order_by_reliability(belief, order, &workspace.sort);
+    uint32_t (*rows)[WORDS] = workspace.rows;
+#ifdef LIONEL_OSD_PARITY_MASKS
+    static const uint32_t parity[FTX_LDPC_M][WORDS] = {
+#include "ft8_parity_words.inc"
+    };
+    memcpy(rows, parity, sizeof(parity));
+#else
+    memset(rows, 0, sizeof(workspace.rows));
     for (int r = 0; r < FTX_LDPC_M; ++r)
         for (int j = 0; j < kFTX_LDPC_Num_rows[r]; ++j) {
             unsigned c = kFTX_LDPC_Nm[r][j] - 1;
             rows[r][c / 32] |= 1u << (c % 32);
         }
+#endif
     for (unsigned j = 0; j < FTX_LDPC_N; ++j) {
         unsigned c = order[j], w = c / 32;
         uint32_t mask = 1u << (c % 32);
@@ -425,8 +475,8 @@ int ft8_osd(const float channel[], const float belief[], uint8_t bits[], bool ex
                 uint32_t tmp = rows[r][k]; rows[r][k] = rows[rank][k]; rows[rank][k] = tmp;
             }
         }
-        for (unsigned other = 0; other < FTX_LDPC_M; ++other) {
-            if (other != rank && (rows[other][w] & mask))
+        for (unsigned other = rank + 1; other < FTX_LDPC_M; ++other) {
+            if (rows[other][w] & mask)
                 for (unsigned k = 0; k < WORDS; ++k) rows[other][k] ^= rows[rank][k];
         }
         dependent[rank++] = c;
@@ -445,14 +495,41 @@ int ft8_osd(const float channel[], const float belief[], uint8_t bits[], bool ex
         unsigned c = free_cols[j];
         changes[j][c / 32] = 1u << (c % 32);
     }
-    for (unsigned r = 0; r < rank; ++r) {
+    // Solve the base and every selected information-bit flip together.
+    // Bit 0 holds the base word. The upper bits hold the individual flips.
+    uint32_t solved_columns[WORDS] = {0};
+    uint8_t row_for_column[FTX_LDPC_N];
+    uint32_t solution[FTX_LDPC_M];
+    for (unsigned r = rank; r-- > 0;) {
         unsigned c = dependent[r], w = c / 32;
-        uint32_t mask = 1u << (c % 32), parity = 0;
-        for (unsigned k = 0; k < WORDS; ++k) parity ^= rows[r][k] & base[k];
-        if (__builtin_parity(parity)) base[w] |= mask;
+        uint32_t mask = UINT32_C(1) << (c % 32), parity = 0;
+        for (unsigned k = 0; k < WORDS; ++k)
+            parity ^= rows[r][k] & base[k];
+        uint32_t rhs = __builtin_parity(parity);
         for (unsigned j = 0; j < free_count; ++j) {
             unsigned fc = free_cols[j];
-            if (rows[r][fc / 32] & (1u << (fc % 32))) changes[j][w] |= mask;
+            if (rows[r][fc / 32] & (UINT32_C(1) << (fc % 32)))
+                rhs |= UINT32_C(2) << j;
+        }
+        for (unsigned k = 0; k < WORDS; ++k) {
+            uint32_t known = rows[r][k] & solved_columns[k];
+            while (known) {
+                rhs ^= solution[row_for_column[k * 32 + __builtin_ctz(known)]];
+                known &= known - 1;
+            }
+        }
+        row_for_column[c] = r;
+        solved_columns[w] |= mask;
+        solution[r] = rhs;
+    }
+    for (unsigned r = 0; r < rank; ++r) {
+        unsigned c = dependent[r], w = c / 32;
+        uint32_t mask = UINT32_C(1) << (c % 32), rhs = solution[r];
+        if (rhs & 1) base[w] |= mask;
+        rhs >>= 1;
+        while (rhs) {
+            changes[__builtin_ctz(rhs)][w] |= mask;
+            rhs &= rhs - 1;
         }
     }
     uint16_t syndrome[FLIPS];

@@ -280,7 +280,10 @@ static bool ft4_supports_retry(const ftx_waterfall_t *wf, const ftx_candidate_t 
 bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t heap[],
                       int min_score, int slice, int *size, const uint8_t *active_bins)
 {
-    int offsets = (wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20) + 10;
+    int last_offset = wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20;
+    if (wf->protocol == FTX_PROTOCOL_FT8 && wf->max_blocks > FTX_FT8_BLOCKS)
+        last_offset += wf->max_blocks - FTX_FT8_BLOCKS;
+    int offsets = last_offset + 10;
     int phase = slice / offsets;
     ftx_candidate_t candidate = {
         .time_offset = slice % offsets - 10,

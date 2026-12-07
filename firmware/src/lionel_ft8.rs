@@ -10,17 +10,23 @@ unsafe extern "C" {
     fn lionel_ft8_init(memory: *mut c_void, bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft_hot_bytes(mode: i32) -> usize;
     fn lionel_ft_grid_bytes(mode: i32) -> usize;
+    fn lionel_ft8_late_grid_bytes() -> usize;
+    fn lionel_ft8_tail_samples() -> usize;
     fn lionel_ft8_init_split(memory: *mut c_void, bytes: usize, grid: *mut c_void, grid_bytes: usize, mode: i32) -> *mut c_void;
     fn lionel_ft8_reset(decoder: *mut c_void);
     fn lionel_ft8_snapshot(decoder: *const c_void, pcm: *mut i16, count: usize) -> bool;
     fn lionel_ft8_residual_pass(decoder: *const c_void) -> u32;
     fn lionel_ft8_exchange(decoder: *mut c_void, grid: *mut u8, bytes: usize, prefix: u32) -> bool;
+    fn lionel_ft8_snapshot_calls(decoder: *const c_void, grid: *mut u8, bytes: usize);
     fn lionel_ft8_restore_calls(decoder: *mut c_void);
     fn lionel_ft8_last_signal(decoder: *const c_void, signal: *mut VerifiedSignal) -> bool;
     fn lionel_ft8_cancel_signal(pcm: *mut i16, count: usize, signal: *const VerifiedSignal);
-    fn lionel_ft8_search_in_place(decoder: *mut c_void) -> bool;
+    fn lionel_ft8_search_bounded_residual(decoder: *mut c_void) -> bool;
     fn lionel_ft8_set_capture_depth(decoder: *mut c_void, deep: bool);
     fn lionel_ft8_push(decoder: *mut c_void, sample: i16) -> i32;
+    fn lionel_ft8_tail_prefix(decoder: *const c_void, tail: *mut i16, count: usize) -> usize;
+    fn lionel_ft8_tail_sample(decoder: *mut c_void, sample: i16, output: *mut i16) -> bool;
+    fn lionel_ft8_install_tail(grid: *mut u8, grid_bytes: usize, tail: *const u8, tail_bytes: usize);
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32, start_ms: *mut i32) -> i32;
@@ -79,6 +85,14 @@ impl<'a> Decoder<'a> {
 
     pub fn grid_words(mode: FtMode) -> usize {
         unsafe { lionel_ft_grid_bytes(mode as i32) }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn late_grid_words() -> usize {
+        unsafe { lionel_ft8_late_grid_bytes() }.div_ceil(size_of::<u64>())
+    }
+
+    pub fn late_tail_words() -> usize {
+        unsafe { lionel_ft8_tail_samples() }.div_ceil(size_of::<u64>() / size_of::<i16>())
     }
 
     pub fn split(mode: FtMode, hot: &'a mut [MaybeUninit<u64>], grid: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
@@ -146,6 +160,24 @@ impl<'a> Decoder<'a> {
         unsafe { lionel_ft8_snapshot(self.state.as_ptr(), storage.as_mut_ptr().cast(), storage.len() * 4) }
     }
 
+    pub fn tail_prefix(&self, storage: &mut [MaybeUninit<u64>]) -> usize {
+        unsafe { lionel_ft8_tail_prefix(self.state.as_ptr(), storage.as_mut_ptr().cast(), storage.len() * 4) }
+    }
+
+    pub fn tail_sample(&mut self, sample: i16) -> Option<i16> {
+        let mut output = 0;
+        unsafe { lionel_ft8_tail_sample(self.state.as_ptr(), sample, &mut output) }.then_some(output)
+    }
+
+    /// # Safety
+    /// All samples in the tail must be initialized before handing off the grid.
+    pub unsafe fn install_tail(grid: &mut [MaybeUninit<u64>], tail: &[MaybeUninit<u64>]) {
+        unsafe {
+            lionel_ft8_install_tail(grid.as_mut_ptr().cast(), size_of_val(grid),
+                tail.as_ptr().cast(), size_of_val(tail))
+        };
+    }
+
     pub fn residual_pass(&self) -> u32 {
         unsafe { lionel_ft8_residual_pass(self.state.as_ptr()) }
     }
@@ -155,6 +187,10 @@ impl<'a> Decoder<'a> {
     /// transmissions subtracted in publication order.
     pub unsafe fn exchange_residual(&mut self, grid: &mut [MaybeUninit<u64>], prefix: u32) -> bool {
         unsafe { lionel_ft8_exchange(self.state.as_ptr(), grid.as_mut_ptr().cast(), size_of_val(grid), prefix) }
+    }
+
+    pub fn snapshot_calls(&self, grid: &mut [MaybeUninit<u64>]) {
+        unsafe { lionel_ft8_snapshot_calls(self.state.as_ptr(), grid.as_mut_ptr().cast(), size_of_val(grid)) }
     }
 
     /// # Safety
@@ -171,7 +207,7 @@ impl<'a> Decoder<'a> {
     /// # Safety
     /// The entire residual half of the bound grid must contain initialized PCM.
     pub unsafe fn search_residual(&mut self) -> bool {
-        unsafe { lionel_ft8_search_in_place(self.state.as_ptr()) }
+        unsafe { lionel_ft8_search_bounded_residual(self.state.as_ptr()) }
     }
 
     /// Choose the recording format before starting a fresh slot.
@@ -375,6 +411,56 @@ mod tests {
         assert!(unsafe { second.search_residual() });
         assert!(core::iter::from_fn(|| second.next_message()).any(|m| m.text == "OH3NIV ZS6S -03"
             && m.audio_hz.abs_diff(989) <= 5));
+    }
+
+    #[test]
+    fn extra_accepts_a_late_transmission_without_moving_the_primary_window() {
+        let mode = FtMode::Ft8;
+        let words = Decoder::grid_words(mode);
+        let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(mode)];
+        let mut grid = vec![MaybeUninit::uninit(); words];
+        let mut primary = Decoder::split(mode, &mut hot, &mut grid).unwrap();
+        let mut samples = vec![0i16; 192_000];
+        let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        // The first sample is one second before UTC. This station starts
+        // nearly three seconds late, beyond the original candidate range.
+        let onset = 47_040;
+        let mut phase = 0.0_f64;
+        for (i, sample) in samples[onset..].iter_mut().enumerate() {
+            let Some(tone) = tones.get(i / 1920) else { break };
+            phase += core::f64::consts::TAU * (1500.0 + 6.25 * f64::from(tone - b'0')) / 12_000.0;
+            *sample = (6000.0 * phase.sin()) as i16;
+        }
+        let taken = samples.iter().position(|&s| primary.push(s)).unwrap() + 1;
+        assert_eq!(taken, 175_680);
+        let mut ordinary = vec![MaybeUninit::uninit(); words];
+        assert!(primary.snapshot(&mut ordinary[words / 2..]));
+        let mut extended = vec![MaybeUninit::uninit(); Decoder::late_grid_words()];
+        let offset = extended.len() / 2;
+        assert!(primary.snapshot(&mut extended[offset..offset + words / 2]));
+        let mut tail = vec![MaybeUninit::uninit(); Decoder::late_tail_words()];
+        let mut used = primary.tail_prefix(&mut tail);
+        assert_eq!(used, 480);
+        let total = tail.len() * 4;
+        for &sample in &samples[taken..] {
+            if let Some(value) = primary.tail_sample(sample) {
+                // SAFETY: Each successive i16 is initialized once, within the tail.
+                unsafe { tail.as_mut_ptr().cast::<i16>().add(used).write(value) };
+                used += 1;
+                if used == total { break; }
+            }
+        }
+        assert_eq!(used, total);
+        unsafe { Decoder::install_tail(&mut extended, &tail) };
+        let mut aux = vec![MaybeUninit::uninit(); Decoder::auxiliary_hot_words()];
+        for (grid, expected) in [(ordinary, false), (extended, true)] {
+            let mut grid = grid;
+            let mut worker = Decoder::auxiliary(&mut aux, &mut grid).unwrap();
+            assert!(unsafe { worker.search_residual() });
+            let found = core::iter::from_fn(|| worker.next_message())
+                .any(|m| m.text == "CQ K1ABC FN42" && m.audio_hz.abs_diff(1500) <= 5);
+            assert_eq!(found, expected);
+        }
     }
 
     #[test]
@@ -616,6 +702,42 @@ mod tests {
                 assert_eq!(received.len(), 1);
                 assert_eq!(decoder.deep_messages(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn ft8_subtracts_carriers_on_both_sides_of_a_search_bin() {
+        let tones = b"3140652000000001005476704606021533433140652736011047517007334745455133543140652";
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
+        for carrier in [1248.55, 1251.45] {
+            let mut decoder = Decoder::new(&mut workspace, false).unwrap();
+            let mut pcm = vec![0i16; 96_000];
+            let mut phase = 0.3;
+            for n in 0usize..192_000 {
+                let mut sample = 0;
+                if let Some(tone) = n.checked_sub(18_000).and_then(|i| tones.get(i / 1920)) {
+                    let hz = carrier + 6.25 * f64::from(tone - b'0');
+                    phase += core::f64::consts::TAU * hz / 12_000.0;
+                    sample = (8_000.0 * phase.cos()) as i16;
+                }
+                decoder.push(sample);
+                if n % 2 == 0 {
+                    pcm[n / 2] = sample;
+                }
+            }
+            decoder.prepare();
+            assert_eq!(decoder.next_message().unwrap().text, "CQ K1ABC FN42");
+            // Compare the middle of each constant tone. The generator uses
+            // abrupt transitions and the receiver models Gaussian transitions.
+            let power = |samples: &[i16]| -> f64 {
+                samples[9_000..][..tones.len() * 960].chunks_exact(960)
+                    .flat_map(|symbol| &symbol[320..640])
+                    .map(|&x| f64::from(x).powi(2)).sum()
+            };
+            let original = power(&pcm);
+            decoder.last_signal().unwrap().subtract(&mut pcm);
+            let fraction = power(&pcm) / original;
+            assert!(fraction < 0.0025, "{carrier} Hz residual power fraction {fraction}");
         }
     }
 

@@ -2850,7 +2850,7 @@ pub(crate) fn draw_slot_count<D: DrawTarget<Color = Rgb565>>(
     }
     let history = panel.screen == Screen::DecoderHistory;
     let mut count = String::<4>::new();
-    if stats.count > 0 { let _ = count.push('+'); }
+    if stats.count > 0 || panel.ft_searching { let _ = count.push('+'); }
     let _ = write!(count, "{}", stats.count);
     let mut peak = String::<9>::new();
     let _ = write!(peak, "(max.{})", stats.peak);

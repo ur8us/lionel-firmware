@@ -615,17 +615,9 @@ impl Drop for Workspace {
     }
 }
 
-const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
-const FT8_EXTRA_HISTORY: usize = 16 * TIMED_HISTORY_SAMPLES;
-const FT8_SRAM_HISTORY: usize = 54_000;
-
-// The search must yield before the history overwrites the next slot's pre-roll.
-fn ft8_search_limits(history_samples: usize, extra: bool) -> (u64, u32, u64) {
-    if extra && history_samples >= FT8_EXTRA_HISTORY { (13_200_000, 13_600_000, 13_750_000) }
-    else if history_samples >= FT8_EXTENDED_HISTORY { (11_000_000, 11_400_000, 11_750_000) }
-    else if history_samples >= FT8_SRAM_HISTORY { (3_300_000, 3_550_000, 11_750_000) }
-    else { (1_600_000, 1_850_000, 11_750_000) }
-}
+use astra918_firmware::lionel_decoder::{
+    FT8_EXTENDED_HISTORY, FT8_EXTRA_HISTORY, FT8_SRAM_HISTORY, Ft8SearchWindow,
+};
 
 struct TimedSession<'a> {
     decoder: TimedDecoder<'a>,
@@ -1025,6 +1017,14 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let scrolling_history = kind.uses_message_history();
     let join_current_slot = kind.uses_message_history();
     let mut ft8_tuning = 0u32;
+    let live_count = kind.ft_mode().is_some();
+    let publish_stats = |stats| {
+        TIMED_LAST_COUNT.lock(|state| {
+            if DECODER_COMMAND.load(Ordering::Acquire) == command {
+                state.borrow_mut().update(kind, stats);
+            }
+        });
+    };
     let mut next_history_message = 0;
     let mut last_report = 0u32;
     let mut rds_rate_window = None;
@@ -1038,6 +1038,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 .is_err();
         }
         if let DecoderSession::Timed(timed) = &mut session {
+            let previous_messages = timed.messages.len();
             if let Some(slot) = fst_search_slot
                 && let TimedDecoder::Fst4w(decoder) = &mut timed.decoder
                 && decoder.poll(&mut timed.messages)
@@ -1092,25 +1093,25 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     core::task::Poll::Pending => {}
                 }
             }
+            if completed_slot.is_some() || (live_count && timed.messages.len() != previous_messages) {
+                publish_stats(slot_stats(timed.messages.iter().filter_map(|m| m.start_ms), search_nominal_ms));
+            }
             if let Some(slot) = completed_slot.take() {
                 history_slot = slot;
-                let stats = slot_stats(timed.messages.iter().filter_map(|m| m.start_ms), search_nominal_ms);
-                TIMED_LAST_COUNT.lock(|state| {
-                    if DECODER_COMMAND.load(Ordering::Acquire) == command {
-                        state.borrow_mut().completed(kind, stats);
-                    }
-                });
                 defmt::debug!("timed {} slot={} decoded={}", kind.name(), slot, timed.messages.len());
                 timed_result_ready = true;
-                next_history_message = 0;
+                if !live_count { next_history_message = 0; }
                 last_page = u32::MAX;
             }
         }
-        if scrolling_history && timed_result_ready
+        if scrolling_history && (timed_result_ready || (live_count && ft_pending))
             && let DecoderSession::Timed(TimedSession { messages, .. }) = &session
         {
             // Retry when the small result channel fills. Each line is appended once.
-            while next_history_message < messages.len().max(1) {
+            // FT searches append verified results during the search. Publish an empty
+            // result only after the search closes, and retry a full channel.
+            let available = messages.len().max(usize::from(timed_result_ready));
+            while next_history_message < available {
                 let result = if messages.is_empty() {
                     DecoderResult {
                         generation: command, kind, page: 0, page_count: 1,
@@ -1392,7 +1393,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // available. The two-second SRAM layout retains its original
                     // deadline and can pad the earliest part of the pre-roll.
                     let grace_us = match kind {
-                        DecoderKind::Ft8 => ft8_search_limits(timed_history.len(), ft_extra_slot).1,
+                        DecoderKind::Ft8 => Ft8SearchWindow::new(timed_history.len(), ft_extra_slot).handover_phase_us,
                         DecoderKind::Ft2 => 1_000_000,
                         _ => 0,
                     };
@@ -1465,13 +1466,23 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 // Catch up in short slices. Incoming PCM stays in the same ring
                 // until the historical samples ahead of it have been consumed.
                 let mut filled_in_replay = false;
+                #[cfg(feature = "drm-hf")]
+                let mut buffered_tail = 0;
                 if timed_collecting && replay_pending != 0 {
                     let started = Instant::now();
                     let mut pos = (timed_head + timed_history.len() - replay_pending) % timed_history.len();
-                    for _ in 0..replay_pending.min(512) {
+                    // Finish the backlog promptly after the longer Extra search.
+                    let batch = if ft_extra_slot && timed_history.len() >= FT8_EXTRA_HISTORY {
+                        768
+                    } else {
+                        512
+                    };
+                    for _ in 0..replay_pending.min(batch) {
                         replay_pending -= 1;
                         if decoder.push(timed_history.read(pos)) {
                             filled_in_replay = true;
+                            #[cfg(feature = "drm-hf")]
+                            { buffered_tail = replay_pending; }
                             replay_pending = 0;
                             break;
                         }
@@ -1483,6 +1494,12 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     }
                 }
                 for sample in &block.samples[..usize::from(block.len)] {
+                    #[cfg(feature = "drm-hf")]
+                    if let Some(search) = &mut extra
+                        && let TimedDecoder::Ft(ft) = decoder
+                    {
+                        search.push_tail(ft, *sample);
+                    }
                     timed_history.write(timed_head, *sample);
                     timed_head = (timed_head + 1) % timed_history.len();
                     timed_len = (timed_len + 1).min(timed_history.len());
@@ -1495,16 +1512,19 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         timed_collecting = false;
                         if matches!(decoder, TimedDecoder::Ft(_)) {
                             timed_messages.clear();
+                            publish_stats(Default::default());
+                            next_history_message = 0;
+                            history_slot = timed_slot.unwrap_or(0);
                             timed_result_ready = false;
                             // Bound optional work by the available audio history.
                             ft_deep_until_us = 0;
                             ft_extra_slot = false;
                             if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth.uses_deep()))
-                                && let Some((_, phase_us)) = slot {
+                                && let Some((capture_slot, phase_us)) = slot {
                                 ft_extra_slot = UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth == astra918_firmware::lionel::Ft8Depth::Extra));
-                                let (deadline, _, max_search) = ft8_search_limits(timed_history.len(), ft_extra_slot);
-                                ft_deep_until_us = (block.capture_read_us + (period_us - u64::from(phase_us)) + deadline)
-                                    .min(Instant::now().as_micros() + max_search);
+                                let window = Ft8SearchWindow::new(timed_history.len(), ft_extra_slot);
+                                ft_deep_until_us = window.deadline(Instant::now().as_micros(),
+                                    block.capture_read_us, phase_us, timed_slot == Some(capture_slot));
                             }
                             #[cfg(feature = "drm-hf")]
                             {
@@ -1512,7 +1532,23 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                                 if kind == DecoderKind::Ft8 && ft_deep_until_us > Instant::now().as_micros()
                                     && ft_extra_slot
                                     && let (TimedDecoder::Ft(ft), Some(slot)) = (&*decoder, timed_slot) {
-                                    extra = lionel_ft8_extra::Search::start(ft, command, slot as u32, ft8_tuning, ft_deep_until_us);
+                                    extra = lionel_ft8_extra::Search::start(
+                                        ft, command, slot as u32, ft8_tuning, ft_deep_until_us,
+                                    );
+                                    if filled_in_replay && let Some(search) = &mut extra
+                                        && let TimedDecoder::Ft(ft) = decoder
+                                    {
+                                        // Catch-up completed before the current sample.
+                                        // Include the remaining historical audio and
+                                        // the current sample in chronological order.
+                                        let len = timed_history.len();
+                                        let start = (timed_head + len - buffered_tail - 1) % len;
+                                        for offset in 0..=buffered_tail {
+                                            if !search.needs_tail() { break; }
+                                            let extension = timed_history.read((start + offset) % len);
+                                            search.push_tail(ft, extension);
+                                        }
+                                    }
                                 }
                             }
                             primary_done = false;
@@ -1907,18 +1943,19 @@ async fn audio_task(mut output: AudioIn<'_>) {
         }
         let mut packet = [0; MAX_PACKET_BYTES];
         let count = if READY.load(Ordering::Acquire) {
-            AUDIO.lock(|q| q.borrow_mut().packet(&mut packet))
+            // Establish the narrowband reserve before the user opens a decoder.
+            // Increasing it on FT8 entry is too late for the first display redraw.
+            let narrow = SPEAKER_RATE.load(Ordering::Acquire) == 12_000;
+            AUDIO.lock(|q| q.borrow_mut().packet_for_capture(&mut packet, narrow))
         } else {
             24
         };
-        let result = select(
-            AUDIO_CHANGED.wait(),
-            with_timeout(Duration::from_millis(4), output.write(&packet[..count])),
-        )
-        .await;
-        match result {
+        // The endpoint waits until the previous packet has been taken. Keep
+        // this packet until then. Suspend, reset and interface changes signal
+        // AUDIO_CHANGED and invalidate any old packet.
+        match select(AUDIO_CHANGED.wait(), output.write(&packet[..count])).await {
             Either::First(()) => queued = false,
-            Either::Second(Ok(Ok(()))) => {
+            Either::Second(Ok(())) => {
                 // The RP USB driver waits for the previous buffer to be
                 // returned by the controller before another write succeeds.
                 if queued {
@@ -1926,7 +1963,7 @@ async fn audio_task(mut output: AudioIn<'_>) {
                 }
                 queued = true;
             }
-            Either::Second(_) => {}
+            Either::Second(Err(_)) => queued = false,
         }
     }
 }
@@ -2213,6 +2250,8 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
     let mut status_at = Instant::now();
     let mut selected_decoder = None;
     let mut counted_decoder = None;
+    let mut ft8_history_changed = false;
+    let mut ft8_history_painted = Instant::now();
     let mut ready_decoder = None;
     #[cfg(all(feature = "drm-hf", not(feature = "basic-receiver")))]
     let mut scan: Option<lionel_drm_scan::Scan> = None;
@@ -2417,7 +2456,11 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             counted_decoder = counting;
             if panel.last_slot != count {
                 panel.last_slot = count;
-                dirty |= panel.shows_decoder_cycle();
+                if desired_decoder == Some(DecoderKind::Ft8) && panel.screen == Screen::DecoderHistory {
+                    ft8_history_changed = true;
+                } else {
+                    dirty |= panel.shows_decoder_cycle();
+                }
             }
         }
         DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
@@ -2591,7 +2634,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             {
                 if let Some(text) = result.history_text() {
                     panel.add_received_messages(text);
-                    dirty |= panel.screen == Screen::DecoderHistory;
+                    if panel.screen == Screen::DecoderHistory {
+                        if result.kind == DecoderKind::Ft8 { ft8_history_changed = true; }
+                        else { dirty = true; }
+                    }
                 } else {
                     panel.decoder_page_count = result.page_count.max(1);
                     if panel.decoder_page >= panel.decoder_page_count {
@@ -2604,6 +2650,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 }
             }
             cortex_m::asm::sev();
+        }
+        // A busy FT8 slot can deliver several verified messages in one burst.
+        // Batch just the automatic list paints. Touch and navigation keep
+        // their ordinary redraw path, and every message is added immediately.
+        if ft8_history_changed && ft8_history_painted.elapsed() >= Duration::from_millis(650) {
+            dirty |= panel.screen == Screen::DecoderHistory && desired_decoder == Some(DecoderKind::Ft8);
+            ft8_history_changed = false;
+            ft8_history_painted = Instant::now();
         }
         while !pending_ui.is_full() && !UI_REQUESTS.is_full()
             && let Ok((generation, clock)) = DECODER_CLOCK.try_receive()
@@ -3320,6 +3374,11 @@ async fn engine_task(mut capture: capture::Capture) {
                 // At 120 ksps this drains about three 64-sample blocks per wake.
                 Some(DecoderKind::DrmVhf) => 1_500,
                 Some(DecoderKind::DrmHf) => 1_000,
+                // FT8 takes 2.67 ms to fill one 64-sample I/Q block at 24 ksps.
+                // DMA continues collecting while the worker runs between polls.
+                #[cfg(not(feature = "basic-receiver"))]
+                None if audio_generation & DECODER_MASK == DecoderKind::Ft8 as u32
+                    && stream_settings.is_some_and(|s| matches!(s.mode, Mode::Usb | Mode::Lsb)) => 800,
                 _ => 100,
             };
             #[cfg(not(feature = "drm-hf"))]
@@ -3813,19 +3872,22 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Output<'stat
             Timer::after_millis(1).await;
             continue;
         }
+        // The narrow modes share the same uninterrupted 12 kHz stream across
+        // decoder menu changes. Prime enough PCM for an Extra waveform transfer.
+        let reserve_ms = if rate == 12_000 { 80 } else { astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS };
+        let target = (rate * reserve_ms / 1000) as usize;
         if current_rate != rate {
             SPEAKER_PRIMED.store(false, Ordering::Release);
             amplifier.set_low();
             current_rate = rate;
             clock = ClockSteering::with_system_clock(
                 rate,
-                (rate * astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS / 1000) as usize,
+                target,
                 system_hz,
             );
             running = false;
         }
         let count = (rate * speaker::BANK_MS / 1000) as usize;
-        let target = (rate * astra918_firmware::lionel_clock::SPEAKER_RESERVE_MS / 1000) as usize;
         #[cfg(feature = "drm-hf-audio")]
         let drm = lionel_drm_runtime::playback_active();
         if !running {
@@ -3885,15 +3947,18 @@ async fn speaker_task(mut speaker: speaker::Speaker, mut amplifier: Output<'stat
                 amplifier.set_low();
                 if speaker.stop_dma().is_ok() {
                     speaker.reset_data();
+                } else {
+                    SPEAKER_RATE.store(0, Ordering::Release);
+                    READY.store(false, Ordering::Release);
+                    RX_FAULT.store(true, Ordering::Release);
                 }
+                // A late speaker bank can be re-primed locally. Restarting the
+                // RF stream here also discards a good FT8 slot and USB audio.
                 SPEAKER.lock(|q| q.borrow_mut().clear());
-                SPEAKER_RATE.store(0, Ordering::Release);
-                READY.store(false, Ordering::Release);
-                RX_FAULT.store(true, Ordering::Release);
                 SPEAKER_DMA_STALLS.fetch_add(1, Ordering::Relaxed);
                 running = false;
                 output_stall.reset();
-                defmt::warn!("speaker DMA missed a bank or stalled; receiver will retry");
+                defmt::warn!("speaker DMA missed a bank or stalled; re-priming playback");
                 continue;
             }
         };
@@ -4335,6 +4400,9 @@ async fn main(spawner: Spawner) {
         && let Some((base, decoder_bytes)) = psram_window
     {
         lionel_drm_runtime::init(base, decoder_bytes);
+        if let Some(queue) = AudioQueue::with_audio_reserve() {
+            AUDIO.lock(|q| *q.borrow_mut() = queue);
+        }
     }
     #[cfg(all(feature = "usb-drive", not(feature = "basic-receiver")))]
     {
@@ -4394,7 +4462,10 @@ async fn main(spawner: Spawner) {
     let speaker = speaker::Speaker::new(
         p.PIO2, p.DMA_CH2, p.DMA_CH3, p.PIN_1, p.PIN_3, p.PIN_4, p.PIN_5, Irqs,
     );
-    realtime.spawn(speaker_task(speaker, amplifier).unwrap());
+    // A long demodulation slice must not delay refilling the other 16 ms
+    // speaker bank. The shared DMA handler only acknowledges events and wakes tasks.
+    embassy_rp::interrupt::DMA_IRQ_0.set_priority(embassy_rp::interrupt::Priority::P2);
+    usb_audio_spawner.spawn(speaker_task(speaker, amplifier).unwrap());
     #[cfg(feature = "freedv")]
     spawner.spawn(lionel_freedv_runtime::audio_task().unwrap());
     #[cfg(not(feature = "basic-receiver"))]
