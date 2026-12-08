@@ -66,6 +66,7 @@ The table is sorted by the PC total column.
 | JTDX 2.2.159 real-time | 652 | 346 | 866 | — | **1,864** | — | 0.594 s |
 | Lionel Deep | 662 | 305 | 776 | **1,743** | **1,755** | 10.37 s | 0.190 s |
 | WSJT-X 3.0.2 Fast | 575 | 296 | 761 | — | **1,632** | — | 0.720 s |
+| MixW4 FT8 (2021, 3 threads) | 506 | 288 | 719 | — | **1,513** | — | 0.200 s |
 | Lionel Normal | 409 | 196 | 504 | **1,109** | **1,109** | 0.71 s | 0.011 s |
 | Upstream `ft8_lib` (PC reference) | 388 | 180 | 476 | — | **1,044** | — | 0.014 s |
 
