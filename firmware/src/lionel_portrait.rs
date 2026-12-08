@@ -78,6 +78,10 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if screen == Screen::Decoders && crate::lionel_cw_ui::entry().contains(Point::new(x.into(), y.into())) {
         return Some((55, 40));
     }
+    if screen == Screen::More && (460..532).contains(&y) && (5..167).contains(&x) {
+        let logical_x = if x < 86 { 510 } else if x < 88 { 556 } else { 600 };
+        return Some((logical_x, 130));
+    }
     if screen == Screen::DecoderHistory {
         return crate::lionel_ui::portrait_history_point(x, y);
     }
@@ -556,6 +560,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     let labels: [&str; 6] = match panel.screen {
         Screen::More | Screen::MoreNext => panel.more_labels(),
+        Screen::Demo => ["CW DECODE", "", "", "", "", ""],
         Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE..."],
         Screen::DecodersMore => [
             "FT4",
@@ -654,6 +659,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         bounds.into_styled(btn).draw(target)?;
         crate::lionel_ui::draw_menu_label(target, "USB DRIVE", bounds, Rgb565::WHITE)?;
         press_outline(target, panel, crate::lionel_ui::MORE_USB_DRIVE, bounds)?;
+    }
+    if panel.screen == Screen::More && !cfg!(feature = "basic-receiver") {
+        crate::lionel_ui::draw_more_demo_buttons(target, panel, true, btn)?;
     }
     Ok(())
 }

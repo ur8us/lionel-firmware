@@ -1,6 +1,6 @@
 //! Frequency-anchored text lanes for the visual Morse decoder.
 use crate::lionel_cw::LANES;
-use crate::lionel_ui::{NAVIGATION, Panel};
+use crate::lionel_ui::{NAVIGATION, Panel, Screen};
 use core::fmt::Write;
 use embedded_graphics::{
     mono_font::{
@@ -9,7 +9,7 @@ use embedded_graphics::{
     },
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::{Line, PrimitiveStyle, Rectangle},
+    primitives::{PrimitiveStyle, Rectangle},
     text::Text,
 };
 
@@ -29,8 +29,7 @@ pub(crate) fn portrait_back_point(x: u16, y: u16) -> Option<(u16, u16)> {
         .then_some((600, 20))
 }
 
-// Pack nearby labels while preserving their frequency order. The leader line
-// always ends at the original carrier position, even for a cluster at an edge.
+// Pack nearby text lanes while preserving their frequency order.
 fn pack(points: &mut [i32], sizes: &[i32], low: i32, high: i32) {
     let mut edge = low;
     for (p, &size) in points.iter_mut().zip(sizes) {
@@ -71,23 +70,27 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
 ) -> Result<(), D::Error> {
     let green = Rgb565::new(18, 60, 24);
     let muted = Rgb565::new(16, 39, 20);
-    let grid = PrimitiveStyle::with_stroke(Rgb565::new(5, 20, 19), 1);
     let small = MonoTextStyle::new(&FONT_6X10, muted);
     let stations = &panel.cw_view.stations;
     let n = stations.len();
+    let demo = panel.screen == Screen::CwDemo;
     let mut label = heapless::String::<32>::new();
     Text::new(
-        "CW VISUAL",
+        if demo { "CW DEMO" } else { "CW VISUAL" },
         Point::new(7, 19),
         MonoTextStyle::new(&FONT_10X20, green),
     )
     .draw(d)?;
-    let _ = write!(
-        label,
-        "{}.{:03} MHz",
-        settings.frequency / 1_000_000,
-        settings.frequency / 1000 % 1000
-    );
+    if demo {
+        let _ = label.push_str(crate::lionel_cw_demo::BAND_LABEL);
+    } else {
+        let _ = write!(
+            label,
+            "{}.{:03} MHz",
+            settings.frequency / 1_000_000,
+            settings.frequency / 1000 % 1000
+        );
+    }
     Text::new(
         &label,
         if portrait {
@@ -113,12 +116,32 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     let b = back(portrait);
     b.into_styled(PrimitiveStyle::with_fill(Rgb565::new(3, 14, 16)))
         .draw(d)?;
-    Text::new(
-        "< BACK",
-        b.center() - Point::new(24, -4),
-        MonoTextStyle::new(&FONT_8X13_BOLD, NAVIGATION),
-    )
-    .draw(d)?;
+    let button = MonoTextStyle::new(&FONT_8X13_BOLD, NAVIGATION);
+    if demo {
+        label.clear();
+        let _ = write!(label, "{}s", panel.cw_demo_seconds);
+        Text::new("< BACK", b.center() - Point::new(24, 2), button).draw(d)?;
+        Text::new(
+            &label,
+            b.center() + Point::new(-(label.len() as i32 * 4), 14),
+            button,
+        )
+        .draw(d)?;
+        if !panel.decoder_text.is_empty() {
+            Text::new(
+                &panel.decoder_text,
+                if portrait {
+                    Point::new(6, 73)
+                } else {
+                    Point::new(180, 62)
+                },
+                small,
+            )
+            .draw(d)?;
+        }
+    } else {
+        Text::new("< BACK", b.center() - Point::new(24, -4), button).draw(d)?;
+    }
     if panel.pressed_key() == Some(0) {
         b.into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 2))
             .draw(d)?;
@@ -195,7 +218,6 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     );
     for j in 0..n {
         let s = &stations[if portrait { n - 1 - j } else { j }];
-        let anchor = axis(s.hz.into());
         let start = points[j];
         let center = start + sizes[j] / 2;
         let font = if dense[j] {
@@ -204,40 +226,24 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
             &FONT_8X13_BOLD
         };
         let cell = font.character_size.width as usize;
-        label.clear();
-        let _ = write!(label, "{}", s.hz);
         if portrait {
-            let _ = label.push_str(" Hz");
-            Line::new(Point::new(29, anchor), Point::new(49, center))
-                .into_styled(grid)
-                .draw(d)?;
-            Text::new(&label, Point::new(52, center - 3), small).draw(d)?;
             let s = s.text.trim_end();
-            let line = &s[s.len().saturating_sub(116 / cell)..];
+            let line = &s[s.len().saturating_sub(123 / cell)..];
             let x = 169 - (line.len() * cell) as i32;
             Text::new(
                 line,
-                Point::new(x, center + 12),
+                Point::new(x, center + font.character_size.height as i32 / 2 - 1),
                 MonoTextStyle::new(font, green),
             )
             .draw(d)?;
         } else {
-            Line::new(Point::new(anchor, 145), Point::new(center, 129))
-                .into_styled(grid)
-                .draw(d)?;
-            Text::new(
-                &label,
-                Point::new(center - 3 * label.len() as i32, 124),
-                small,
-            )
-            .draw(d)?;
             let rows = wrapped(&s.text, (sizes[j] as usize - 2) / cell);
             for (row, line) in rows.iter().rev().enumerate() {
                 Text::new(
                     line,
                     Point::new(
                         start,
-                        108 - row as i32 * (font.character_size.height as i32 + 1),
+                        128 - row as i32 * (font.character_size.height as i32 + 1),
                     ),
                     MonoTextStyle::new(font, if row == 0 { green } else { Rgb565::WHITE }),
                 )
@@ -308,6 +314,50 @@ mod navigation {
             p.up(x, y, cw);
             assert_eq!(p.screen, Screen::Decoders);
             assert_eq!(restore_station_settings(cw, settings), settings);
+        }
+    }
+
+    #[cfg(not(feature = "basic-receiver"))]
+    #[test]
+    fn demo_menu_is_available_in_both_orientations_without_psram() {
+        let settings = Settings {
+            mode: Mode::Wfm,
+            frequency: 88_400_000,
+            ..Settings::default()
+        };
+        for portrait in [false, true] {
+            let mut panel = Panel::default();
+            panel.screen = Screen::More;
+            for (landscape, vertical, destination) in [
+                ((510, 130), (40, 500), Screen::Demo),
+                ((200, 42), (86, 100), Screen::CwDemo),
+                ((600, 20), (86, 620), Screen::Demo),
+            ] {
+                let (x, y) = if portrait && panel.screen == Screen::CwDemo {
+                    portrait_back_point(vertical.0, vertical.1).unwrap()
+                } else if portrait {
+                    crate::lionel_portrait::logical(panel.screen, vertical.0, vertical.1).unwrap()
+                } else {
+                    landscape
+                };
+                panel.down(x, y);
+                assert!(panel.up(x, y, settings).is_none());
+                assert_eq!(panel.screen, destination);
+                if destination == Screen::CwDemo {
+                    assert_eq!(panel.active_decoder(), Some(DecoderKind::CwDemo));
+                    assert_eq!(panel.cw_demo_seconds, crate::lionel_cw_demo::SECONDS);
+                }
+            }
+            panel.screen = Screen::More;
+            panel.drm_available = true;
+            let (x, y) = if portrait {
+                crate::lionel_portrait::logical(Screen::More, 126, 500).unwrap()
+            } else {
+                (600, 130)
+            };
+            panel.down(x, y);
+            panel.up(x, y, settings);
+            assert_eq!(panel.screen, Screen::MoreNext);
         }
     }
 }

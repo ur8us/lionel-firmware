@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+const { readFileSync, writeFileSync } = require('node:fs');
+const { extname, resolve } = require('node:path');
+const { parseArgs } = require('node:util');
+const { createContext, runInContext } = require('node:vm');
+
+const HELP = `ut2uz generator
+Usage: scripts/ut2uz-generator [options] 'CQ DE WC4J'
+
+Runs the local UT2UZ Custom CW player with explicit settings. Prints JSON
+with the text, pitch, and signed durations in samples. Positive values
+are key-down tones. Negative values are pauses. Values may be fractional.
+
+  --wpm N             Exact sending speed (default 20)
+  --tone HZ           Audio pitch (default 700)
+  --weight PERCENT    Keying weight (default 50)
+  --dah N             Dash slider value in dot units (default 3)
+  --pause N           Letter pause slider value in dot units (default 3)
+  --word-spacing N    Multiplier for the added word pause (default 1)
+  --rate HZ           Sample rate (default 12000)
+  --tail-ms N         Extra silence after the browser waveform (default 0)
+  --output FILE       Write .wav or .pcm mono, or .iq interleaved I/Q, all s16le
+  --bfo HZ            I/Q center pitch for .iq (default 700)
+  --help              Show this help
+`;
+
+function number(value, name) {
+    const result = Number(value);
+    if (value.trim() === '' || !Number.isFinite(result)) {
+        throw new Error(`--${name} must be a finite number`);
+    }
+    return result;
+}
+
+function loadPlayer(sampleRate) {
+    // Load the local browser scripts with the small part of Web Audio
+    // that createToneBuffer uses. Keep its rendering and rounding intact.
+    let sequence;
+    const math = Object.create(Math);
+    const context = createContext({
+        navigator: {},
+        window: {},
+        Math: math,
+        console: {
+            log(value) {
+                if (Array.isArray(value)) sequence = value;
+            },
+        },
+        AudioContext: class {
+            sampleRate = sampleRate;
+
+            createBuffer(channels, frames) {
+                if (channels !== 1) throw new Error('expected UT2UZ mono audio');
+                const samples = new Float32Array(frames);
+                return { getChannelData: () => samples };
+            }
+        },
+    });
+    for (const name of ['morse.js', 'charsCustom.js']) {
+        const path = resolve(__dirname, '../ut2uz', name);
+        runInContext(readFileSync(path, 'utf8'), context, { filename: path });
+    }
+    const player = new context.Play();
+    return {
+        codes: context.Morse.codes,
+        render(text, config, carrier = Math.sin) {
+            math.sin = carrier;
+            sequence = undefined;
+            const samples = player.createToneBuffer(text, config).getChannelData(0);
+            if (!sequence) throw new Error('charsCustom.js did not log its signed duration sequence');
+            return { samples, sequence };
+        },
+    };
+}
+
+function encodeAudio(format, rate, inPhase, quadrature, tailSamples) {
+    const wav = format === '.wav';
+    const channels = quadrature ? 2 : 1;
+    const bytesPerSample = 2 * channels;
+    const size = (inPhase.length + tailSamples) * bytesPerSample;
+    if (wav && size > 0xffffffff - 36) throw new Error('audio is too large for RIFF WAV');
+    const headerSize = wav ? 44 : 0;
+    const buffer = Buffer.alloc(headerSize + size);
+    if (wav) {
+        buffer.write('RIFF', 0);
+        buffer.writeUInt32LE(size + 36, 4);
+        buffer.write('WAVEfmt ', 8);
+        buffer.writeUInt32LE(16, 16);
+        buffer.writeUInt16LE(1, 20);
+        buffer.writeUInt16LE(channels, 22);
+        buffer.writeUInt32LE(rate, 24);
+        buffer.writeUInt32LE(rate * bytesPerSample, 28);
+        buffer.writeUInt16LE(bytesPerSample, 32);
+        buffer.writeUInt16LE(16, 34);
+        buffer.write('data', 36);
+        buffer.writeUInt32LE(size, 40);
+    }
+    const pcm = (value) => Math.round(Math.max(-1, Math.min(1, value)) * 32767);
+    for (let i = 0; i < inPhase.length; i++) {
+        const offset = headerSize + i * bytesPerSample;
+        buffer.writeInt16LE(pcm(inPhase[i]), offset);
+        if (quadrature) buffer.writeInt16LE(pcm(quadrature[i]), offset + 2);
+    }
+    return buffer;
+}
+
+function main() {
+    const options = Object.fromEntries(Object.entries({
+        wpm: '20', tone: '700', weight: '50', dah: '3', pause: '3',
+        'word-spacing': '1', rate: '12000', 'tail-ms': '0', bfo: '700',
+    }).map(([name, value]) => [name, { type: 'string', default: value }]));
+    const { values, positionals } = parseArgs({
+        options: { ...options, output: { type: 'string' }, help: { type: 'boolean' } },
+        allowPositionals: true,
+    });
+    if (values.help) {
+        process.stdout.write(HELP);
+        return;
+    }
+    if (positionals.length !== 1 || !positionals[0].trim()) {
+        throw new Error('give one nonempty quoted text argument');
+    }
+    const text = positionals[0];
+    const rate = number(values.rate, 'rate');
+    const tone = number(values.tone, 'tone');
+    const wpm = number(values.wpm, 'wpm');
+    const weight = number(values.weight, 'weight');
+    const dah = number(values.dah, 'dah');
+    const pause = number(values.pause, 'pause');
+    const wordSpacing = number(values['word-spacing'], 'word-spacing');
+    const tailMs = number(values['tail-ms'], 'tail-ms');
+    const format = values.output === undefined ? undefined : extname(values.output).toLowerCase();
+    if (format !== undefined && !['.wav', '.pcm', '.iq'].includes(format)) {
+        throw new Error('--output must end in .wav, .pcm, or .iq');
+    }
+    if (!Number.isInteger(rate) || rate <= 0 || rate > 0x7fffffff) {
+        throw new Error('--rate must be a positive sample rate in whole Hz');
+    }
+    if (tone <= 0 || tone >= rate / 2) throw new Error('--tone must be inside the audio Nyquist range');
+    if (wpm <= 0 || weight <= 0 || weight >= 100 || wordSpacing <= 0 || tailMs < 0) {
+        throw new Error('speed and word spacing must be positive, weight between 0 and 100, and tail nonnegative');
+    }
+    const w = weight * 0.02;
+    const config = { wpm, tone, t1: w, t2: dah + w - 1, t3: 2 - w, t4: pause + 1 - w, word_spacing: wordSpacing };
+    if (config.t2 <= 0 || config.t4 <= 0) throw new Error('dash and letter pause must have positive durations');
+
+    const bfo = number(values.bfo, 'bfo');
+    if (format === '.iq' && (bfo < 0 || bfo >= rate / 2)) {
+        throw new Error('--bfo must be inside the audio Nyquist range');
+    }
+    const player = loadPlayer(rate);
+    for (const character of text) {
+        if (character !== ' ' && !Object.hasOwn(player.codes, character.toUpperCase())) {
+            throw new Error(`unsupported Morse character ${JSON.stringify(character)}`);
+        }
+    }
+
+    // I + jQ at (audio pitch − BFO) follows Lionel's cw_replay convention.
+    const rendered = format === '.iq'
+        ? player.render(text, { ...config, tone: tone - bfo }, Math.cos)
+        : player.render(text, config);
+    const tailSamples = Math.round(tailMs * rate / 1000);
+    if (format !== undefined) {
+        const quadrature = format === '.iq' ? player.render(text, { ...config, tone: tone - bfo }).samples : null;
+        writeFileSync(values.output, encodeAudio(format, rate, rendered.samples, quadrature, tailSamples), { flag: 'wx' });
+    }
+    const report = {
+        text,
+        tone_hz: tone,
+        wpm,
+        sample_rate_hz: rate,
+        tone_units: { dit: config.t1, dah: config.t2, element_pause: config.t3, letter_pause: config.t4, word_pause: 7 * wordSpacing },
+        sequence_samples: rendered.sequence,
+        sample_count: rendered.samples.length + tailSamples,
+        tail_samples: tailSamples,
+    };
+    if (format === '.iq') report.bfo_hz = bfo;
+    console.log(JSON.stringify(report, null, 2));
+}
+
+try {
+    main();
+} catch (error) {
+    console.error(`ut2uz generator: ${error.message}`);
+    process.exitCode = 1;
+}

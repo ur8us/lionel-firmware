@@ -74,6 +74,7 @@ const FT8_DEPTH: u8 = PRESET_NEXT + 1;
 pub(crate) const MORE_USB_DRIVE: u8 = 7;
 pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(feature = "basic-receiver")));
 pub(crate) const CW_VISUAL_KEY: u8 = 45;
+pub(crate) const MORE_DEMO_KEY: u8 = 46;
 const MORE_LANDSCAPE_BACK: Rectangle = Rectangle::new(Point::new(1, 87), Size::new(126, 84));
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
@@ -234,6 +235,8 @@ pub enum Screen {
     MoreNext,
     AudioSpectrum,
     Mt63Settings,
+    Demo,
+    CwDemo,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -351,6 +354,7 @@ pub struct HomeRds {
 #[derive(Default)]
 pub struct Panel {
     pub cw_view: crate::lionel_cw::View,
+    pub cw_demo_seconds: u8,
     #[cfg(feature = "touch-trace")]
     pub touch_dots: [Option<crate::lionel_touch::Point>; 2],
     pub screen: Screen,
@@ -449,7 +453,8 @@ impl Panel {
     }
 
     pub fn is_visual_cw(&self) -> bool {
-        self.screen == Screen::Decoder && self.decoder == Some(crate::lionel_decoder::DecoderKind::Cw)
+        self.screen == Screen::CwDemo
+            || self.screen == Screen::Decoder && self.decoder == Some(crate::lionel_decoder::DecoderKind::Cw)
     }
     pub(crate) fn is_dmr_view(&self) -> bool {
         self.screen == Screen::Decoder
@@ -559,6 +564,7 @@ impl Panel {
             | Screen::StationDecoder | Screen::DecoderStations => self.decoder,
             Screen::Spectrum => Some(DecoderKind::Spectrum),
             Screen::AudioSpectrum => Some(DecoderKind::AudioSpectrum),
+            Screen::CwDemo => Some(DecoderKind::CwDemo),
             Screen::Drm | Screen::DrmServices | Screen::DrmJournaline => {
                 self.decoder.or(Some(crate::lionel_decoder::DecoderKind::DrmHf))
             }
@@ -741,7 +747,7 @@ impl Panel {
         } else if cfg!(feature = "basic-receiver") {
             ["SETTINGS", "", "", "", "", ""]
         } else {
-            ["SETTINGS", "DECODERS", "RDS", "RF SPC", "AUDIO SPC", if self.drm_available { "MORE..." } else { "" }]
+            ["SETTINGS", "DECODERS", "RDS", "RF SPC", "AUDIO SPC", ""]
         }
     }
 
@@ -899,6 +905,11 @@ impl Panel {
         if self.is_visual_cw() {
             return crate::lionel_cw_ui::back(false).contains(Point::new(x.into(), y.into())).then_some(0);
         }
+        if self.screen == Screen::More && x >= 470 && y >= 86 && !cfg!(feature = "basic-receiver") {
+            let point = Point::new(x.into(), y.into());
+            return more_demo_buttons(false, self.drm_available)
+                .find_map(|(key, bounds)| bounds.contains(point).then_some(key));
+        }
         if self.screen == Screen::Decoders && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into())) {
             return Some(CW_VISUAL_KEY);
         }
@@ -1017,6 +1028,7 @@ impl Panel {
         let key = 1 + ((x - 128) / 171).min(2) as u8 + 3 * u8::from(y >= 86);
         match self.screen {
             Screen::More | Screen::MoreNext if self.more_labels()[usize::from(key - 1)].is_empty() => None,
+            Screen::Demo if key != 1 => None,
             Screen::Step if usize::from(key) > CW_STEPS.len() => None,
             Screen::Time if key == 6 => None,
             _ => Some(key),
@@ -1237,6 +1249,11 @@ impl Panel {
             self.screen = match screen {
                 Screen::More => Screen::Home,
                 Screen::MoreNext => Screen::More,
+                Screen::Demo => Screen::More,
+                Screen::CwDemo => {
+                    self.decoder = None;
+                    Screen::Demo
+                }
                 Screen::Spectrum | Screen::AudioSpectrum => Screen::More,
                 Screen::RdsDetails => {
                     self.decoder = None;
@@ -1336,6 +1353,7 @@ impl Panel {
                         self.usb_drive_status = UsbDriveStatus::Preparing;
                         self.screen = Screen::UsbDrive;
                     }
+                    _ if key == MORE_DEMO_KEY => self.screen = Screen::Demo,
                     0 => self.screen = Screen::Settings,
                     1 => self.screen = Screen::Decoders,
                     2 => self.open_rds_details(Screen::More),
@@ -1348,11 +1366,11 @@ impl Panel {
                     _ => {}
                 },
                 Screen::MoreNext => match index {
-                    0 => {
+                    0 if self.drm_available => {
                         self.drm_station_failed = false;
                         self.screen = Screen::DrmStations;
                     }
-                    1 | 2 => {
+                    1 | 2 if self.drm_available => {
                         use crate::lionel_drm_schedule::ScanBand;
                         self.drm_scan_band = if index == 1 { ScanBand::Hf } else { ScanBand::Mf };
                         self.request_drm_scan();
@@ -1360,6 +1378,12 @@ impl Panel {
                     }
                     _ => {}
                 },
+                Screen::Demo if index == 0 && !cfg!(feature = "basic-receiver") => {
+                    self.cw_view = Default::default();
+                    self.decoder_text.clear();
+                    self.cw_demo_seconds = crate::lionel_cw_demo::SECONDS;
+                    self.screen = Screen::CwDemo;
+                }
                 Screen::DrmStations => {
                     self.drm_station_failed = false;
                     use crate::lionel_drm_schedule::ROWS;
@@ -2561,6 +2585,34 @@ pub(crate) fn more_usb_drive_bounds(portrait: bool) -> Rectangle {
     }
 }
 
+fn more_demo_buttons(portrait: bool, drm: bool) -> impl Iterator<Item = (u8, Rectangle)> {
+    let (x, y, width, height) = if portrait { (5, 460, 162, 72) } else { (471, 87, 169, 84) };
+    let demo_width = if drm { width / 2 } else { width };
+    let demo = Rectangle::new(Point::new(x, y), Size::new(demo_width, height));
+    let more = Rectangle::new(
+        Point::new(x + demo_width as i32 + 2, y),
+        Size::new(width.saturating_sub(demo_width + 2), height),
+    );
+    core::iter::once((MORE_DEMO_KEY, demo)).chain(drm.then_some((6, more)))
+}
+
+pub(crate) fn draw_more_demo_buttons<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    panel: &Panel,
+    portrait: bool,
+    style: PrimitiveStyle<Rgb565>,
+) -> Result<(), D::Error> {
+    for (key, bounds) in more_demo_buttons(portrait, panel.drm_available) {
+        let label = if key == MORE_DEMO_KEY { "DEMO" } else { "MORE..." };
+        let color = if key == MORE_DEMO_KEY { Rgb565::WHITE } else { NAVIGATION };
+        bounds.into_styled(style).draw(target)?;
+        Text::with_alignment(label, bounds.center() + Point::new(0, 5),
+            MonoTextStyle::new(&FONT_10X20, color), Alignment::Center).draw(target)?;
+        crate::lionel_portrait::press_outline(target, panel, key, bounds)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn draw_usb_drive<D: DrawTarget<Color = Rgb565>>(
     target: &mut D, status: UsbDriveStatus, portrait: bool,
 ) -> Result<(), D::Error> {
@@ -3203,6 +3255,8 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
     }
     let labels = match screen {
         Screen::More | Screen::MoreNext => panel.more_labels(),
+        Screen::Demo => ["CW DECODE", "", "", "", "", ""],
+        Screen::CwDemo => unreachable!(),
         Screen::Decoders => ["FT8", "DCF", "PINNEBERG", "RDS", "DMR", "MORE..."],
         Screen::DecodersMore => [
             "FT4",
@@ -3280,6 +3334,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             let color = if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE };
             draw_menu_label(target, label, Rectangle::new(Point::new(x+1,y+1),Size::new(169,84)), color)?;
         }
+    }
+    if screen == Screen::More && !cfg!(feature = "basic-receiver") {
+        draw_more_demo_buttons(target, panel, false, button)?;
     }
     if screen == Screen::Time {
         let mut label: String<16> = String::new();
@@ -3379,6 +3436,10 @@ impl Panel {
             return None;
         };
         if self.is_visual_cw() { return Some(crate::lionel_cw_ui::back(false)); }
+        if screen == Screen::More && matches!(key, MORE_DEMO_KEY | 6) {
+            return more_demo_buttons(false, self.drm_available)
+                .find_map(|(button, bounds)| (button == key).then_some(bounds));
+        }
         if screen == Screen::Decoders {
             if key == CW_VISUAL_KEY { return Some(more_usb_drive_bounds(false)); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }

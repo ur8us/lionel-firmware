@@ -371,13 +371,9 @@ impl<const FFT: usize, const HALF: usize> FftAnalyzer<FFT, HALF> {
         self.used = 0;
     }
 
-    /// Consecutive signed-frequency bins for narrowband carrier tracking.
-    pub(crate) fn power_bins<const N: usize>(&mut self, first: i32) -> [f32; N] {
+    pub(crate) fn complex_bins<const N: usize>(&mut self, first: i32) -> [Complex; N] {
         self.transform();
-        core::array::from_fn(|k| {
-            let (i, q) = self.samples[((first + k as i32) as usize) & (FFT - 1)];
-            i*i + q*q
-        })
+        core::array::from_fn(|k| self.samples[((first + k as i32) as usize) & (FFT - 1)])
     }
 
     /// dBFS spectrum over the specified band. Real inputs have conjugate bins

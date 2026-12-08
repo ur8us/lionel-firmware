@@ -23,6 +23,7 @@ pub mod lionel_clock;
 pub mod lionel_battery;
 pub mod lionel_codec;
 pub mod lionel_cw;
+pub mod lionel_cw_demo;
 pub mod lionel_cw_ui;
 pub mod lionel_dcf39;
 pub mod lionel_dcf77;

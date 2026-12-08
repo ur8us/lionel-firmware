@@ -326,19 +326,35 @@ impl ReceiveDsp {
 
     pub fn reset_cw_monitor(&mut self) {
         self.sideband.reset_history();
+        if let ActiveDsp::Cw(cw) = &mut self.active {
+            // The narrow filter is idle during CW Visual. Clear its history
+            // before leaving old samples behind for a later return to CW.
+            for filter in [&mut cw.i, &mut cw.q] {
+                filter.samples.fill([0.0; 513]);
+                filter.next = 0;
+            }
+        }
     }
 
     /// Translate signed I/Q to the visual decoder's audio scale before selecting
-    /// its positive 0..3 kHz band. At 12 ksps the existing Fs/4 tap fits exactly.
+    /// its positive 0..3 kHz band for both outputs. The ordinary CW listening
+    /// filter stays out of this path.
     pub fn process_cw_visual(&mut self, i: i16, q: i16) -> AudioFrame {
-        let ActiveDsp::Cw(cw) = &self.active else { return self.process(i, q) };
+        if !matches!(self.active, ActiveDsp::Cw(_)) {
+            return self.process(i, q);
+        }
+        let gated = self.gate_needed();
+        if gated {
+            self.update_gate(i, q);
+        }
+        let ActiveDsp::Cw(cw) = &mut self.active else { unreachable!() };
         let (sin, cos) = cw.oscillator();
+        cw.phase = cw.phase.wrapping_add(cw.increment);
         let (di, dq) = (f32::from(i), f32::from(q));
         self.sideband.push_iq(di * cos - dq * sin, di * sin + dq * cos);
         let monitor = self.sideband.ft_audio(false);
-        let mut frame = self.process(i, q);
-        frame.speaker = Some((f32::from(monitor) * self.gate_gain) as i16);
-        frame
+        let audio = if gated { (f32::from(monitor) * self.gate_gain) as i16 } else { monitor };
+        AudioFrame { speaker: Some(audio), usb: Some(audio), decoder: None }
     }
 
     /// ALS162 needs the sub-audible phase modulation before the NFM voice
@@ -1060,7 +1076,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cw_visual_speaker_follows_display_pitch_and_rejects_mirrored_tones() {
+    fn cw_visual_outputs_follow_display_pitch_and_reject_mirrored_tones() {
         use crate::lionel::{Mode, Settings};
         // Audio frequencies after adding the user's CW pitch to signed I/Q.
         let tones = [75, 1200, 2925, -450, 3375];
@@ -1081,7 +1097,7 @@ mod tests {
                 let (i, q) = (i as i16, q as i16);
                 let frame = monitor.process_cw_visual(i, q);
                 let filtered = normal.process(i, q);
-                assert_eq!(frame.usb, filtered.usb);
+                assert_eq!(frame.usb, frame.speaker);
                 if n >= 1200 {
                     narrow_peak = narrow_peak.max(filtered.speaker.unwrap().unsigned_abs());
                     for (hz, (re, im)) in tones.iter().zip(&mut power) {
