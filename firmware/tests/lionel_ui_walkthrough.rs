@@ -437,9 +437,11 @@ fn drm_navigation_keeps_one_session_and_requires_psram() {
     assert_eq!(panel.drm_service, Some(2));
     assert_eq!(panel.drm_channel, Channel::Mix);
     tap(&mut panel, &mut receiver, 550, 140);
-    assert_eq!(panel.screen, Screen::DrmJournaline);
-    assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
-    tap(&mut panel, &mut receiver, 50, 140);
+    if cfg!(feature = "drm-journaline") {
+        assert_eq!(panel.screen, Screen::DrmJournaline);
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
+        tap(&mut panel, &mut receiver, 50, 140);
+    }
     assert_eq!(panel.screen, Screen::Drm);
     assert_eq!(panel.active_decoder(), Some(DecoderKind::DrmHf));
     tap(&mut panel, &mut receiver, 50, 140);

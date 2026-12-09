@@ -25,6 +25,7 @@ class Uf2Validation(unittest.TestCase):
         self.assertIn("freedv", standard_features)
         self.assertIn("drm-sd", standard_features)
         self.assertNotIn("drm-hf-audio", standard_features)
+        self.assertNotIn("drm-journaline", standard_features)
         self.assertNotIn("basic-receiver", standard_features)
         self.assertEqual(basic_dir, "lionel-basic")
         self.assertEqual(basic_drm, "off")
@@ -46,6 +47,19 @@ class Uf2Validation(unittest.TestCase):
                 self.assertEqual(directory, f"drm-{drm}")
                 self.assertIn(drm_feature, features)
                 self.assertIn("freedv", features)
+
+    def test_journaline_has_a_separate_output_directory(self):
+        for drm, directory, audio in (({}, "drm-receive-journaline", False),
+                                      ({"LIONEL_DRM": "audio"}, "drm-audio-journaline", True)):
+            with self.subTest(drm=drm):
+                result, features, *_ = build_variant({**drm, "LIONEL_DRM_JOURNALINE": "1"})
+                self.assertEqual(result, directory)
+                self.assertIn("drm-journaline", features)
+                self.assertEqual("drm-hf-audio" in features, audio)
+        for options in ({"LIONEL_DRM_JOURNALINE": "yes"},
+                        {"LIONEL_BASIC_RECEIVER": "1", "LIONEL_DRM_JOURNALINE": "1"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build_variant(options)
 
     def test_cargo_executable_uses_reported_path(self):
         manifest = Path("/workspace/firmware/Cargo.toml")

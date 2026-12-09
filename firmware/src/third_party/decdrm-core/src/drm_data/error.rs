@@ -23,6 +23,7 @@ pub enum DataError {
     #[error("{0} out of range")]
     OutOfRange(&'static str),
     /// gzip / deflate decompression failed or exceeded the size limit.
+    #[cfg(feature = "journaline")]
     #[error("decompression failed")]
     Decompress,
     /// A valid but unsupported feature (for example an unknown compression scheme).

@@ -71,6 +71,7 @@ fn station_info_decodes_four_second_snapshots() {
     assert_eq!(status_b.carriers, Some(206));
     assert_eq!(status_e.carriers, Some(213));
     assert!(status_b.services.iter().any(|s| s.applications.iter().any(|a| a.id == Some(0x44a))));
+    assert_eq!(status_b.journaline, cfg!(feature = "drm-journaline"));
 }
 
 #[test]
@@ -345,7 +346,7 @@ fn supplied_hf_iq_decodes_both_programmes() {
 }
 
 #[test]
-#[cfg(feature = "drm-hf-audio")]
+#[cfg(all(feature = "drm-hf-audio", feature = "drm-journaline"))]
 #[ignore = "requires a generated Mode B recording with Journaline"]
 fn journaline_navigation_keeps_audio_decoding() {
     let fixture = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
@@ -389,11 +390,14 @@ fn recorded_mode_b_carousels_produce_archive_files() {
         );
     }
 
-    let journaline = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
-    archive(&journaline, 30, |name, data| {
-        name.ends_with(".txt")
-            && std::str::from_utf8(data).is_ok_and(|text| text.contains("DecDRM transmits DRM30"))
-    });
+    #[cfg(feature = "drm-journaline")]
+    {
+        let journaline = PathBuf::from(std::env::var_os("LIONEL_DRM_JOURNALINE_WAV").unwrap());
+        archive(&journaline, 30, |name, data| {
+            name.ends_with(".txt")
+                && std::str::from_utf8(data).is_ok_and(|text| text.contains("DecDRM transmits DRM30"))
+        });
+    }
     let dir = PathBuf::from(std::env::var_os("LIONEL_DRM_IQ_DIR").unwrap());
     archive(
         &dir.join("ModeB_10khz_Xhe_AAC_OBS23_Slides_64_16Qam.wav"),

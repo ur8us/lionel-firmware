@@ -120,6 +120,9 @@ def build_variant(environ):
     drm_features = {"off": (), "receive": ("drm-sd",), "audio": ("drm-hf-audio",)}
     if requested_drm is not None and requested_drm not in drm_features:
         raise ValueError("LIONEL_DRM must be receive or audio (off is for basic bring-up only)")
+    journaline = environ.get("LIONEL_DRM_JOURNALINE", "0")
+    if journaline not in ("0", "1"):
+        raise ValueError("LIONEL_DRM_JOURNALINE must be 0 or 1")
     clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "150")
     if clock_mhz not in ("150", "180", "240", "252", "288"):
         raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
@@ -128,6 +131,8 @@ def build_variant(environ):
              and requested_drm in (None, "off") and not js8_dictionary)
     if requested_drm == "off" and not basic:
         raise ValueError("The standard receiver includes DRM. Use LIONEL_BASIC_RECEIVER=1 for bring-up.")
+    if basic and journaline == "1":
+        raise ValueError("Journaline requires DRM reception")
     drm = "off" if basic else requested_drm or "receive"
     codec2 = not basic
     if basic:
@@ -136,11 +141,14 @@ def build_variant(environ):
         directory = "drm-" + drm
     else:
         directory = ""
+    features = ["device", "board-lionel", *drm_features[drm]]
+    if journaline == "1":
+        features.append("drm-journaline")
+        directory = f"drm-{drm}-journaline"
     if js8_dictionary:
         directory = (directory or "lionel") + "-js8"
     if clock_mhz != "150":
         directory = f"{directory or 'lionel'}-{clock_mhz}mhz"
-    features = ["device", "board-lionel", *drm_features[drm]]
     if basic:
         features.append("basic-receiver")
     if codec2:
@@ -240,6 +248,7 @@ def main():
     manifest = {
         "board": "lionel",
         "drm": drm,
+        "drm_journaline": "drm-journaline" in features,
         "codec2": codec2,
         "js8_dictionary": js8_dictionary,
         "target": "thumbv8m.main-none-eabihf",

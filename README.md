@@ -11,6 +11,8 @@ Once the Lionel add-on is installed and wired as shown in the hardware repositor
 
 **PSRAM is optional for FT8.** Both Normal and Deep decoding work in internal SRAM. Deep uses a packed waveform and a shorter search deadline in SRAM. With 8 MiB PSRAM, Deep can keep a 16-bit waveform for subtracting decoded signals and buffer the next slot’s incoming audio while it spends more time searching for weak signals in the previous slot. Extra is the default for new settings. With PSRAM it adds a second search on core 0. A receiver with internal SRAM uses the core 1 Deep search when Extra is selected. All three settings use 15-second FT8 slots. [FT8 decoder details](#ft8-ft4-and-ft2)
 
+**Public UF2.** The downloadable firmware omits DRM audio decoding and Journaline. To use either feature, follow the [local build instructions](#building-locally-with-drm-audio-and-journaline) and flash the UF2 you build.
+
 ## USB Drive
 
 Connect Lionel to a computer and select **More → USB Drive** to mount the receiver’s microSD card as a writable removable drive. The standard build supports USB Drive with internal SRAM. Reception, decoding, speaker audio and the USB audio and CAT interfaces pause while the computer has the card. Eject the drive on the computer, then tap **Exit** on Lionel to resume reception.
@@ -29,7 +31,7 @@ To prepare the DMR directories, download a RadioID `user.csv` export and BrandMe
 
 With a FAT16 or FAT32 card and 8 MiB PSRAM, Lionel automatically writes the following during DRM reception.
 
-- **Received content.** Lionel saves Journaline pages as UTF-8 text and complete MOT objects such as slideshow images, HTML and accompanying files. The archive uses `DRM/<service-label>_<service-id>/<YYYY-MM-DD>/<HHMM[SS]Z>_<content-id>_<filename>`. A MOT trigger timestamp takes precedence over broadcast UTC. Without either timestamp, files go into `undated`. Lionel deduplicates received objects and shows **SD SAVED** after the first successful write for the current reception.
+- **Received content.** Lionel saves complete MOT objects such as slideshow images, HTML and accompanying files. Local builds with Journaline support also save pages as UTF-8 text. The archive uses `DRM/<service-label>_<service-id>/<YYYY-MM-DD>/<HHMM[SS]Z>_<content-id>_<filename>`. A MOT trigger timestamp takes precedence over broadcast UTC. Without either timestamp, files go into `undated`. Lionel deduplicates received objects and shows **SD SAVED** after the first successful write for the current reception.
 - **Reception logs.** Lionel logs initial lock once it has decoded service information, writes a sample every 60 seconds while locked, and records loss of lock. It appends these entries to `DRM/Reception/YYYY-MM-DD.csv`, or to `DRM/Reception/undated.csv` when the station supplies no UTC date. Entries include the tuned frequency, DRM mode, service ID and name, and reception measurements.
 
 Receiver settings and DRM favorites are stored in the receiver’s internal flash.
@@ -175,9 +177,9 @@ Uses the 1600 modem and speech path in the same upstream **Codec 2 1.2.0** C rev
 
 ### DRM B (shortwave)
 
-The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0-or-later). Upstream was already Rust. Lionel adapted it for `no_std` with allocation, single precision, a mixed-radix FFT and bounded MCU workspaces. Core 1 handles RF and multiplex decoding. The standard firmware decodes service information, Journaline and MOT data. Playback of AAC and xHE-AAC programmes uses a separate private FDK AAC build. [Embedded DecDRM provenance](firmware/src/third_party/decdrm-core/README.md) · [Audio build and distribution terms](#license-and-source-references)
+The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0-or-later). Upstream was already Rust. Lionel adapted it for `no_std` with allocation, single precision, a mixed-radix FFT and bounded MCU workspaces. Core 1 handles RF and multiplex decoding. The public UF2 decodes service information and MOT data. Playback of AAC and xHE-AAC programmes uses a separate private FDK AAC build. [Embedded DecDRM provenance](firmware/src/third_party/decdrm-core/README.md) · [Audio build and distribution terms](#license-and-source-references)
 
-Select **DRM B** or **DRM E** under **More → Decoders → More**. The startup check detects an AP Memory APS6404L-compatible 8 MiB chip on QMI CS1 (GPIO19). The standard firmware UF2 is generated at `artifacts/lionel.uf2` by `python3 scripts/build_firmware.py`.
+Select **DRM B** or **DRM E** under **More → Decoders → More**. The startup check detects an AP Memory APS6404L-compatible 8 MiB chip on QMI CS1 (GPIO19).
 
 #### DRM decoder comparison
 
@@ -241,7 +243,7 @@ Both audio recordings played in real time with zero I/Q gaps, audio queue drops 
 
 ### DRM Journaline
 
-Both DRM modes share the packet/data-group and Journaline NML code adapted from DecDRM `7ab4895` (GPL-2.0-or-later). Lionel adds page navigation during audio playback and saves received text to microSD. [Data modules](firmware/src/third_party/decdrm-core/src/drm_data) · [Files Lionel writes](#files-lionel-writes)
+With Journaline enabled at build time, both DRM modes use the Journaline NML code adapted from DecDRM `7ab4895`. Lionel adds page navigation during audio playback and saves received text to microSD. [Data modules](firmware/src/third_party/decdrm-core/src/drm_data) · [Files Lionel writes](#files-lionel-writes)
 
 A Mode B fixture from the DecDRM transmitter delivered 260 HE-AAC access units and decoded PCM while Lionel opened a compressed Journaline article. The replay checks the linked headline and article text while the audio decoder continues to produce output. [Journaline replay test](firmware/tests/lionel_drm_replay.rs)
 
@@ -291,7 +293,31 @@ Lionel uses MIT and GPL licensing at the component level. The original Lionel wo
 
 The bundled non-MIT sources are under `firmware/src/third_party/`. DecDRM retains its upstream GPLv2 text and or-later grant. KISS FFT, mbelib and the DSD interleave table retain their separate notices. Externally supplied libraries and generated data also follow their upstream terms. [Directory and license map](firmware/src/third_party/README.md)
 
-The FDK AAC image is for private testing because the Fraunhofer terms are incompatible with GPL distribution of the linked image. For local Mode E speaker playback, apply the [Lionel speaker patch](scripts/patches/fdk-mode-e-speaker.patch) to FDK AAC revision `716f4394641d53f0d79c9ddac3fa93b03a49f278` before compiling it with `scripts/drm-fdk-cortex-m33.cmake` and `-DBUILD_SHARED_LIBS=OFF`. Run `scripts/build_firmware.py` with `LIONEL_DRM=audio`, `LIONEL_FDK_SOURCE` pointing to the codec source and `LIONEL_FDK_LIB_DIR` pointing to the directory containing the Cortex-M33 `libfdk-aac.a`. [FDK AAC notice](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) · [FFmpeg’s FDK compatibility notes](https://www.ffmpeg.org/ffmpeg-all.html#libfdk_005faac)
+### Building locally with DRM audio and Journaline
+
+Run the commands from the Lionel repository root with Rust, Python 3, CMake, the Arm GNU toolchain and `picotool` available. The default `python3 scripts/build_firmware.py` writes the public image to `artifacts/lionel.uf2` with DRM audio and Journaline disabled. It retains DRM service information and MOT reception.
+
+For **Journaline alone**, run `LIONEL_DRM_JOURNALINE=1 python3 scripts/build_firmware.py` and flash `artifacts/drm-receive-journaline/lionel.uf2`.
+
+For **DRM audio and Journaline**, build the pinned FDK AAC library with CMake and the Arm GNU toolchain, then build Lionel with both options enabled.
+
+```sh
+fdk_source="$PWD/artifacts/local-fdk-aac"
+fdk_build="$PWD/artifacts/local-fdk-aac-arm"
+mkdir -p artifacts
+git clone https://github.com/mstorsjo/fdk-aac.git "$fdk_source"
+git -C "$fdk_source" checkout 716f4394641d53f0d79c9ddac3fa93b03a49f278
+git -C "$fdk_source" apply "$PWD/scripts/patches/fdk-mode-e-speaker.patch"
+cmake -S "$fdk_source" -B "$fdk_build" \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/drm-fdk-cortex-m33.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build "$fdk_build" --target fdk-aac
+LIONEL_DRM=audio LIONEL_DRM_JOURNALINE=1 \
+  LIONEL_FDK_SOURCE="$fdk_source" LIONEL_FDK_LIB_DIR="$fdk_build" \
+  python3 scripts/build_firmware.py
+```
+
+Flash `artifacts/drm-audio-journaline/lionel.uf2`. For **DRM audio alone**, omit `LIONEL_DRM_JOURNALINE=1` to build `artifacts/drm-audio/lionel.uf2`. Keep the FDK-linked image for private use under the applicable license terms. [FDK AAC notice](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) · [FFmpeg’s FDK compatibility notes](https://www.ffmpeg.org/ffmpeg-all.html#libfdk_005faac)
 
 ### Upstream components
 
@@ -325,4 +351,4 @@ The [Cargo dependency inventory](DEPENDENCIES.md) lists the source archive and d
 
 A desktop binary with statically linked libusb also needs the materials required by LGPL 2.1 §6, including a way for recipients to relink with a modified libusb. [LGPL 2.1 §6](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC6)
 
-The local [DRM research](PLAN.md#cortex-m33-investigation-november-2026) used [DecDRM](https://github.com/CasualArclamp/DecDRM/tree/7ab4895f4c757bb70038442fce96e737a7963111) (GPL-2.0-or-later), [FAAD2](https://github.com/knik0/faad2/blob/a335040022e14ff9b6c54bbd459590d4c7edffe8/COPYING) (GPL-2.0-or-later for the tested code) and [FDK AAC](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) (Fraunhofer FDK AAC Software License). The standard build includes an adapted DecDRM radio/multiplex and Journaline component under GPL-2.0-or-later. The optional local audio build links a separately supplied FDK AAC library under the FDK terms. FAAD2 was used in research. Research archives and build outputs sit under the ignored `artifacts/` directory.
+The local [DRM research](PLAN.md#cortex-m33-investigation-november-2026) used [DecDRM](https://github.com/CasualArclamp/DecDRM/tree/7ab4895f4c757bb70038442fce96e737a7963111) (GPL-2.0-or-later), [FAAD2](https://github.com/knik0/faad2/blob/a335040022e14ff9b6c54bbd459590d4c7edffe8/COPYING) (GPL-2.0-or-later for the tested code) and [FDK AAC](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) (Fraunhofer FDK AAC Software License). The standard build includes the adapted DecDRM radio and multiplex code. Journaline and the separately supplied FDK AAC library are enabled in local builds as described above. FAAD2 was used in research. Research archives and build outputs sit under the ignored `artifacts/` directory.

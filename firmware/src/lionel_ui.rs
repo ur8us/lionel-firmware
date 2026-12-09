@@ -992,6 +992,7 @@ impl Panel {
                 return ((123..170).contains(&y) && match key {
                     4 => self.drm.stereo(),
                     5 => self.drm.audio_services().count() > 1,
+                    #[cfg(feature = "drm-journaline")]
                     6 => self.drm.journaline,
                     _ => false,
                 }).then_some(key);
@@ -1577,6 +1578,7 @@ impl Panel {
                 Screen::Drm if index == 3 && self.drm.stereo() => {
                     self.drm_channel = self.drm_channel.next();
                 }
+                #[cfg(feature = "drm-journaline")]
                 Screen::Drm if index == 5 && self.drm.journaline => {
                     self.screen = Screen::DrmJournaline;
                 }

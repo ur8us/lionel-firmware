@@ -1303,7 +1303,7 @@ pub fn receive_mode_e(
     let _receive_sram = ReceiveSram::borrow(spare);
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut decoder = FrameDecoder::default();
-    let mut services = Services::default();
+    let mut services = Services::for_firmware();
     let mut previous = Status::default();
     let (mut fac, mut sdc, mut msc) = (0u32, 0u32, 0u32);
     let mut last_fac = None;

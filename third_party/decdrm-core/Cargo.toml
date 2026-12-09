@@ -7,12 +7,15 @@ license = "GPL-2.0-or-later"
 [lib]
 path = "../../firmware/src/third_party/decdrm-core/src/lib.rs"
 
+[features]
+journaline = ["dep:miniz_oxide"]
+
 [dependencies]
 num-complex = { version = "0.4.6", default-features = false, features=["libm"] }
 num-traits = { version = "0.2.19", default-features = false, features=["libm"] }
 thiserror = { version = "2", default-features = false }
 tracing = { version = "0.1", default-features = false }
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 
 [dev-dependencies]
 claxon = "0.4.3"

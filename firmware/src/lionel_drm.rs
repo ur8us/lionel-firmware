@@ -161,18 +161,24 @@ impl Status {
 #[cfg(feature = "drm-hf")]
 pub mod receiver {
     use super::{DigitalStream, Lock, Service, Status};
-    use alloc::{collections::BTreeMap, vec::Vec};
+    #[cfg(feature = "drm-journaline")]
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
     #[cfg(feature = "drm-sd")]
     use crate::lionel_drm_archive::{Archive, Asset, Source, Stamp};
     pub use decdrm_embedded_core::rx::SampleRate as HfSampleRate;
+    #[cfg(feature = "drm-journaline")]
     use decdrm_embedded_core::{
         drm_data::{
             datagroup::{DataGroup, group_type},
             nml::{NmlBody, NmlObject},
             packet::PacketDemux,
         },
+        mux::sdc::ApplicationInfo,
+    };
+    use decdrm_embedded_core::{
         fac::{Fac, MscMode},
-        mux::{LogicalFrame, sdc::{ApplicationInfo, StreamLengths}},
+        mux::{LogicalFrame, sdc::StreamLengths},
     };
     use decdrm_embedded_core::{
         mux::{AudioCodec, AudioDeframer, AudioMode, AudioParams, Ensemble, demultiplex},
@@ -234,7 +240,9 @@ pub mod receiver {
         pub access_units: u32,
         pub page: u16,
         pub offset: u16,
+        #[cfg(feature = "drm-journaline")]
         journaline: Option<(ApplicationInfo, PacketDemux)>,
+        #[cfg(feature = "drm-journaline")]
         pages: BTreeMap<u16, NmlObject>,
         #[cfg(feature = "drm-sd")]
         archive: Option<alloc::boxed::Box<Archive>>,
@@ -308,8 +316,11 @@ pub mod receiver {
             self.pending_clock = None;
             self.digital = DigitalStream::default();
             self.program = Program::default();
-            self.journaline = None;
-            self.pages.clear();
+            #[cfg(feature = "drm-journaline")]
+            {
+                self.journaline = None;
+                self.pages.clear();
+            }
             #[cfg(feature = "drm-sd")]
             if let Some(archive) = &mut self.archive {
                 archive.reset();
@@ -347,12 +358,14 @@ pub mod receiver {
             let archiving = self.archive.as_ref().is_some_and(|a| a.ready && a.capture_has_headroom);
             #[cfg(not(feature = "drm-sd"))]
             let archiving = false;
-            if self.digital_only && !archiving && !self.ensemble.services().any(|s| {
+            let journaline = cfg!(feature = "drm-journaline") && self.ensemble.services().any(|s| {
                 s.applications.iter().any(|a| a.packet_mode && a.user_app_id() == Some(0x44a))
-            }) {
+            });
+            if self.digital_only && !archiving && !journaline {
                 return;
             }
             let mut logical = demultiplex(frame, multiplex);
+            #[cfg(any(feature = "drm-journaline", feature = "drm-sd"))]
             self.feed_data(&logical);
             if self.digital_only {
                 return;
@@ -424,7 +437,8 @@ pub mod receiver {
             self.push_msc(&block.frame, Some(block.second_half), &mut audio);
         }
 
-        fn feed_data(&mut self, logical: &[Option<LogicalFrame>]) {
+        #[cfg(feature = "drm-journaline")]
+        fn feed_journaline(&mut self, logical: &[Option<LogicalFrame>]) {
             let app = self
                 .ensemble
                 .services()
@@ -464,6 +478,12 @@ pub mod receiver {
                     }
                 }
             }
+        }
+
+        #[cfg(any(feature = "drm-journaline", feature = "drm-sd"))]
+        fn feed_data(&mut self, logical: &[Option<LogicalFrame>]) {
+            #[cfg(feature = "drm-journaline")]
+            self.feed_journaline(logical);
             #[cfg(feature = "drm-sd")]
             if let Some(archive) = self.archive.as_mut().filter(|a| a.ready && a.capture_has_headroom) {
                 let stamp = self.ensemble.time().and_then(Stamp::from_sdc);
@@ -494,10 +514,11 @@ pub mod receiver {
             result.selected = self.selected();
             result.journaline_view = (self.page, self.offset);
             for service in self.ensemble.services() {
-                result.journaline |= service
-                    .applications
-                    .iter()
-                    .any(|a| a.user_app_id() == Some(0x44a));
+                #[cfg(feature = "drm-journaline")]
+                {
+                    result.journaline |= service.applications.iter()
+                        .any(|a| a.packet_mode && a.user_app_id() == Some(0x44a));
+                }
                 let mut label = StringLabel::from_label(service.label.as_deref());
                 if label.is_empty() {
                     use core::fmt::Write;
@@ -546,6 +567,7 @@ pub mod receiver {
                 }
                 let _ = result.services.push(entry);
             }
+            #[cfg(feature = "drm-journaline")]
             if let Some(page) = self.pages.get(&self.page) {
                 result.journaline_title = StringLabel::from_label(Some(&page.title));
                 match &page.body {
@@ -578,6 +600,7 @@ pub mod receiver {
             result
         }
 
+        #[cfg(feature = "drm-journaline")]
         fn text_page(&self, text: impl Iterator<Item = char>, result: &mut Status) {
             const PAGE_CHARS: u16 = 72;
             let mut rest = text.skip(usize::from(self.offset));
@@ -838,7 +861,8 @@ pub mod receiver {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use alloc::{vec, vec::Vec};
+        use alloc::vec;
+        #[cfg(feature = "drm-journaline")]
         use decdrm_embedded_core::{
             drm_data::{
                 nml::MenuItem,
@@ -857,7 +881,7 @@ pub mod receiver {
         #[test]
         fn hf_timing_acquires_all_four_robustness_modes() {
             use decdrm_embedded_core::{
-                fac::{ChannelParams, Fac},
+                fac::{ChannelParams, Fac, ServiceParams},
                 params::RobustnessMode,
                 tx::{Transmitter, TxConfig},
             };
@@ -911,6 +935,7 @@ pub mod receiver {
         }
 
         #[test]
+        #[cfg(feature = "drm-journaline")]
         fn mode_e_journaline_navigation_keeps_generating_audio_frames() {
             let mut services = Services::default();
             #[cfg(feature = "drm-sd")]
@@ -1126,7 +1151,7 @@ pub fn draw<
     settings: &crate::lionel::Settings,
     portrait: bool,
 ) -> Result<(), D::Error> {
-    use crate::lionel_ui::{ACCENT, NAVIGATION, Screen, draw_decoder_text};
+    use crate::lionel_ui::{ACCENT, Screen, draw_decoder_text};
     use core::fmt::Write;
     use embedded_graphics::{
         mono_font::{MonoTextStyle, ascii::{FONT_7X13, FONT_10X20}},
@@ -1139,7 +1164,6 @@ pub fn draw<
     let status = &panel.drm;
     let accent = MonoTextStyle::new(&FONT_10X20, Rgb565::new(18, 60, 24));
     let text = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    let navigation = MonoTextStyle::new(&FONT_10X20, NAVIGATION);
     let fill = PrimitiveStyle::with_fill(Rgb565::new(3, 13, 10));
     let x = if portrait { 8 } else { 146 };
     let heading_y = if portrait { 31 } else { 25 };
@@ -1308,6 +1332,7 @@ pub fn draw<
             for (index, label, visible) in [
                 (3, panel.drm_channel.label(), status.stereo()),
                 (4, "Audio service", status.audio_services().count() > 1),
+                #[cfg(feature = "drm-journaline")]
                 (5, "Journaline", status.journaline),
             ] {
                 if visible {
@@ -1356,7 +1381,9 @@ pub fn draw<
                 )?;
             }
         }
+        #[cfg(feature = "drm-journaline")]
         Screen::DrmJournaline => {
+            let navigation = MonoTextStyle::new(&FONT_10X20, crate::lionel_ui::NAVIGATION);
             let is_article = status.journaline_links.is_empty();
             let title = if status.journaline_title.is_empty() || is_article {
                 "Journaline"
@@ -1416,6 +1443,7 @@ fn label_prefix(value: &str, columns: usize) -> &str {
         .map_or(value.len(), |(i, _)| i)]
 }
 
+#[cfg(feature = "drm-journaline")]
 fn draw_article<
     D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>,
 >(

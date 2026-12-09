@@ -1,10 +1,13 @@
 //! Bounded extraction of Journaline and ETSI EN 301 234 MOT files.
-use alloc::{format, vec::Vec};
+#[cfg(feature = "drm-journaline")]
+use alloc::format;
+use alloc::vec::Vec;
 use core::fmt::Write;
+#[cfg(feature = "drm-journaline")]
+use decdrm_embedded_core::drm_data::nml::{NmlBody, NmlObject};
 use decdrm_embedded_core::{
     drm_data::{
         datagroup::{DataGroup, SegmentField, group_type},
-        nml::{NmlBody, NmlObject},
         packet::PacketDemux,
     },
     mux::sdc::{ApplicationInfo, TimeAndDate, civil_from_mjd},
@@ -451,6 +454,7 @@ impl Archive {
         }
     }
 
+    #[cfg(feature = "drm-journaline")]
     pub fn journaline(&mut self, source: Source<'_>, object: &NmlObject) {
         let mut text = format!("{}\n\n", object.title);
         match &object.body {
@@ -487,6 +491,10 @@ impl Archive {
         if app.stream_id > 3 || app.packet_id > 3 {
             return;
         }
+        #[cfg(not(feature = "drm-journaline"))]
+        if app.user_app_id() == Some(0x44a) {
+            return;
+        }
         let channel = (app.stream_id << 2) | app.packet_id;
         let route = self
             .routes
@@ -518,6 +526,7 @@ impl Archive {
                 && let Ok(group) = DataGroup::parse(&unit.data)
                 && group.with_crc
             {
+                #[cfg(feature = "drm-journaline")]
                 if app.user_app_id() == Some(0x44a) {
                     if group.group_type == group_type::GENERAL_DATA
                         && group.segment.is_none()
@@ -528,9 +537,9 @@ impl Archive {
                     {
                         self.journaline(source, &object);
                     }
-                } else {
-                    self.mot(source, channel, group);
+                    continue;
                 }
+                self.mot(source, channel, group);
             }
         }
     }
@@ -894,6 +903,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "drm-journaline")]
     fn journaline_and_mot_use_distinct_chosen_timestamps() {
         let mut archive = Archive::new(local_buffer);
         let page = NmlObject::plain_text(7, "Headlines", "Local news");
