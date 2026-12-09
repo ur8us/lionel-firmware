@@ -114,7 +114,7 @@ Pinneberg displays live ITA2 weather text. Its 50-baud station presets are 147.3
 
 ### CW Visual
 
-Open **More… → Decoders → CW Visual**. The receiver enters CW at the current dial frequency and keeps the selected antenna. Core 0 analyzes the CMX918 I/Q stream, and core 1 tracks and decodes up to six keyed carriers across 0–3 kHz. The speaker and USB recording both carry that full audio band while CW Visual is open. Ordinary CW listening uses the selected CW filter. Each station has its own Morse timing estimate and 96-character history. The decoder borrows internal SRAM while open and works without external PSRAM. Back restores the previous reception mode.
+Open **More… → Decoders → CW Visual**. The receiver enters CW at the current dial frequency and keeps the selected antenna. Core 0 analyzes the CMX918 I/Q stream, and core 1 tracks and decodes up to 12 keyed carriers across 0–3 kHz. The speaker and USB recording both carry that full audio band while CW Visual is open. Ordinary CW listening uses the selected CW filter. Each station has its own Morse timing estimate and 96-character history. The decoder borrows internal SRAM while open and works without external PSRAM. Back restores the previous reception mode.
 
 Landscape places word-wrapped text above each carrier and scrolls older lines upward. Portrait puts new characters at the right of each carrier’s row. A leader line points to the measured frequency when adjacent stations need extra room. The small spectrum strip shows received energy even before a station has sent enough Morse to identify. The decoder is original Lionel Rust code under MIT and uses the receiver’s existing FFT.
 

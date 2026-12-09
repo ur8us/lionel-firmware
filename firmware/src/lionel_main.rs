@@ -432,11 +432,12 @@ static DECODER_AUDIO: Channel<CriticalSectionRawMutex, AudioBlock, DECODER_AUDIO
 static DECODER_RESULTS: Channel<CriticalSectionRawMutex, DecoderResult, DECODER_RESULT_CAPACITY> =
     Channel::new();
 #[cfg(not(feature = "basic-receiver"))]
-type CwBands = heapless::Deque<astra918_firmware::lionel_cw::Band, 3>;
+struct CwExchange {
+    bands: heapless::Deque<astra918_firmware::lionel_cw::Band, 3>,
+    report: Option<astra918_firmware::lionel_cw::View>,
+}
 #[cfg(not(feature = "basic-receiver"))]
 static CW_BANDS: Shared<Option<(u32, usize)>> = Mutex::new(RefCell::new(None));
-#[cfg(not(feature = "basic-receiver"))]
-static CW_REPORT: Signal<CriticalSectionRawMutex, (u32, astra918_firmware::lionel_cw::View)> = Signal::new();
 #[cfg(not(feature = "basic-receiver"))]
 static CW_DEMO_SECONDS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "basic-receiver"))]
@@ -626,7 +627,7 @@ impl Drop for Workspace {
 }
 
 #[cfg(not(feature = "basic-receiver"))]
-fn with_cw_bands<T>(generation: u32, access: impl FnOnce(&mut CwBands) -> T) -> Option<T> {
+fn with_cw_exchange<T>(generation: u32, access: impl FnOnce(&mut CwExchange) -> T) -> Option<T> {
     CW_BANDS.lock(|state| {
         let (active, address) = (*state.borrow())?;
         if active != generation {
@@ -634,7 +635,7 @@ fn with_cw_bands<T>(generation: u32, access: impl FnOnce(&mut CwBands) -> T) -> 
         }
         // Both cores take this lock before borrowing the initialized queue.
         // CwCapture retracts its address under the same lock before freeing it.
-        Some(access(unsafe { &mut *(address as *mut CwBands) }))
+        Some(access(unsafe { &mut *(address as *mut CwExchange) }))
     })
 }
 
@@ -650,16 +651,16 @@ impl CwCapture {
     fn new(generation: u32) -> Option<Self> {
         use astra918_firmware::lionel_cw::FrontEnd;
         const FFT_WORDS: usize = size_of::<FrontEnd>().div_ceil(size_of::<u64>());
-        const QUEUE_WORDS: usize = size_of::<CwBands>().div_ceil(size_of::<u64>());
-        const _: () = assert!(align_of::<CwBands>() <= align_of::<u64>());
+        const QUEUE_WORDS: usize = size_of::<CwExchange>().div_ceil(size_of::<u64>());
+        const _: () = assert!(align_of::<CwExchange>() <= align_of::<u64>());
         let mut workspace = Workspace::acquire(Some(DecoderKind::Cw))?;
         let words = workspace.decoder().get_mut(..FFT_WORDS + QUEUE_WORDS)?;
         let (fft, queue) = words.split_at_mut(FFT_WORDS);
         let front_end = FrontEnd::in_workspace(fft)? as *mut FrontEnd as usize;
-        let queue = queue.as_mut_ptr().cast::<CwBands>();
+        let queue = queue.as_mut_ptr().cast::<CwExchange>();
         // This deque lives in the same exclusive arena as the FFT. Publish
         // only its disjoint address after both objects are initialized.
-        unsafe { queue.write(CwBands::new()) };
+        unsafe { queue.write(CwExchange { bands: heapless::Deque::new(), report: None }) };
         CW_BANDS.lock(|state| *state.borrow_mut() = Some((generation, queue as usize)));
         Some(Self { _workspace: workspace, generation, front_end })
     }
@@ -671,7 +672,7 @@ impl CwCapture {
 
     fn forward(&mut self, i: i16, q: i16, pitch: u16) {
         if let Some(band) = self.front_end().push(i, q, pitch) {
-            if with_cw_bands(self.generation, |bands| bands.push_back(band).is_ok()).unwrap_or(false) {
+            if with_cw_exchange(self.generation, |exchange| exchange.bands.push_back(band).is_ok()).unwrap_or(false) {
                 cortex_m::asm::sev();
             } else {
                 DECODER_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -933,11 +934,13 @@ fn decoder_core() -> ! {
 #[cfg(not(feature = "basic-receiver"))]
 #[inline(never)]
 fn receive_cw(command: u32) {
-    let mut tracker = astra918_firmware::lionel_cw::Tracker::default();
+    let mut storage = MaybeUninit::uninit();
+    let tracker = astra918_firmware::lionel_cw::Tracker::initialize(&mut storage);
     while DECODER_COMMAND.load(Ordering::Acquire) == command {
-        if let Some(band) = with_cw_bands(command, CwBands::pop_front).flatten() {
+        if let Some(band) = with_cw_exchange(command, |exchange| exchange.bands.pop_front()).flatten() {
             if tracker.push(&band) {
-                CW_REPORT.signal((command, tracker.view()));
+                let view = tracker.view();
+                with_cw_exchange(command, |exchange| exchange.report = Some(view));
             }
         } else {
             cortex_m::asm::wfe();
@@ -2557,9 +2560,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         }
         DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
         #[cfg(not(feature = "basic-receiver"))]
-        if let Some((generation, view)) = CW_REPORT.try_take()
-            && generation == DECODER_COMMAND.load(Ordering::Acquire)
-            && panel.is_visual_cw() && view != panel.cw_view
+        if panel.is_visual_cw()
+            && let Some(view) = with_cw_exchange(DECODER_COMMAND.load(Ordering::Acquire),
+                |exchange| exchange.report.take()).flatten()
+            && view != panel.cw_view
         {
             panel.cw_view = view;
             dirty = true;

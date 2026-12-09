@@ -107,7 +107,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(simultaneous, crate::lionel_cw::LANES);
+        assert!(simultaneous >= 6, "only {simultaneous} stations in the demo");
         assert_eq!(found, [true; 2]);
     }
 }

@@ -6,7 +6,7 @@ use heapless::String;
 const FFT: usize = 512;
 const HOP: usize = 80;
 const BINS: usize = 139;
-pub const LANES: usize = 6;
+pub const LANES: usize = 12;
 type Fft = FftAnalyzer<FFT, { FFT / 2 }>;
 
 const ENV_TAPS: usize = 19;
@@ -1023,6 +1023,26 @@ impl Default for Tracker {
 }
 
 impl Tracker {
+    /// Initialize one track at a time to keep a second track array off the worker stack.
+    #[inline(never)]
+    pub fn initialize(storage: &mut MaybeUninit<Self>) -> &mut Self {
+        let p = storage.as_mut_ptr();
+        // SAFETY: Each field is written before the initialized borrow escapes.
+        unsafe {
+            let tracks = (&raw mut (*p).tracks).cast::<Track>();
+            for index in 0..LANES {
+                tracks.add(index).write(Track::default());
+            }
+            (&raw mut (*p).previous).write(None);
+            (&raw mut (*p).frames).write(0);
+            (&raw mut (*p).band_peak).write(0.0);
+            (&raw mut (*p).spectrum).write([0; 32]);
+            (&raw mut (*p).dwell).write([0; BINS]);
+            (&raw mut (*p).carrier_age).write([0; BINS]);
+            &mut *p
+        }
+    }
+
     #[inline(never)]
     fn reset(&mut self) {
         // Reset each lane in place. Constructing a second tracker inside
@@ -1405,7 +1425,7 @@ impl Decoder {
         // Each stage is initialized before the receiver reference escapes.
         unsafe {
             FrontEnd::initialize(&mut *(&raw mut (*p).front_end).cast());
-            (&raw mut (*p).tracker).write(Tracker::default());
+            Tracker::initialize(&mut *(&raw mut (*p).tracker).cast());
             Some(&mut *p)
         }
     }

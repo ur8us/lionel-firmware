@@ -191,6 +191,7 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         .draw(d)?;
         return Ok(());
     }
+    let landscape_width = (632 / n) as i32 - 2;
     let mut points = [0; LANES];
     let mut sizes = [0; LANES];
     let mut dense = [false; LANES];
@@ -205,9 +206,9 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         sizes[j] = if portrait {
             if dense[j] { 24 } else { 34 }
         } else if dense[j] {
-            60
+            60.min(landscape_width)
         } else {
-            124.min((624 / n) as i32 - 2)
+            124.min(landscape_width)
         };
     }
     pack(
@@ -260,11 +261,12 @@ mod tests {
     #[test]
     fn dense_lanes_stay_inside_and_do_not_overlap_at_either_edge() {
         for center in [4, 300, 632] {
-            let mut p = [center; 6];
-            let widths = [60; 6];
+            let width = (632 / LANES) as i32 - 2;
+            let mut p = [center; LANES];
+            let widths = [width; LANES];
             pack(&mut p, &widths, 4, 636);
-            assert!(p[0] >= 4 && p[5] + 60 <= 636);
-            assert!(p.windows(2).all(|pair| pair[0] + 62 <= pair[1]));
+            assert!(p[0] >= 4 && p[LANES - 1] + width <= 636);
+            assert!(p.windows(2).all(|pair| pair[0] + width + 2 <= pair[1]));
         }
     }
     #[test]
