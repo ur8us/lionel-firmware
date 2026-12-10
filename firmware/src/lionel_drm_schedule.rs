@@ -405,14 +405,14 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     }
     for (key, label, color) in [
         (5, band.label(), Rgb565::WHITE),
-        (6, "Prev", if page > 0 { NAVIGATION } else { DIM }),
-        (7, "Next", if page + 1 < pages { NAVIGATION } else { DIM }),
+        (6, "<-Prev", if page > 0 { NAVIGATION } else { DIM }),
+        (7, "Next->", if page + 1 < pages { NAVIGATION } else { DIM }),
         (8, if favorites { "LIST" } else { "FAV" }, Rgb565::WHITE),
     ] {
         if key == 5 && favorites { continue; }
         let rect = bounds(portrait, key).unwrap();
         rect.into_styled(fill).draw(target)?;
-        let (font, width) = if key == 8 && portrait { (&FONT_7X13, 7) } else { (&FONT_10X20, 10) };
+        let (font, width) = if portrait && matches!(key, 6..=8) { (&FONT_7X13, 7) } else { (&FONT_10X20, 10) };
         let center = rect.center() + Point::new(-(label.len() as i32 * width / 2), 4);
         let style = MonoTextStyle::new(font, color);
         Text::new(label, center, style).draw(target)?;
@@ -472,13 +472,14 @@ pub(crate) fn draw_scan<D: DrawTarget<Color = Rgb565>>(
     let available = matches!(panel.drm_scan_state, ScanState::Complete { .. } | ScanState::Failed);
     for (key, label, color) in [
         (5, "Scan", if available { Rgb565::WHITE } else { DIM }),
-        (6, "Prev", if page > 0 { NAVIGATION } else { DIM }),
-        (7, "Next", if page + 1 < pages { NAVIGATION } else { DIM }),
+        (6, "<-Prev", if page > 0 { NAVIGATION } else { DIM }),
+        (7, "Next->", if page + 1 < pages { NAVIGATION } else { DIM }),
     ] {
         let rect = bounds(portrait, key).unwrap();
         rect.into_styled(fill).draw(target)?;
-        Text::new(label, rect.center() + Point::new(-(label.len() as i32 * 5), 4),
-            MonoTextStyle::new(&FONT_10X20, color)).draw(target)?;
+        let (font, width) = if portrait && matches!(key, 6 | 7) { (&FONT_7X13, 7) } else { (&FONT_10X20, 10) };
+        Text::new(label, rect.center() + Point::new(-(label.len() as i32 * width / 2), 4),
+            MonoTextStyle::new(font, color)).draw(target)?;
         if portrait { crate::lionel_portrait::press_outline(target, panel, key, rect)?; }
     }
     Ok(())

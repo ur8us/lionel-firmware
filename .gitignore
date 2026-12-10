@@ -1,12 +1,50 @@
-/target/
+# Build products, including standalone Cargo crates
+target/
 /artifacts/
+*.elf
+*.uf2
+*.map
+
+# Local test results and generated media
+/design/
+/output/
 /screenshots/
+/visualization/
+/test-results/
+/coverage/
+/*_BENCH_????-??-??.md
+*.log
+
+# Local audio and I/Q captures. Keep the checked-in regression fixtures.
+*.[wW][aA][vV]
+*.[fF][lL][aA][cC]
+*.pcm
+*.raw
+*.iq
+*.iq[0-9]*
+*.cfile
+*.cf32
+*.cs16
+*.cu8
+*.i16
+*.s8
+*.sigmf-data
+*.sigmf-meta
+!/firmware/tests/data/ft2-roundup.wav
+!/firmware/tests/data/ft4-k1abc.wav
+!/firmware/tests/data/ft8-191111_110130.wav
+!/firmware/tests/data/mt63-long-iq.s8
+!/firmware/tests/data/mt63-short-iq.s8
+
+# Locally supplied UT2UZ browser scripts for the bench generator
+/ut2uz/
 
 # Local agent and credential configuration
 /.agents/
 /.aws/
 /.codex/
 
-# Python bytecode
+# Python caches
 __pycache__/
 *.py[cod]
+.pytest_cache/

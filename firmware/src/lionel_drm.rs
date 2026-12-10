@@ -1417,7 +1417,7 @@ pub fn draw<
                 )?;
             }
             for (index, name, visible) in [
-                (4, "Next", status.journaline_next.is_some()),
+                (4, "Next ->", status.journaline_next.is_some()),
                 (5, "Root menu", panel.drm_page != 0 || panel.drm_offset != 0),
             ] {
                 if visible && !portrait && is_article {

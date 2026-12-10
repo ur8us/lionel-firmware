@@ -2695,8 +2695,8 @@ pub(crate) fn draw_decoder_presets<D: DrawTarget<Color = Rgb565>>(
         let preset = panel.preset_for_key(key);
         let label = match (key, preset) {
             (_, Some(preset)) => preset.band,
-            (PRESET_PREV, _) if pages > 1 => "PREV",
-            (PRESET_NEXT, _) if pages > 1 => "NEXT",
+            (PRESET_PREV, _) if pages > 1 => "<- PREV",
+            (PRESET_NEXT, _) if pages > 1 => "NEXT ->",
             _ => continue,
         };
         let bounds = decoder_preset_bounds(portrait, key).unwrap();

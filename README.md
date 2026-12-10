@@ -68,7 +68,6 @@ The table is sorted by the PC total column.
 | JTDX 2.2.159 real-time | 652 | 346 | 866 | — | **1,864** | — | 0.594 s |
 | Lionel Deep | 662 | 305 | 776 | **1,743** | **1,755** | 10.37 s | 0.190 s |
 | WSJT-X 3.0.2 Fast | 575 | 296 | 761 | — | **1,632** | — | 0.720 s |
-| MixW4 FT8 (2021, 3 threads) | 506 | 288 | 719 | — | **1,513** | — | 0.200 s |
 | Lionel Normal | 409 | 196 | 504 | **1,109** | **1,109** | 0.71 s | 0.011 s |
 | Upstream `ft8_lib` (PC reference) | 388 | 180 | 476 | — | **1,044** | — | 0.014 s |
 
@@ -199,7 +198,7 @@ During the Saftica replay on Lionel’s RP2350 at 288 MHz (Mix audio output), co
 
 ### DRM E (VHF / DRM+)
 
-Lionel’s Rust Mode E receiver implements timing, carrier acquisition and equalization at 120 ksps and uses the GPL-2.0-or-later DecDRM core `7ab4895` for shared DSP, forward error correction and multiplex handling. Audio uses the same optional FDK AAC `716f439` under the Fraunhofer license. SDRangel’s GPL-3.0-or-later DRM modem at `7b4fb8f` served as a desktop FAC comparator. [Mode E receiver](firmware/src/lionel_drm_mode_e.rs) · [SDRangel replay setup](PLAN.md#mode-e-vhf-replay)
+Lionel’s Rust Mode E receiver implements timing, carrier acquisition and equalization at 120 ksps and uses the GPL-2.0-or-later DecDRM core `7ab4895` for shared DSP, forward error correction and multiplex handling. Audio uses the same optional FDK AAC `716f439` under the Fraunhofer license. SDRangel’s GPL-3.0-or-later DRM modem at `7b4fb8f` served as a desktop FAC comparator. [Mode E receiver](firmware/src/lionel_drm_mode_e.rs)
 
 #### DRM+ decoder comparison
 
@@ -215,7 +214,7 @@ Each receiver started at the beginning of each recording and acquired the signal
 
 Lionel’s local repair count is the number of corrected bit windows in accepted codewords, measured on the PC replay of each recording. Multiple windows can belong to one codeword.
 
-Dream 2.2 and standalone DecDRM 0.7.1 cover DRM30 modes A–D and appear in the shortwave comparison. Mode E uses a different 100 kHz waveform. Lionel implements its own Mode E front end and frame decoder and shares error correction and multiplex code with DecDRM. The PC column runs Lionel’s decoder on the same input as the RP2350. SDRangel also supports Mode E. Its earlier Lionel comparison measured FAC on five-second excerpts of Magnifico. [Dream receiver documentation](https://drm.sourceforge.io/download/DreamDocumentation.pdf#page=5) · [DecDRM receiver](https://github.com/CasualArclamp/DecDRM) · [SDRangel replay](PLAN.md#mode-e-vhf-replay)
+Dream 2.2 and standalone DecDRM 0.7.1 cover DRM30 modes A–D and appear in the shortwave comparison. Mode E uses a different 100 kHz waveform. Lionel implements its own Mode E front end and frame decoder and shares error correction and multiplex code with DecDRM. The PC column runs Lionel’s decoder on the same input as the RP2350. SDRangel also supports Mode E. Its earlier Lionel comparison measured FAC on five-second excerpts of Magnifico. [Dream receiver documentation](https://drm.sourceforge.io/download/DreamDocumentation.pdf#page=5) · [DecDRM receiver](https://github.com/CasualArclamp/DecDRM)
 
 Both independent decoders recovered more service-description blocks than Lionel on the Comedy Radio recording. The tested qt-drmplus build lacks support for the 16-QAM payloads in the two audio recordings. It delivered MSC data on the British 4-QAM signal. The van Katwijk build displayed the Comedy Radio service metadata, crashed when its audio service was selected and returned no decoded audio on Magnifico. [qt-drmplus source](https://github.com/Opendigitalradio/qt-drmplus/tree/3124215) · [van Katwijk receiver source](https://github.com/JvanKatwijk/drmplus/tree/147699f)
 
@@ -323,7 +322,7 @@ Flash `artifacts/drm-audio-journaline/lionel.uf2`. For **DRM audio alone**, omit
 
 | Upstream source | License | Use in this project |
 | --- | --- | --- |
-| [Astra918 SDR baseline](https://github.com/ur8us/astra918sdr/tree/e5a57c6567c7bafc61432833f06eb6ac8157a14e) | MIT | Imported firmware and host code. See [BASELINE.md](BASELINE.md) and the original notices in the [MIT notice](LICENSES/MIT.txt). |
+| [Astra918 SDR baseline](https://github.com/ur8us/astra918sdr/tree/e5a57c6567c7bafc61432833f06eb6ac8157a14e) | MIT | Imported firmware and host code. See the original notices in the [MIT notice](LICENSES/MIT.txt). |
 | [CMX918 Audio/CAT](https://github.com/ur8us/cmx918audiocat/tree/5e4d7d90f644ec4878718b9e1bc59baa2c9b070e) | MIT | CMX918 tuning logic in [chip.rs](firmware/src/chip.rs). Its notice is in the [MIT notice](LICENSES/MIT.txt). |
 | [Waveshare RP2350-Touch-LCD-3.49 C examples](https://www.waveshare.com/wiki/RP2350-Touch-LCD-3.49) | MIT terms in the LCD, QSPI and touch examples | Panel initialization and board interface behavior. See the [Waveshare notice](LICENSES/Waveshare-MIT.txt). The board schematic and the RTC and IMU examples were also consulted for wiring and register behavior. |
 | [ES8311 register datasheet](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/_static/esp32-s2-kaluga-1/datasheet/Audio_ES8311.pdf) and [ESP-ADF ES8311 source](https://github.com/espressif/esp-adf/blob/8d74459b090ed19df061c81a2f90b7755cea69d9/components/esp_codec_dev/device/es8311/es8311.c) | Manufacturer datasheet and Apache-2.0 reference driver | Referenced for codec settings in Lionel's Rust driver. The older Espressif demo in the Waveshare download has an Espressif-only use condition. Lionel's Rust codec setup uses the documented register fields, and its [I²S program](firmware/src/speaker.rs) uses the [I²S bus specification](https://www.nxp.com/docs/en/user-manual/UM11732.pdf). |
@@ -351,4 +350,4 @@ The [Cargo dependency inventory](DEPENDENCIES.md) lists the source archive and d
 
 A desktop binary with statically linked libusb also needs the materials required by LGPL 2.1 §6, including a way for recipients to relink with a modified libusb. [LGPL 2.1 §6](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC6)
 
-The local [DRM research](PLAN.md#cortex-m33-investigation-november-2026) used [DecDRM](https://github.com/CasualArclamp/DecDRM/tree/7ab4895f4c757bb70038442fce96e737a7963111) (GPL-2.0-or-later), [FAAD2](https://github.com/knik0/faad2/blob/a335040022e14ff9b6c54bbd459590d4c7edffe8/COPYING) (GPL-2.0-or-later for the tested code) and [FDK AAC](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) (Fraunhofer FDK AAC Software License). The standard build includes the adapted DecDRM radio and multiplex code. Journaline and the separately supplied FDK AAC library are enabled in local builds as described above. FAAD2 was used in research. Research archives and build outputs sit under the ignored `artifacts/` directory.
+The local DRM research used [DecDRM](https://github.com/CasualArclamp/DecDRM/tree/7ab4895f4c757bb70038442fce96e737a7963111) (GPL-2.0-or-later), [FAAD2](https://github.com/knik0/faad2/blob/a335040022e14ff9b6c54bbd459590d4c7edffe8/COPYING) (GPL-2.0-or-later for the tested code) and [FDK AAC](https://github.com/mstorsjo/fdk-aac/blob/716f4394641d53f0d79c9ddac3fa93b03a49f278/NOTICE) (Fraunhofer FDK AAC Software License). The standard build includes the adapted DecDRM radio and multiplex code. Journaline and the separately supplied FDK AAC library are enabled in local builds as described above. FAAD2 was used in research. Research archives and build outputs sit under the ignored `artifacts/` directory.
