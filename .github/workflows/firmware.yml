@@ -110,9 +110,9 @@ jobs:
           notes="$RUNNER_TEMP/lionel-release-notes.md"
           readme="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md"
           cat > "$notes" <<EOF
-          Standard Lionel firmware for RP2350. DRM service information and MOT reception are included. DRM audio decoding and Journaline are optional local build features.
+          Standard Lionel firmware for the RP2350B. DRM service information and MOT reception are included. [Lionel hardware](https://github.com/ur8us/cmx918-lionel)
 
-          To compile the full version, see [Building locally with DRM audio and Journaline]($readme#building-locally-with-drm-audio-and-journaline).
+          Due to licensing limitations, this UF2 omits DRM audio decoding and Journaline. To use these features, build the full version from source. [Building locally with DRM audio and Journaline]($readme#building-locally-with-drm-audio-and-journaline)
           EOF
 
           if ! state=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>/dev/null); then
