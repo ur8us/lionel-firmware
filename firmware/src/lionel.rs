@@ -274,6 +274,9 @@ impl Edit {
         if self.base.clock_autoset != self.next.clock_autoset {
             current.clock_autoset = self.next.clock_autoset;
         }
+        if self.base.dcf_station != self.next.dcf_station {
+            current.dcf_station = self.next.dcf_station;
+        }
         if self.base.rf_input != self.next.rf_input {
             current.rf_input = self.next.rf_input;
         }
@@ -320,6 +323,7 @@ pub struct Settings {
     pub rotation: u8,
     pub theme: u8,
     pub clock_autoset: bool,
+    pub dcf_station: crate::lionel_decoder::DecoderKind,
     pub rf_input: u8,
     /// HF, VHF and LF, respectively. Auto routing chooses the effective input.
     pub gain_profiles: [GainProfile;3],
@@ -353,6 +357,7 @@ impl Default for Settings {
             rotation: 0,
             theme: 0,
             clock_autoset: true,
+            dcf_station: crate::lionel_decoder::DecoderKind::Dcf77,
             rf_input: crate::controls::RfInput::Hf as u8,
             gain_profiles: [GainProfile::default(),GainProfile::default(),GainProfile{rf:15,..GainProfile::default()}],
             lf_attenuator:15,
@@ -684,6 +689,7 @@ impl Receiver {
             || settings.brightness > 100
             || settings.theme > 4
             || settings.rotation > 4
+            || !settings.dcf_station.is_dcf_station()
             || settings.rf_input > 3
             || settings.gain_profiles.iter().enumerate().any(|(i,g)| g.rf>if i==2 {15} else {38} || g.if_code>31)
             || settings.lf_attenuator>15 || settings.lf_capacitor>4095

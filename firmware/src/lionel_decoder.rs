@@ -133,6 +133,7 @@ pub enum DecoderKind {
     Spectrum = 31,
 }
 
+// The settings journal stores the index in this list. Keep the order stable.
 pub const DCF_STATIONS: [DecoderKind; 6] = [
     DecoderKind::Dcf77, DecoderKind::Dcf39, DecoderKind::Dcf49,
     DecoderKind::Hga22, DecoderKind::Als162, DecoderKind::Eczas225,
@@ -224,6 +225,10 @@ impl DecoderKind {
         matches!(self, Self::Dcf77 | Self::Als162) || self.is_efr()
     }
 
+    pub const fn is_dcf_station(self) -> bool {
+        self.can_set_clock() || matches!(self, Self::Eczas225)
+    }
+
     pub const fn rtty_shift(self) -> Option<u16> {
         match self {
             Self::Ddh47 => Some(85),
@@ -233,7 +238,7 @@ impl DecoderKind {
     }
 
     pub fn station_choices(self) -> &'static [Self] {
-        if self.can_set_clock() || self == Self::Eczas225 {
+        if self.is_dcf_station() {
             &DCF_STATIONS
         } else if self.rtty_shift().is_some() {
             &PINNEBERG_STATIONS

@@ -1462,12 +1462,15 @@ impl Panel {
                     self.screen = Screen::Decoder;
                 }
                 Screen::Decoders if index == 5 => self.screen = Screen::DecodersMore,
-                Screen::Decoders if index == 1 => self.open_station(crate::lionel_decoder::DecoderKind::Dcf77),
+                Screen::Decoders if index == 1 => self.open_station(settings.dcf_station),
                 Screen::Decoders if index == 2 => self.open_station(crate::lionel_decoder::DecoderKind::Ddh47),
                 Screen::Decoders if index == 3 => self.open_rds_details(Screen::Decoders),
                 Screen::StationDecoder if key == STATION_SELECT_KEY => self.screen = Screen::DecoderStations,
                 Screen::DecoderStations => {
                     if let Some(station) = self.decoder.and_then(|kind| kind.station_choices().get(index)).copied() {
+                        if station.is_dcf_station() {
+                            next.dcf_station = station;
+                        }
                         if self.decoder == Some(station) {
                             self.screen = Screen::StationDecoder;
                         } else {

@@ -579,6 +579,44 @@ fn decoder_navigation_opens_each_window_and_returns_to_menu() {
 
 #[test]
 #[cfg(not(feature = "basic-receiver"))]
+fn dcf_choice_reopens_after_loading_settings() {
+    use astra918_firmware::{
+        lionel::{Edit, Settings},
+        lionel_decoder::{DecoderKind, restore_station_settings, station_receiver_settings},
+        lionel_persistence::{decode, record},
+        persistence::commit_page,
+    };
+
+    let mut panel = Panel::default();
+    panel.screen = Screen::Decoders;
+    let mut receiver = Receiver::default();
+    let original = Settings { mode: Mode::Usb, frequency: 14_130_000, ..receiver.applied() };
+    assert!(receiver.prepare(original));
+    receiver.finish(true);
+    tap(&mut panel, &mut receiver, 350, 40);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Dcf77));
+    tap(&mut panel, &mut receiver, 250, 35);
+    tap(&mut panel, &mut receiver, 350, 40);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Dcf39));
+
+    let tuned = station_receiver_settings(original, DecoderKind::Dcf39).unwrap();
+    let active = Edit { base: original, next: receiver.applied(), relative_frequency: false }.rebase(tuned);
+    assert_eq!(active.frequency, 137_830);
+    let page = record(restore_station_settings(active, original), 1);
+    let (saved, _) = decode(&page, &commit_page(&page)).unwrap();
+    assert_eq!(saved, Settings { dcf_station: DecoderKind::Dcf39, ..original });
+
+    let mut rebooted = Receiver::default();
+    assert!(rebooted.prepare(saved));
+    rebooted.finish(true);
+    let mut panel = Panel::default();
+    panel.screen = Screen::Decoders;
+    tap(&mut panel, &mut rebooted, 350, 40);
+    assert_eq!(panel.active_decoder(), Some(DecoderKind::Dcf39));
+}
+
+#[test]
+#[cfg(not(feature = "basic-receiver"))]
 fn station_decoders_select_every_frequency_with_off_button_releases() {
     use astra918_firmware::lionel_decoder::{DCF_STATIONS, PINNEBERG_STATIONS};
     use astra918_firmware::lionel_touch::{Contact, Point, Tracker};

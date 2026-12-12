@@ -3366,9 +3366,14 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 };
                 tuning_action_fired |= post_ui_request(&mut pending_ui, request, UiCompletion::None);
             }
+            // A station preference can be saved while receiving DCF. The
+            // radio task will put the ordinary dial in the journal record.
+            let dcf_selection_changed = selected_decoder.is_some_and(DecoderKind::is_dcf_station)
+                && saved_settings.is_none_or(|saved| saved.dcf_station != settings.dcf_station);
             if !was_down && !panel.seeking
                 && (matches!(selected_decoder, None | Some(DecoderKind::Spectrum | DecoderKind::AudioSpectrum))
-                    || (background_rds && selected_decoder == Some(DecoderKind::Rds)))
+                    || (background_rds && selected_decoder == Some(DecoderKind::Rds))
+                    || dcf_selection_changed)
                 && !DRM_SCANNING.load(Ordering::Acquire)
                 && pending_ui.is_empty()
                 && (saved_settings != Some(settings) || drm_favorites_dirty())
@@ -5533,8 +5538,11 @@ async fn control_task(
         }
         if let Either::Second(UiRequest::Save) = request {
             let current = receiver.applied();
-            let result = if saved_settings==Some(current) && !drm_favorites_dirty() {true}
-                else if flash_support.supported() {request_save(current);true}
+            let durable = decoder_original.map_or(current, |original| {
+                astra918_firmware::lionel_decoder::restore_station_settings(current, original)
+            });
+            let result = if saved_settings==Some(durable) && !drm_favorites_dirty() {true}
+                else if flash_support.supported() {request_save(durable);true}
                 else {false};
             reply_to_ui(result);
             continue;
