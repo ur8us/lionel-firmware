@@ -617,6 +617,62 @@ fn dcf_choice_reopens_after_loading_settings() {
 
 #[test]
 #[cfg(not(feature = "basic-receiver"))]
+fn dsc_channel_picker_tunes_and_saves_in_both_layouts() {
+    use astra918_firmware::{
+        lionel::Settings,
+        lionel_decoder::{DSC_CHANNELS, DecoderKind, restore_station_settings, station_receiver_settings},
+        lionel_persistence::{decode, record},
+        lionel_touch::{Contact, Point, Tracker},
+        persistence::commit_page,
+    };
+
+    for rotation in 0..4 {
+        let mut settings = Settings { rotation, rf_input: 3, ..Default::default() };
+        let original = settings;
+        let mut panel = Panel::default();
+        panel.orientation = rotation;
+        panel.screen = Screen::DecodersMore;
+        let mut tracker = Tracker::default();
+        let mut press = |panel: &mut Panel, settings, wide: (u16, u16), tall: (u16, u16)| {
+            let point = match rotation {
+                0 => Point { x: wide.0, y: wide.1 },
+                1 => Point { x: 639 - tall.1, y: tall.0 },
+                2 => Point { x: 639 - wide.0, y: 171 - wide.1 },
+                _ => Point { x: tall.1, y: 171 - tall.0 },
+            };
+            tracker.update(panel, Contact::Pressed(point), settings);
+            tracker.update(panel, Contact::Released, settings)
+        };
+        press(&mut panel, settings, (60, 40), (85, 585));
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::Dsc8414));
+        for (i, kind) in DSC_CHANNELS.into_iter().enumerate() {
+            press(&mut panel, settings, (250, 35), (86, 35));
+            assert_eq!(panel.screen, Screen::DecoderStations);
+            let x = [200, 350, 550][i % 3];
+            let y = [40, 130][i / 3];
+            if let Some(next) = press(&mut panel, settings, (x, y), (86, 95 + i as u16 * 80)) {
+                settings = next;
+            }
+            assert_eq!(panel.active_decoder(), Some(kind));
+            let tuned = station_receiver_settings(settings, kind).unwrap();
+            let channel_hz = [2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500][i];
+            assert_eq!(tuned.frequency, channel_hz - 1700);
+            assert_eq!(tuned.mode, Mode::Usb);
+            assert_eq!(tuned.rf_input, original.rf_input);
+            let page = record(restore_station_settings(tuned, original), 1);
+            (settings, _) = decode(&page, &commit_page(&page)).unwrap();
+            assert_eq!(settings, Settings { dsc_channel: kind, ..original });
+        }
+        press(&mut panel, settings, (60, 140), (85, 615));
+        assert_eq!(panel.screen, Screen::DecodersMore);
+        assert!(panel.active_decoder().is_none());
+        press(&mut panel, settings, (60, 40), (85, 585));
+        assert_eq!(panel.active_decoder(), Some(DecoderKind::Dsc16804));
+    }
+}
+
+#[test]
+#[cfg(not(feature = "basic-receiver"))]
 fn station_decoders_select_every_frequency_with_off_button_releases() {
     use astra918_firmware::lionel_decoder::{DCF_STATIONS, PINNEBERG_STATIONS};
     use astra918_firmware::lionel_touch::{Contact, Point, Tracker};

@@ -131,6 +131,12 @@ pub enum DecoderKind {
     Eczas225 = 29,
     Dmr = 30,
     Spectrum = 31,
+    Dsc2187 = 32,
+    Dsc4207 = 33,
+    Dsc6312 = 34,
+    Dsc8414 = 35,
+    Dsc12577 = 36,
+    Dsc16804 = 37,
 }
 
 // The settings journal stores the index in this list. Keep the order stable.
@@ -142,6 +148,13 @@ pub const DCF_STATIONS: [DecoderKind; 6] = [
 pub const PINNEBERG_STATIONS: [DecoderKind; 6] = [
     DecoderKind::Ddh47, DecoderKind::Ddk2, DecoderKind::Ddh7,
     DecoderKind::Ddk9, DecoderKind::Ddh9, DecoderKind::Ddh8,
+];
+
+// Standard MF/HF DSC distress and safety calling frequencies. Keep the
+// order stable because the settings journal stores the channel index.
+pub const DSC_CHANNELS: [DecoderKind; 6] = [
+    DecoderKind::Dsc2187, DecoderKind::Dsc4207, DecoderKind::Dsc6312,
+    DecoderKind::Dsc8414, DecoderKind::Dsc12577, DecoderKind::Dsc16804,
 ];
 
 impl DecoderKind {
@@ -178,6 +191,7 @@ impl DecoderKind {
             29 => Some(Self::Eczas225),
             30 => Some(Self::Dmr),
             31 => Some(Self::Spectrum),
+            32..=37 => Some(DSC_CHANNELS[(code - 32) as usize]),
             _ => None,
         }
     }
@@ -214,6 +228,8 @@ impl DecoderKind {
             Self::Dmr => "DMR",
             Self::Dpmr => "dPMR",
             Self::Spectrum => "SPECTRUM",
+            Self::Dsc2187 | Self::Dsc4207 | Self::Dsc6312 | Self::Dsc8414
+            | Self::Dsc12577 | Self::Dsc16804 => "DSC",
         }
     }
 
@@ -229,6 +245,11 @@ impl DecoderKind {
         self.can_set_clock() || matches!(self, Self::Eczas225)
     }
 
+    pub const fn is_dsc(self) -> bool {
+        matches!(self, Self::Dsc2187 | Self::Dsc4207 | Self::Dsc6312
+            | Self::Dsc8414 | Self::Dsc12577 | Self::Dsc16804)
+    }
+
     pub const fn rtty_shift(self) -> Option<u16> {
         match self {
             Self::Ddh47 => Some(85),
@@ -242,6 +263,8 @@ impl DecoderKind {
             &DCF_STATIONS
         } else if self.rtty_shift().is_some() {
             &PINNEBERG_STATIONS
+        } else if self.is_dsc() {
+            &DSC_CHANNELS
         } else {
             &[]
         }
@@ -261,6 +284,12 @@ impl DecoderKind {
             Self::Ddh8 => 14_467_300,
             Self::Als162 => 162_000,
             Self::Eczas225 => 225_000,
+            Self::Dsc2187 => 2_187_500,
+            Self::Dsc4207 => 4_207_500,
+            Self::Dsc6312 => 6_312_000,
+            Self::Dsc8414 => 8_414_500,
+            Self::Dsc12577 => 12_577_000,
+            Self::Dsc16804 => 16_804_500,
             _ => return None,
         })
     }
@@ -451,6 +480,8 @@ pub fn station_receiver_settings(
             let offset = if kind.is_efr() {
                 // The 340 Hz EFR tones fall at 1000 and 1340 Hz.
                 1_170
+            } else if kind.is_dsc() {
+                crate::lionel_dsc::CENTER_HZ
             } else {
                 crate::lionel_rtty::CENTER_HZ
             };
@@ -561,6 +592,8 @@ impl DecoderResult {
             DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
             DecoderKind::Dmr => "SEARCHING DMR",
             DecoderKind::Dpmr => "SEARCHING dPMR",
+            DecoderKind::Dsc2187 | DecoderKind::Dsc4207 | DecoderKind::Dsc6312
+            | DecoderKind::Dsc8414 | DecoderKind::Dsc12577 | DecoderKind::Dsc16804 => "LISTENING FOR DSC",
         });
         Self {
             generation,

@@ -1,6 +1,6 @@
 //! Two-page Lionel settings record, compatible with Astra's commit marker.
 use crate::lionel::{AmDetector, AudioAgc, Ft8Depth, GainProfile, Mode, Receiver, Settings};
-use crate::lionel_decoder::DCF_STATIONS;
+use crate::lionel_decoder::{DCF_STATIONS, DSC_CHANNELS, DecoderKind};
 use crate::lionel_drm::{EMPTY_FAVORITES, Favorite, Favorites};
 use crate::persistence::{PAGE, commit_page, crc32};
 
@@ -70,6 +70,11 @@ pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favo
     // unused high bits hold the DCF station. Older records have them clear.
     let dcf_index = DCF_STATIONS.iter().position(|&kind| kind == settings.dcf_station).unwrap_or(0);
     page[54] |= (dcf_index as u8) << 5;
+    // Banked gains supersede the legacy LF gain, a four-bit value in byte 55.
+    // Zero in the high nibble denotes an older record or the default channel.
+    let dsc_code = DSC_CHANNELS.iter().position(|&kind| kind == settings.dsc_channel
+        && kind != DecoderKind::Dsc8414).map_or(0, |index| index as u8 + 1);
+    page[55] |= dsc_code << 4;
     for (index,gain) in settings.gain_profiles.iter().enumerate() {
         let start=68+index*3;
         page[start..start+3].copy_from_slice(&[gain.rf,gain.if_code,u8::from(gain.rf_auto)|(u8::from(gain.if_auto)<<1)]);
@@ -199,6 +204,13 @@ pub fn decode(page: &[u8; PAGE], commit: &[u8; PAGE]) -> Option<(Settings, u32)>
     let has_extension = is_v6 && page[251] != 0xff;
     let views = if has_extension { page[251] } else { 0 };
     let settings = Settings {
+        dsc_channel: if is_v6 && page[67] == 0xb3 {
+            let code = usize::from(page[55] >> 4);
+            code.checked_sub(1).and_then(|index| DSC_CHANNELS.get(index))
+                .copied().unwrap_or(DecoderKind::Dsc8414)
+        } else {
+            DecoderKind::Dsc8414
+        },
         dcf_station: if is_v6 && page[67] == 0xb3 {
             DCF_STATIONS.get(usize::from(page[54] >> 5)).copied().unwrap_or(DCF_STATIONS[0])
         } else {

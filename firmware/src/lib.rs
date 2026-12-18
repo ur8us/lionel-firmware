@@ -27,6 +27,7 @@ pub mod lionel_cw_demo;
 pub mod lionel_cw_ui;
 pub mod lionel_dcf39;
 pub mod lionel_dcf77;
+pub mod lionel_dsc;
 pub mod lionel_decoder;
 pub mod lionel_diagnostics;
 pub mod lionel_display;

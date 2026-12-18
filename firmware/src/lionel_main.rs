@@ -392,9 +392,9 @@ fn reply_to_ui(accepted: bool) {
     debug_assert!(sent);
 }
 
-// Low 4 bits select the decoder; upper bits identify the stream generation.
+// Low 6 bits select the decoder; upper bits identify the stream generation.
 // Queue sends are nonblocking: a slow decoder can never stall the receiver.
-const DECODER_MASK: u32 = 31;
+const DECODER_MASK: u32 = 63;
 static DRM_CAPTURE: AtomicU32 = AtomicU32::new(0);
 static DRM_VIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRM_SCANNING: AtomicBool = AtomicBool::new(false);
@@ -753,6 +753,7 @@ enum DecoderSession<'a> {
     TimePulse(lionel_dcf77::Decoder, Option<astra918_firmware::lionel_als162::PhasePulse>),
     Efr(lionel_dcf39::Decoder),
     Rtty(astra918_firmware::lionel_rtty::Decoder),
+    Dsc(astra918_firmware::lionel_dsc::Decoder),
     Rds(lionel_rds::Decoder),
     Sitor(astra918_firmware::lionel_sitor::Decoder),
 }
@@ -773,6 +774,7 @@ impl<'a> DecoderSession<'a> {
                 Self::Rtty(astra918_firmware::lionel_rtty::Decoder::new(kind.rtty_shift().unwrap()))
             }
             DecoderKind::Rds => Self::Rds(lionel_rds::Decoder::at_rate(240_000)),
+            _ if kind.is_dsc() => Self::Dsc(Default::default()),
             DecoderKind::Sitor => Self::Sitor(Default::default()),
             _ if kind.slot_period_us().is_some() => {
                 TimedSession::new(workspace, kind, external_state, external_history).map_or(Self::Idle, Self::Timed)
@@ -1359,6 +1361,20 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                 {
                     last_report = block.sample_index;
                     rtty_changed = false;
+                }
+            } else if let DecoderSession::Dsc(dsc) = &mut session
+                && block.mode == Mode::Usb
+                && block.sample_rate == astra918_firmware::lionel_dsc::SAMPLE_RATE
+            {
+                if !continuous {
+                    *dsc = Default::default();
+                }
+                for &sample in &block.samples[..usize::from(block.len)] {
+                    if let Some(call) = dsc.push(sample) {
+                        let _ = DECODER_RESULTS.try_send(DecoderResult {
+                            generation: command, kind, page: 0, page_count: 1, text: call.text(),
+                        });
+                    }
                 }
             } else if let Some(period_us) = kind.slot_period_us() {
                 let DecoderSession::Timed(TimedSession {
@@ -3366,14 +3382,16 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
                 };
                 tuning_action_fired |= post_ui_request(&mut pending_ui, request, UiCompletion::None);
             }
-            // A station preference can be saved while receiving DCF. The
+            // A station preference can be saved while receiving DCF or DSC. The
             // radio task will put the ordinary dial in the journal record.
             let dcf_selection_changed = selected_decoder.is_some_and(DecoderKind::is_dcf_station)
                 && saved_settings.is_none_or(|saved| saved.dcf_station != settings.dcf_station);
+            let dsc_selection_changed = selected_decoder.is_some_and(DecoderKind::is_dsc)
+                && saved_settings.is_none_or(|saved| saved.dsc_channel != settings.dsc_channel);
             if !was_down && !panel.seeking
                 && (matches!(selected_decoder, None | Some(DecoderKind::Spectrum | DecoderKind::AudioSpectrum))
                     || (background_rds && selected_decoder == Some(DecoderKind::Rds))
-                    || dcf_selection_changed)
+                    || dcf_selection_changed || dsc_selection_changed)
                 && !DRM_SCANNING.load(Ordering::Acquire)
                 && pending_ui.is_empty()
                 && (saved_settings != Some(settings) || drm_favorites_dirty())
