@@ -75,7 +75,7 @@ pub fn logical(screen: Screen, x: u16, y: u16) -> Option<(u16, u16)> {
     if x >= 172 || y >= 640 {
         return None;
     }
-    if matches!(screen, Screen::Decoders | Screen::DecodersMore)
+    if matches!(screen, Screen::Decoders | Screen::DecodersMore | Screen::DecodersExtra)
         && crate::lionel_cw_ui::entry().contains(Point::new(x.into(), y.into()))
     {
         return Some((55, 40));
@@ -456,15 +456,15 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
         return crate::lionel_ui::draw_station_decoder(target, panel, s, true);
     }
     if panel.is_visual_cw() { return crate::lionel_cw_ui::draw(target, panel, s, true); }
-    if matches!(panel.screen, Screen::Decoders | Screen::DecodersMore) {
-        let (label, key) = if panel.screen == Screen::Decoders {
-            ("CW VISUAL", crate::lionel_ui::CW_VISUAL_KEY)
-        } else {
-            ("HF DSC", crate::lionel_ui::DSC_KEY)
-        };
+    if let Some((label, key)) = match panel.screen {
+        Screen::Decoders => Some(("CW VISUAL", crate::lionel_ui::CW_VISUAL_KEY)),
+        Screen::DecodersMore => Some(("MORE...", crate::lionel_ui::DECODERS_EXTRA_KEY)),
+        Screen::DecodersExtra => Some(("HF DSC", crate::lionel_ui::DSC_KEY)),
+        _ => None,
+    } {
         let entry = crate::lionel_cw_ui::entry();
         entry.into_styled(btn).draw(target)?;
-        crate::lionel_ui::draw_menu_label(target, label, entry, Rgb565::WHITE)?;
+        crate::lionel_ui::draw_menu_label(target, label, entry, if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE })?;
         press_outline(target, panel, key, entry)?;
     }
     if panel.screen == Screen::DecoderHistory {
@@ -573,9 +573,9 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
             "FT4",
             "WSPR",
             "FST4W-120",
+            if panel.drm_available { "DRM A" } else { "" },
             if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
-            "MORE...",
         ],
         Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Mt63Settings => crate::lionel_ui::mt63_labels(s),

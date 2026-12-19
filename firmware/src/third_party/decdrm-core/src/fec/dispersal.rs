@@ -38,7 +38,16 @@ const PATTERN: [u8; 511] = {
 
 fn scramble(bits: &mut [u8]) {
     for chunk in bits.chunks_mut(PATTERN.len()) {
-        for (byte, mask) in chunk.iter_mut().zip(&PATTERN) {
+        // The multiplex buffer may reside in PSRAM. XOR four bits per
+        // read/write pair, leaving the last one to three bytes scalar.
+        let mut words = chunk.chunks_exact_mut(4);
+        for (word, mask) in words.by_ref().zip(PATTERN.chunks_exact(4)) {
+            let bits = u32::from_ne_bytes((&*word).try_into().unwrap());
+            let pattern = u32::from_ne_bytes(mask.try_into().unwrap());
+            word.copy_from_slice(&(bits ^ pattern).to_ne_bytes());
+        }
+        let offset = chunk.len() & !3;
+        for (byte, mask) in chunk[offset..].iter_mut().zip(&PATTERN[offset..]) {
             *byte ^= mask;
         }
     }
@@ -55,6 +64,22 @@ mod tests {
         let mut bits = vec![0u8; 16];
         apply(&mut bits, 0);
         assert_eq!(bits, [0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn word_scrambling_matches_scalar_at_period_and_partition_boundaries() {
+        for n in [510, 511, 512, 513, 1022, 1025, 18635] {
+            for split in [0, 1, 2, 3, 509] {
+                let mut data: Vec<u8> = (0..n).map(|i| (i % 2) as u8).collect();
+                let mut expected = data.clone();
+                for (i, bit) in expected.iter_mut().enumerate() {
+                    let offset = if i < split { i } else { i - split };
+                    *bit ^= PATTERN[offset % PATTERN.len()];
+                }
+                apply(&mut data, split);
+                assert_eq!(data, expected);
+            }
+        }
     }
 
     #[test]

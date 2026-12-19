@@ -2,7 +2,7 @@
 use super::{MAX_INTEGER_OFFSET, N};
 use decdrm_embedded_core::{
     Cplx, bits::BitReader, fac::ServiceParams,
-    fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::EqCell},
+    fec::{crc::Crc, mlc::{MlcDecoder, MlcParams}, qam::{EqCell, MetricKind}},
     mux::sdc::{self, EntityBody, MultiplexDescription},
 };
 use super::msc::{self, ModeEMsc, MscMetrics};
@@ -16,6 +16,15 @@ const TIME: [(i32, i32); 21] = [
     (22, 391), (23, 903), (40, 203), (41, 203), (42, 203), (67, 797),
     (68, 29), (79, 508), (80, 508),
 ];
+const TIME_MASK: [bool; 213] = {
+    let mut mask = [false; 213];
+    let mut i = 0;
+    while i < TIME.len() {
+        mask[(TIME[i].0 + 106) as usize] = true;
+        i += 1;
+    }
+    mask
+};
 const R: [[i32; 10]; 4] = [
     [39,118,197,276,354,433,39,118,197,276],
     [37,183,402,37,183,402,37,183,402,37],
@@ -96,6 +105,25 @@ pub struct ModeESdc {
 }
 
 impl ModeESdc {
+    // Keep the normal soft decision whenever its CRC passes. A selective
+    // fade can make equalized cells in a channel null very unreliable.
+    // Retry once with squared distance weighted by |h|^3. These cells are
+    // discarded at the next frame boundary, so no second buffer is needed.
+    #[inline(never)]
+    fn decode(decoder: &mut MlcDecoder, cells: &mut [EqCell], bits: &mut alloc::vec::Vec<u8>) -> Option<Self> {
+        decoder.decode(cells, bits);
+        if let Some(block) = Self::parse(bits) {
+            return Some(block);
+        }
+        for cell in &mut *cells {
+            cell.chan *= libm::sqrtf(cell.chan);
+        }
+        let previous = core::mem::replace(&mut decoder.metric, MetricKind::Euclidean);
+        decoder.decode(cells, bits);
+        decoder.metric = previous;
+        Self::parse(bits)
+    }
+
     fn parse(bits: &[u8]) -> Option<Self> {
         let mut reader = BitReader::from_bits(bits);
         let afs_index = reader.read(4) as u8;
@@ -112,6 +140,8 @@ impl ModeESdc {
 }
 
 pub struct FrameDecoder {
+    pilot_rotation: Cplx,
+    pilot_history: [[Cplx; 14]; 4],
     time_refs: [Cplx; TIME.len()],
     gain_refs: alloc::vec::Vec<[(Cplx, f32); 14]>,
     cells: [EqCell; CELLS],
@@ -139,6 +169,8 @@ impl Default for FrameDecoder {
 impl FrameDecoder {
     fn new(decode_payload: bool) -> Self {
         Self {
+            pilot_rotation: Cplx::new(0.0, 0.0),
+            pilot_history: [[Cplx::new(0.0, 0.0); 14]; 4],
             time_refs: TIME.map(|(_, phase)| phasor(phase)),
             gain_refs: (0..FRAME_SYMBOLS)
                 .map(|symbol| {
@@ -193,6 +225,51 @@ fn gain_pilot(symbol: u8, carrier: i32) -> Cplx {
     phasor(phase) * gain
 }
 
+// The same pilot frequencies recur every four symbols (10 ms). Align
+// their common phase before averaging. A changed channel or a timing
+// jump invalidates the history, as does a large change in pilot power.
+#[inline(never)]
+fn track_pilots(rotation: &mut Cplx, current: &mut [Cplx], history: &mut [Cplx]) {
+    let mut correlation = Cplx::new(0.0, 0.0);
+    let mut power = 0.0;
+    for (&now, &old) in current.iter().zip(history.iter()) {
+        correlation += now * old.conj();
+        power += now.norm_sqr() + old.norm_sqr();
+    }
+    let magnitude = libm::sqrtf(correlation.norm_sqr());
+    // Normalized agreement 2|correlation| / power must exceed 0.84.
+    if magnitude > 0.4975 * power && magnitude > 1e-12 {
+        // Above 99.5% agreement the current pilots are already precise.
+        // Track the instantaneous phase instead of smoothing its changes.
+        *rotation = correlation * (1.0 / magnitude);
+        let rotate = correlation * (0.6 / magnitude);
+        for (now, &old) in current.iter_mut().zip(history.iter()) {
+            *now = *now * 0.4 + old * rotate;
+        }
+    } else if magnitude > 0.42 * power && magnitude > 1e-12 {
+        // All four interleaved pilot sets observe the same 10 ms phase
+        // advance. Average small changes across sets, but immediately
+        // reacquire after a large phase jump. Normalize before blending
+        // so that phase uncertainty does not attenuate the channel.
+        let mut rotate = correlation * (1.0 / magnitude);
+        let change = rotate - *rotation;
+        if change.norm_sqr() < 0.25 {
+            *rotation += change * 0.15;
+            rotate = rotate - change * 0.5;
+            rotate *= 0.8 / libm::sqrtf(rotate.norm_sqr());
+        } else {
+            *rotation = rotate;
+            rotate *= 0.8;
+        }
+        for (now, &old) in current.iter_mut().zip(history.iter()) {
+            *now = *now * 0.2 + old * rotate;
+        }
+    } else {
+        *rotation = Cplx::new(0.0, 0.0);
+    }
+    history.copy_from_slice(current);
+}
+
 // A displacement of the FFT window within the guard interval rotates the
 // channel phase across carriers. Remove the common slope for interpolation,
 // including the carriers outside the first and last pilots.
@@ -212,6 +289,28 @@ fn pilot_rotations(channel: &[Cplx]) -> [Cplx; 17] {
     }
     for i in 1..turns.len() { turns[i] = turns[i-1] * step; }
     turns
+}
+
+// Rotate adjacent pilots to the same phase before averaging. A deep
+// fade or sharp channel edge should not borrow gain from the other side.
+// Keep the time history independent of the frequency smoothing.
+#[inline(never)]
+fn smooth_pilots(channel: &mut [Cplx], turn: Cplx) {
+    let mut previous = channel[0];
+    for i in 0..channel.len() {
+        let center = channel[i];
+        let neighbor = |v: Cplx| {
+            if (v - center).norm_sqr() <= 0.25 * (center.norm_sqr() + v.norm_sqr()) {
+                v
+            } else {
+                center
+            }
+        };
+        let left = if i == 0 { center } else { neighbor(previous * turn) };
+        let right = if i + 1 == channel.len() { center } else { neighbor(channel[i + 1] * turn.conj()) };
+        channel[i] = center + (left + right - center * 2.0) * (1.0 / 3.0);
+        previous = center;
+    }
 }
 
 #[inline(always)]
@@ -242,6 +341,8 @@ impl FrameDecoder {
     }
 
     pub fn reset(&mut self) {
+        self.pilot_rotation = Cplx::new(0.0, 0.0);
+        self.pilot_history.fill([Cplx::new(0.0, 0.0); 14]);
         self.symbol = None;
         self.filled = 0;
         self.sdc_cells.clear();
@@ -262,8 +363,11 @@ impl FrameDecoder {
 
     pub fn take_msc(&mut self) -> Option<ModeEMsc> { self.msc.take() }
 
+    #[inline(never)]
     fn sync(&self, bins: &[Cplx; N]) -> Option<i32> {
-        let mut best = 0.55;
+        // Allow a weaker initial time reference. Once locked, keep the
+        // stricter threshold before moving an established symbol boundary.
+        let mut best = if self.symbol.is_none() { 0.50 } else { 0.55 };
         let mut offset = None;
         for ofs in -MAX_INTEGER_OFFSET..=MAX_INTEGER_OFFSET {
             // A small FFT-window offset rotates pilots on opposite sides of the
@@ -316,8 +420,14 @@ impl FrameDecoder {
         if symbol == 0 {
             self.sdc_cells.clear();
             self.frame = self.frame.map(|frame| (frame + 1) % 4);
-            if self.frame == Some(0) && let Some(msc) = &mut self.multiplex {
-                msc.start_superframe();
+            // The MSC cell layout is independent of the multiplex parameters.
+            // Collect the first block in place while FAC and SDC are pending.
+            // Symbol 26 validates the configuration before this block fills.
+            if self.frame.is_none_or(|f| f == 0) && let Some(cells) = &mut self.msc_cells {
+                if self.multiplex.is_none() {
+                    cells.clear_peaks();
+                }
+                cells.start_superframe();
             }
         }
         if symbol > 26 && self.multiplex.is_none() { return None; }
@@ -332,29 +442,37 @@ impl FrameDecoder {
             channel[pilot_count] = bin(bins, carrier + self.offset) * pilot * scale;
             pilot_count += 1;
         }
-        let channel = &channel[..pilot_count];
+        let history = &mut self.pilot_history[usize::from(symbol % 4)];
+        track_pilots(&mut self.pilot_rotation, &mut channel[..pilot_count], &mut history[..pilot_count]);
+        let channel = &mut channel[..pilot_count];
         let turns = pilot_rotations(channel);
+        smooth_pilots(channel, turns[16]);
         let first_fac = [-82, -78, -90, -86][usize::from(symbol % 4)];
         let fac_count = if symbol == 26 { 3 } else { 12 };
         let is_fac = |k| (5..=26).contains(&symbol)
             && k >= first_fac && k <= 90 && (k - first_fac) % 16 == 0
             && (k - first_fac) / 16 < fac_count;
-        if symbol < 5 || self.multiplex.is_some() {
+        // Only frame zero carries SDC. During acquisition the frame number
+        // is unknown until the FAC arrives later in the same frame.
+        let collect_sdc = symbol < 5 && self.frame.is_none_or(|frame| frame == 0);
+        let staging = self.multiplex.is_none() && self.msc_cells.is_some()
+            && self.frame.is_none_or(|f| f == 0) && (5..=26).contains(&symbol);
+        if collect_sdc || staging || self.multiplex.is_some() {
             let first = (N as i32 - 106 + self.offset) as usize;
             let last = usize::from(super::CARRIER_COUNT) - (N - first);
             let samples = bins[first..].iter().chain(&bins[..last]);
-            let store_msc = self.frame.is_some_and(|frame| frame != 0 || symbol >= 5);
+            let store_msc = staging || (self.multiplex.is_some()
+                && self.frame.is_some_and(|frame| frame != 0 || symbol >= 5));
             let trim_afs = self.frame == Some(3) && symbol == 39;
             for (carrier, &raw) in (-106..=106).zip(samples) {
                 if (carrier - first_gain).rem_euclid(16) == 0
-                    || (symbol == 0 && TIME.iter().any(|&(time, _)| time == carrier))
+                    || (symbol == 0 && TIME_MASK[(carrier + 106) as usize])
                 {
                     continue;
                 }
                 let afs = carrier.rem_euclid(4) == 2;
-                let store_sdc = symbol < 5 && !(symbol == 4 && afs);
-                let store_payload = store_msc && !(trim_afs && afs) && !is_fac(carrier)
-                    && self.multiplex.is_some();
+                let store_sdc = collect_sdc && !(symbol == 4 && afs);
+                let store_payload = store_msc && !(trim_afs && afs) && !is_fac(carrier);
                 if !store_sdc && !store_payload {
                     continue;
                 }
@@ -363,9 +481,9 @@ impl FrameDecoder {
                     self.sdc_cells.push(cell);
                 }
                 if store_payload
-                    && let Some(msc) = &mut self.multiplex
                     && let Some(msc_cells) = &mut self.msc_cells
-                    && msc.store(msc_cells, cell)
+                    && msc_cells.push(cell)
+                    && let Some(msc) = &mut self.multiplex
                     && let Some(result) = msc.decode_frame(msc_cells, metrics.as_deref_mut())
                 {
                     self.msc = Some(result);
@@ -400,8 +518,7 @@ impl FrameDecoder {
                     self.sdc_decoder = Some((fac.strong_sdc, MlcDecoder::new(MlcParams::sdc_mode_e(fac.strong_sdc), 1)));
                 }
                 let (_, decoder) = self.sdc_decoder.as_mut().unwrap();
-                decoder.decode(&self.sdc_cells, &mut self.bits);
-                self.sdc = ModeESdc::parse(&self.bits);
+                self.sdc = ModeESdc::decode(decoder, &mut self.sdc_cells, &mut self.bits);
                 if self.msc_cells.is_some() && let Some(sdc) = &self.sdc {
                     for entity in sdc::parse_sdc(&sdc.data) {
                         if let EntityBody::Multiplex(mux) = entity.body
@@ -411,9 +528,6 @@ impl FrameDecoder {
                             })
                         {
                             drop(self.multiplex.take());
-                            if let Some(cells) = self.msc_cells.as_mut() {
-                                cells.clear_peaks();
-                            }
                             self.multiplex = msc::Decoder::new(fac.msc_bits_per_cell, mux);
                         }
                     }
@@ -434,6 +548,64 @@ impl FrameDecoder {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn pilot_history_tracks_phase_but_rejects_an_unrelated_channel() {
+        let mut rotation = Cplx::new(0.0, 0.0);
+        let mut history = [Cplx::new(1.0, 0.0); 2];
+        let mut current = [Cplx::new(0.0, 1.2), Cplx::new(0.0, 0.8)];
+        track_pilots(&mut rotation, &mut current, &mut history);
+        assert!((current[0].im - 1.04).abs() < 1e-6);
+        assert!((current[1].im - 0.96).abs() < 1e-6);
+        assert_eq!(current, history);
+        let changed = [Cplx::new(-1.0, 0.0), Cplx::new(1.0, 0.0)];
+        current = changed;
+        track_pilots(&mut rotation, &mut current, &mut history);
+        assert_eq!(current, changed);
+        assert_eq!(history, changed);
+        assert_eq!(rotation, Cplx::new(0.0, 0.0));
+        current.fill(Cplx::new(0.0, 0.0));
+        track_pilots(&mut rotation, &mut current, &mut history);
+        assert_eq!(history, current);
+    }
+
+    #[test]
+    fn pilot_rotation_damps_jitter_but_relocks_on_a_phase_jump() {
+        let one = Cplx::new(1.0, 0.0);
+        let mut rotation = one;
+        let mut history = [one; 2];
+        let mut current = [Cplx::new(0.98, 0.2), Cplx::new(0.98, 0.2) * 1.3];
+        track_pilots(&mut rotation, &mut current, &mut history);
+        assert!(rotation.im > 0.0 && rotation.im < current[0].im);
+        assert!(current[0].im < 0.15 && current[0].norm_sqr() > 0.99);
+
+        let quarter_turn = Cplx::new(0.0, 1.0);
+        current = history.map(|v| v * quarter_turn);
+        let expected = current;
+        track_pilots(&mut rotation, &mut current, &mut history);
+        assert!((rotation - quarter_turn).norm_sqr() < 1e-10);
+        assert!((current[0] - expected[0]).norm_sqr() < 1e-10);
+    }
+
+    #[test]
+    fn smoothing_preserves_phase_ramps_and_deep_fades() {
+        let step = Cplx::new(0.0, 1.0);
+        let one = Cplx::new(1.0, 0.0);
+        let mut channel = [one, step * 0.85, -one, Cplx::default(), one];
+        smooth_pilots(&mut channel, step);
+        assert!((channel[1].im - 0.95).abs() < 1e-6);
+        assert_eq!(channel[3], Cplx::default());
+        assert_eq!(channel[4], one);
+    }
+
+    #[test]
+    fn failed_sdc_retry_restores_the_original_metric() {
+        let mut decoder = MlcDecoder::new(MlcParams::sdc_mode_e(true), 0);
+        let mut cells = alloc::vec![EqCell::default(); SDC_CELLS];
+        let mut bits = alloc::vec::Vec::new();
+        assert!(ModeESdc::decode(&mut decoder, &mut cells, &mut bits).is_none());
+        assert_eq!(decoder.metric, MetricKind::DreamLinear);
+    }
 
     #[test]
     fn equalizer_tracks_a_phase_ramp_between_and_beyond_the_pilots() {
@@ -494,7 +666,7 @@ mod tests {
             let mut frontend = Frontend::default();
             let mut decoder = FrameDecoder::default();
             let mut metrics = Box::<MscMetrics>::new_uninit();
-            // The metrics workspace consists of finite floats and integers.
+            // Zeroes initialize the metrics and permutation cache with no guard.
             let mut metrics = unsafe {
                 metrics.as_mut_ptr().write_bytes(0, 1);
                 metrics.assume_init()

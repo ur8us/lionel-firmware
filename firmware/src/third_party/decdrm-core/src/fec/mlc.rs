@@ -485,7 +485,9 @@ pub struct ModeEOrders {
     key: u32,
     soft_frames: [u8; 2],
     positions: [[u16; 2 * MODE_E_MSC_CELLS]; 2],
-    first_level: [u8; (2 * MODE_E_MSC_CELLS).div_ceil(8)],
+    feedback: [u8; (2 * MODE_E_MSC_CELLS).div_ceil(8)],
+    /// Optional real-time budget check after the initial two levels.
+    pub allow_refinement: Option<fn() -> bool>,
 }
 
 impl ModeEOrders {
@@ -521,6 +523,7 @@ pub struct MlcDecoder {
     viterbi: ViterbiDecoder,
     /// Number of additional decoding passes (0 = plain multistage decoding).
     pub iterations: usize,
+    pub(crate) refinement_guard: Option<fn(usize, u32) -> bool>,
     pub metric: MetricKind,
     decided: Vec<Vec<u8>>,
     metrics: Vec<BitMetric>,
@@ -547,6 +550,7 @@ impl MlcDecoder {
             interleavers,
             viterbi: ViterbiDecoder::new(),
             iterations,
+            refinement_guard: None,
             metric: MetricKind::default(),
             decided: vec![Vec::new(); n],
             metrics: Vec::new(),
@@ -596,7 +600,90 @@ impl MlcDecoder {
             .unwrap_or_else(|| self.decode_soft(cells, out, metrics))
     }
 
-    /// Mode E 4/16-QAM, one multilevel pass. Metric differences retain the
+    /// Quantized 16-QAM for wide DRM30 with at most one feedback pass. Reuse the compact mode E
+    /// constellation distances and keep the soft decisions in two bytes
+    /// rather than generating and rereading full floating-point metrics.
+    pub(crate) fn hf_linear_compact(&self) -> bool {
+        self.quantized && self.iterations <= 1 && self.params.mapping == Mapping::Qam16
+            && self.metric == MetricKind::DreamLinear
+    }
+
+    pub(crate) fn decode_hf_linear_compact(
+        &mut self, cells: &[super::qam::PackedEqCell], out: &mut Vec<u8>,
+        scratch: Option<&mut [BitMetric]>,
+    ) -> Option<MlcDecodeInfo> {
+        if !self.hf_linear_compact() || self.params.cells != cells.len() {
+            return None;
+        }
+        let p = &self.params;
+        let peak = cells.iter().map(|cell| cell.gain()).fold(0.0f32, f32::max);
+        // The largest level distance in 16-QAM is four inner amplitudes.
+        let scale = (255.0 / (4.0 * crate::tables::QAM16[2])) / peak;
+        if !scale.is_finite() || peak <= 0.0 { return None; }
+        let count = 2 * cells.len();
+        let weights = match scratch.and_then(|buf| {
+            // SAFETY: BitMetric consists of two f32s with no padding. Every
+            // bit pattern is valid in both views and the borrow is exclusive.
+            const _: () = assert!(size_of::<BitMetric>() == 2 * size_of::<f32>());
+            unsafe { buf.align_to_mut::<i16>().1 }.get_mut(..count)
+        }) {
+            Some(buf) => buf,
+            None => {
+                self.weights.resize(count, 0);
+                &mut self.weights[..]
+            }
+        };
+        let first = p.levels[0].interleaver?;
+        let second = p.levels[1].interleaver?;
+        // A wrong first-level decision also biases the second level. Use
+        // the re-encoded sign bits to choose the right pair of amplitudes
+        // for one more first-level decode. Costs need only one scratch bank.
+        let mut exact_first = false;
+        let steps = 2 * (1 + self.iterations);
+        for step in 0..steps {
+            let level = step & 1;
+            let order = [first, second];
+            let mut positions = self.interleavers[order[level]].positions();
+            let mut other = self.interleavers[order[1 - level]].positions();
+            for cell in cells {
+                let (i, q) = cell.component_codes();
+                let reliability = cell.gain() * scale;
+                for code in [i, q] {
+                    let distance = if step == 0 {
+                        MODE_E_DISTANCE[1][code]
+                    } else {
+                        let bit = usize::from(self.decided[1 - level][other.next()?] & 1);
+                        if level == 0 { HF_REFINED_DISTANCE[bit][code] }
+                        else { MODE_E_DISTANCE[2 + bit][code] }
+                    };
+                    let weight = reliability * distance;
+                    let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0) as i16;
+                    weights[positions.next()?] = if weight > 0.0 { magnitude }
+                        else if weight < 0.0 { -magnitude } else { 0 };
+                }
+            }
+            if step == 2 {
+                self.hard_bits.clone_from(&self.info[0]);
+            }
+            let exact = ViterbiDecoder::verify_packed(weights, &self.masks[level], &mut self.info[level]);
+            if !exact {
+                self.viterbi.decode_packed_costs(weights, &self.masks[level], &mut self.info[level])?;
+            }
+            // Unchanged first-level bits imply identical second-level costs.
+            if step == 2 && self.hard_bits == self.info[0] { break; }
+            if step == 0 { exact_first = exact; }
+            if step == 1 && exact_first && exact { break; }
+            if step + 1 < steps {
+                conv::encode(&self.info[level], &self.masks[level], &mut self.decided[level]);
+            }
+        }
+        p.departition(&self.info, out);
+        dispersal::apply(out, p.bits_vspp);
+        // Signed relative costs omit the common per-bit bias.
+        Some(MlcDecodeInfo { path_metrics: vec![f32::NAN; 2] })
+    }
+
+    /// Mode E 4/16-QAM with bounded feedback. Metric differences retain the
     /// per-bit likelihood since the bias is common to every candidate path.
     pub fn decode_mode_e_compact(
         &mut self, cells: &[super::qam::PackedEqCell], out: &mut Vec<u8>, metrics: &mut [i16],
@@ -636,38 +723,77 @@ impl MlcDecoder {
         // With a fixed Mode E frame length, the part-A length determines
         // both permutations. The addition reserves zero for an empty cache.
         orders.prepare(p.n1 as u32 + 1, &self.interleavers, bank, metrics);
-        for (level, params) in p.levels.iter().enumerate() {
+        // In Mode E 16-QAM level 1 selects the half-axis. With rate
+        // 4/7, decode it first so that corrected signs help level 0
+        // even if the realtime guard skips refinement. At rate 1/2
+        // level 0 already has strong 1/6 protection. At higher rates
+        // unconditioned signs can require a second full trellis.
+        // Only change the processing order, never the partition order.
+        let sign_first = p.mapping == Mapping::Qam16 && {
+            let code = CODE_RATES[p.levels[1].rate_b];
+            (code.rx, code.ry) == (4, 7)
+        };
+        let mut refine = false;
+        let steps = if p.mapping == Mapping::Qam16 { 4 } else { 1 };
+        for step in 0..steps {
+            let level = (step % 2) ^ usize::from(sign_first);
+            let params = &p.levels[level];
             let Some(permutation) = params.interleaver else {
                 return false;
             };
             let order = &orders.positions[permutation];
-            let signs = (level != 0).then_some((&orders.first_level[..], &orders.positions[0][..]));
+            let feedback = (step != 0).then_some((
+                &orders.feedback[..], &orders.positions[1 - level][..], level,
+            ));
+            let decoded = if step == 2 { &mut self.hard_bits } else { &mut self.info[level] };
             // On a clean signal only the signs of the distances are needed.
             // A failed codeword check always takes the full soft-decision path.
             let try_signs = orders.soft_frames[level] == 0;
             if try_signs {
-                compact_mode_e_metrics::<true>(cells, p.mapping, order, signs, scale, metrics);
+                compact_mode_e_metrics::<true>(cells, p.mapping, sign_first, order, feedback, scale, metrics);
             }
             let mut exact = try_signs &&
-                ViterbiDecoder::verify_packed(metrics, &self.masks[level], &mut self.info[level]);
+                ViterbiDecoder::verify_packed(metrics, &self.masks[level], decoded);
             if !exact {
-                compact_mode_e_metrics::<false>(cells, p.mapping, order, signs, scale, metrics);
+                compact_mode_e_metrics::<false>(cells, p.mapping, sign_first, order, feedback, scale, metrics);
                 if try_signs {
                     orders.soft_frames[level] = 15;
                 } else {
                     orders.soft_frames[level] -= 1;
-                    exact = ViterbiDecoder::verify_packed(metrics, &self.masks[level], &mut self.info[level]);
+                    exact = ViterbiDecoder::verify_packed(metrics, &self.masks[level], decoded);
                     if exact { orders.soft_frames[level] = 0; }
                 }
             }
             if !exact && self.viterbi.decode_packed_costs(
-                metrics, &self.masks[level], &mut self.info[level],
+                metrics, &self.masks[level], decoded,
             ).is_none() {
                 return false;
             }
-            if level + 1 < p.levels.len() {
-                store_mode_e_signs(exact, metrics, &self.info[level], &self.masks[level],
-                    &mut orders.first_level);
+            if step + 1 == steps { break; }
+            if step == 1 && (!refine || orders.allow_refinement.is_some_and(|allow| !allow())) {
+                break;
+            }
+            if step == 2 {
+                if self.hard_bits == self.info[level] { break; }
+                core::mem::swap(&mut self.info[level], &mut self.hard_bits);
+            }
+            store_mode_e_signs(exact, metrics, &self.info[level], &self.masks[level],
+                &mut orders.feedback);
+            if step == 0 && !exact {
+                // Leave clean and sparsely damaged blocks on the fast path.
+                // Sign errors are less frequent than level-0 errors.
+                let threshold = metrics.len() / if sign_first { 200 } else { 100 };
+                let mut errors = 0;
+                for (group, &encoded) in metrics.chunks_exact(8).zip(&orders.feedback) {
+                    let diff = mode_e_sign_byte(group) ^ encoded;
+                    if diff != 0 {
+                        errors += diff.count_ones() as usize;
+                        if errors >= threshold {
+                            refine = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         p.departition(&self.info, out);
@@ -758,7 +884,23 @@ impl MlcDecoder {
             core::mem::swap(&mut self.hard_symbols, &mut self.decided[nl - 1]);
             self.decided[nl - 1].clear();
         }
+        let mut sign_errors = 0;
         for pass in 0..=self.iterations {
+            if pass == 1 && self.refinement_guard.is_some() && p.mapping == Mapping::Qam64Sm {
+                // In standard 64-QAM, the last level encodes the sign of each
+                // axis. Compare its transmitted-order feedback with the slicer.
+                let bits = &self.decided[nl - 1];
+                if !bits.is_empty() && bits.len() == 2 * cells.len() {
+                    let errors: u32 = cells.iter().zip(bits.chunks_exact(2)).map(|(c, pair)| {
+                        u32::from((c.sig.re < 0.0) != (pair[0] != 0))
+                            + u32::from((c.sig.im < 0.0) != (pair[1] != 0))
+                    }).sum();
+                    sign_errors = errors * 1000 / bits.len() as u32;
+                }
+            }
+            if pass > 0 && self.refinement_guard.is_some_and(|allow| !allow(pass, sign_errors)) {
+                break;
+            }
             // Even without a hard-slicer allocation the preceding pass
             // populated the final feedback stream in its own vector.
             let mut unchanged = pass > 0 && self.quantized
@@ -787,7 +929,12 @@ impl MlcDecoder {
                 let exact = ViterbiDecoder::exact(metrics, &self.masks[j], &mut self.info[j]);
                 all_exact &= exact.is_some();
                 let compact = if self.quantized && exact.is_none() {
-                    self.viterbi.decode_quantized(metrics, &self.masks[j], &mut self.weights, &mut self.info[j])
+                    // The live receiver consumes only the decoded bits.
+                    // Avoid re-encoding each level just to score its path.
+                    self.viterbi.decode_quantized(
+                        metrics, &self.masks[j], &mut self.weights, &mut self.info[j],
+                        self.refinement_guard.is_none(),
+                    )
                 } else {
                     None
                 };
@@ -798,15 +945,26 @@ impl MlcDecoder {
 
                 if unchanged {
                     unchanged = self.hard_bits == self.info[j];
+                    // This level already has the same encoded bits in the
+                    // correct interleaver order from the previous pass.
+                    if unchanged { continue; }
                 }
                 let extra_pass_needed = pass < self.iterations && !(all_exact && j + 1 == nl);
                 if extra_pass_needed || j < last_branch {
-                    let mut c = core::mem::take(&mut self.decided[j]);
-                    conv::encode(&self.info[j], &self.masks[j], &mut c);
+                    let c = &mut self.decided[j];
                     if let Some(order) = il {
-                        order.interleave(&mut c);
+                        // The comparison above is finished. Encode into its
+                        // scratch space and gather directly into the next
+                        // pass's feedback, avoiding a temporary and copy.
+                        self.hard_bits.clear();
+                        self.hard_bits.reserve_exact(order.len());
+                        conv::encode(&self.info[j], &self.masks[j], &mut self.hard_bits);
+                        c.clear();
+                        c.reserve_exact(order.len());
+                        c.extend(order.positions().map(|pos| self.hard_bits[pos]));
+                    } else {
+                        conv::encode(&self.info[j], &self.masks[j], c);
                     }
-                    self.decided[j] = c;
                 }
             }
             if all_exact || unchanged {
@@ -823,29 +981,47 @@ impl MlcDecoder {
     }
 }
 
-// Keep the first level in punctured encoder order. The second-level demapper
+#[inline(always)]
+fn mode_e_sign_byte(group: &[i16]) -> u8 {
+    group.iter().enumerate().fold(0, |byte, (bit, &weight)| {
+        byte | (u8::from(weight < 0) << bit)
+    })
+}
+
+// Keep the previous level in punctured encoder order. The next demapper
 // uses the existing permutation to read it without materializing a second copy.
-#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_signs"))]
 fn store_mode_e_signs(
     exact: bool, metrics: &[i16], info: &[u8], masks: &[PunctureMask], output: &mut [u8],
 ) {
     if exact {
         for (target, group) in output.iter_mut().zip(metrics.chunks_exact(8)) {
-            *target = group.iter().enumerate().fold(0, |byte, (bit, &weight)| {
-                byte | (u8::from(weight < 0) << bit)
-            });
+            *target = mode_e_sign_byte(group);
         }
     } else {
         conv::encode_bytes(info, masks, output);
     }
 }
 
+// Fixing the sign leaves two neighbours separated by two inner amplitudes.
+static HF_REFINED_DISTANCE: [[f32; 256]; 2] = {
+    let a = crate::tables::QAM16[2];
+    let mut table = [[0.0; 256]; 2];
+    let mut n = 0;
+    while n < 256 {
+        let v = n as i8 as f32 * (1.0 / 128.0);
+        table[0][n] = 2.0 * (v - 2.0 * a).clamp(-a, a);
+        table[1][n] = 2.0 * (v + 2.0 * a).clamp(-a, a);
+        n += 1;
+    }
+    table
+};
+
 // Packed I and Q each have 256 possible values. Tabulate the exact
 // floating-point distances used by the Dream linear metric for that alphabet.
-static MODE_E_DISTANCE: [[f32; 256]; 4] = {
+static MODE_E_DISTANCE: [[f32; 256]; 5] = {
     use crate::tables::{QAM4, QAM16};
     let inner = QAM16[2];
-    let mut table = [[0.0; 256]; 4];
+    let mut table = [[0.0; 256]; 5];
     let mut n = 0;
     while n < 256 {
         let v = n as i8 as f32 * (1.0 / 128.0);
@@ -854,20 +1030,56 @@ static MODE_E_DISTANCE: [[f32; 256]; 4] = {
         table[1][n] = if v < 0.0 { -cost } else { cost };
         table[2][n] = 2.0 * (v - inner).clamp(-2.0 * inner, 2.0 * inner);
         table[3][n] = 2.0 * (v + inner).clamp(-2.0 * inner, 2.0 * inner);
+        table[4][n] = 2.0 * v;
         n += 1;
     }
     table
 };
 
+// A plain memcpy on the board alternates one external load with one
+// SRAM store. Keep eight consecutive PSRAM words in one bus transfer.
+#[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
+fn read_cells(dst: &mut [super::qam::PackedEqCell], src: &[super::qam::PackedEqCell]) {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    if let (Ok(dst), Ok(src)) = (
+        <&mut [super::qam::PackedEqCell; 32]>::try_from(&mut *dst),
+        <&[super::qam::PackedEqCell; 32]>::try_from(src),
+    ) {
+        // SAFETY: both disjoint buffers contain 32 aligned u32 cells.
+        // Each transfer copies eight words and advances both pointers.
+        unsafe {
+            core::arch::asm!(
+                ".rept 4",
+                "ldmia {src}!, {{r2-r5, r8-r10, r12}}",
+                "stmia {dst}!, {{r2-r5, r8-r10, r12}}",
+                ".endr",
+                src = inout(reg) src.as_ptr() => _,
+                dst = inout(reg) dst.as_mut_ptr() => _,
+                out("r2") _, out("r3") _, out("r4") _, out("r5") _,
+                out("r12") _, out("r8") _, out("r9") _, out("r10") _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
+    dst.copy_from_slice(src);
+}
+
 #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
 fn compact_mode_e_metrics<const SIGNS_ONLY: bool>(
-    cells: &[super::qam::PackedEqCell], mapping: Mapping, order: &[u16], signs: Option<(&[u8], &[u16])>,
+    cells: &[super::qam::PackedEqCell], mapping: Mapping, sign_first: bool, order: &[u16], feedback: Option<(&[u8], &[u16], usize)>,
     scale: f32, metrics: &mut [i16],
 ) {
     let quantize = |weight: f32| {
         if SIGNS_ONLY { return if weight < 0.0 { -1 } else { 1 }; }
-        let magnitude = (weight.abs() + 0.5).clamp(1.0, 255.0);
-        if weight > 0.0 { magnitude as i16 } else if weight < 0.0 { -(magnitude as i16) } else { 0 }
+        // Preserve zero for erasures. Convert the positive magnitude once,
+        // then apply the sign to the bounded integer.
+        // SAFETY: min/max return the numeric operand for NaN, so this
+        // is always finite and in 1..=255 even for a saturated input.
+        let bounded = (weight.abs() + 0.5).max(1.0).min(255.0);
+        let magnitude = unsafe { bounded.to_int_unchecked::<i32>() };
+        if weight == 0.0 || weight.is_nan() { 0 }
+        else if weight.is_sign_negative() { -magnitude as i16 } else { magnitude as i16 }
     };
     let mut write = |cell: &super::qam::PackedEqCell, target: &[u16], i: f32, q: f32| {
         let gain = cell.gain();
@@ -875,20 +1087,36 @@ fn compact_mode_e_metrics<const SIGNS_ONLY: bool>(
         metrics[usize::from(target[0])] = quantize(reliability * i);
         metrics[usize::from(target[1])] = quantize(reliability * q);
     };
-    if let Some((signs, first_order)) = signs {
+    // Read each PSRAM bank in short sequential bursts before the
+    // scattered metric writes and table lookups.
+    const BURST: usize = 32;
+    let mut cache = [super::qam::PackedEqCell::default(); BURST];
+    if let Some((bits, previous_order, level)) = feedback {
         let distances = |position: u16| {
             let bit = usize::from(position);
-            &MODE_E_DISTANCE[2 + usize::from((signs[bit / 8] >> (bit % 8)) & 1)]
+            let decision = usize::from((bits[bit / 8] >> (bit % 8)) & 1);
+            if level == 0 { &HF_REFINED_DISTANCE[decision] } else { &MODE_E_DISTANCE[2 + decision] }
         };
-        for ((cell, target), first) in cells.iter().zip(order.chunks_exact(2)).zip(first_order.chunks_exact(2)) {
-            let (i, q) = cell.component_codes();
-            write(cell, target, distances(first[0])[i], distances(first[1])[q]);
+        for ((src, positions), prior) in cells.chunks(BURST).zip(order.chunks(2 * BURST))
+            .zip(previous_order.chunks(2 * BURST))
+        {
+            let block = &mut cache[..src.len()];
+            read_cells(block, src);
+            for ((cell, target), first) in block.iter().zip(positions.chunks_exact(2)).zip(prior.chunks_exact(2)) {
+                let (i, q) = cell.component_codes();
+                write(cell, target, distances(first[0])[i], distances(first[1])[q]);
+            }
         }
     } else {
-        let distances = &MODE_E_DISTANCE[usize::from(mapping != Mapping::Qam4)];
-        for (cell, target) in cells.iter().zip(order.chunks_exact(2)) {
-            let (i, q) = cell.component_codes();
-            write(cell, target, distances[i], distances[q]);
+        // With unknown level 0 the sign decision boundary is zero.
+        let distances = &MODE_E_DISTANCE[if sign_first { 4 } else { usize::from(mapping != Mapping::Qam4) }];
+        for (src, positions) in cells.chunks(BURST).zip(order.chunks(2 * BURST)) {
+            let block = &mut cache[..src.len()];
+            read_cells(block, src);
+            for (cell, target) in block.iter().zip(positions.chunks_exact(2)) {
+                let (i, q) = cell.component_codes();
+                write(cell, target, distances[i], distances[q]);
+            }
         }
     }
 }
@@ -959,6 +1187,156 @@ mod tests {
     }
 
     #[test]
+    fn mode_e_protected_signs_correct_noise_without_refinement() {
+        check_noisy_mode_e_block(1, 0.53, true);
+    }
+
+    #[test]
+    fn mode_e_feedback_respects_the_realtime_guard() {
+        check_noisy_mode_e_block(3, 0.39, false);
+    }
+
+    fn check_noisy_mode_e_block(part_b: usize, amplitude: f32, expect_first_pass: bool) {
+        use super::super::qam::PackedEqCell;
+        let protection = MscProtection { part_b, ..MscProtection::default() };
+        let params = MlcParams::msc_mode_e(Mapping::Qam16, protection, 0).unwrap();
+        let input = bits(params.total_bits(), 17);
+        let mut symbols = Vec::new();
+        MlcEncoder::new(params.clone()).encode(&input, &mut symbols);
+        let mut decoder = MlcDecoder::new(params, 1);
+        let mut x = 1u32;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as i32 as f32) * (amplitude / 2_147_483_648.0)
+        };
+        let cells: Vec<_> = symbols.into_iter().map(|mut sig| {
+            sig.re += noise();
+            sig.im += noise();
+            PackedEqCell::pack(EqCell { sig, chan: 1.0 })
+        }).collect();
+        let mut weights = vec![0; cells.len() * 2];
+        let mut orders = ModeEOrders {
+            key: 0,
+            soft_frames: [0; 2],
+            positions: [[0; 2 * MODE_E_MSC_CELLS]; 2],
+            feedback: [0; (2 * MODE_E_MSC_CELLS).div_ceil(8)],
+            allow_refinement: Some(|| false),
+        };
+        let mut out = Vec::new();
+        assert!(decoder.decode_mode_e_compact(&cells, &mut out, &mut weights, &mut orders));
+        assert_eq!(out == input, expect_first_pass);
+        orders.allow_refinement = Some(|| true);
+        assert!(decoder.decode_mode_e_compact(&cells, &mut out, &mut weights, &mut orders));
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn mode_a_compact_feedback_corrects_first_level_errors() {
+        use super::super::qam::PackedEqCell;
+        let map = CellMap::new(RobustnessMode::A, SpectrumOccupancy::SO_4).unwrap();
+        let protection = MscProtection { part_a: 0, part_b: 1, hierarchical: 0 };
+        let params = MlcParams::msc(Mapping::Qam16, map.msc_cells_per_frame, protection, 60);
+        let input = bits(params.total_bits(), 17);
+        let mut symbols = Vec::new();
+        MlcEncoder::new(params.clone()).encode(&input, &mut symbols);
+        let mut dec = MlcDecoder::new(params, 0).with_quantized_trellis(true);
+        dec.metric = MetricKind::DreamLinear;
+        let mut out = Vec::new();
+        // A reproducible noisy 18 kHz multiplex. The first-pass decisions
+        // alone leave payload errors, even with no time or queue limits.
+        let mut x = 1u32;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as i32 as f32) * (0.39 / 2_147_483_648.0)
+        };
+        let cells: Vec<_> = symbols.iter().copied().map(|mut sig| {
+            sig.re += noise();
+            sig.im += noise();
+            PackedEqCell::pack(EqCell { sig, chan: 1.0 })
+        }).collect();
+        dec.set_iterations(0);
+        dec.decode_hf_linear_compact(&cells, &mut out, None).unwrap();
+        assert_ne!(out, input);
+        dec.set_iterations(1);
+        dec.decode_hf_linear_compact(&cells, &mut out, None).unwrap();
+        assert_eq!(out, input);
+        let mut scratch = vec![BitMetric::ERASURE; 3072];
+        dec.decode_hf_linear_compact(&cells, &mut out, Some(&mut scratch)).unwrap();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn mode_a_compact_recovers_damaged_symbols_with_and_without_scratch() {
+        use super::super::qam::PackedEqCell;
+        for so in [SpectrumOccupancy::SO_0, SpectrumOccupancy::SO_4] {
+            let map = CellMap::new(RobustnessMode::A, so).unwrap();
+            let protection = MscProtection { part_a: 0, part_b: 1, hierarchical: 0 };
+            let params = MlcParams::msc(Mapping::Qam16, map.msc_cells_per_frame, protection, 60);
+            let input = bits(params.total_bits(), 17);
+            let mut symbols = Vec::new();
+            MlcEncoder::new(params.clone()).encode(&input, &mut symbols);
+            let cells: Vec<_> = symbols.into_iter().enumerate().map(|(i, mut sig)| {
+                if i == 53 { sig.re = -sig.re; }
+                PackedEqCell::pack(EqCell { sig, chan: 1.0 })
+            }).collect();
+            let mut dec = MlcDecoder::new(params, 0).with_quantized_trellis(true);
+            dec.metric = MetricKind::DreamLinear;
+            let mut scratch = vec![BitMetric::ERASURE; 3072];
+            for buf in [Some(&mut scratch[..]), None] {
+                let mut out = Vec::new();
+                dec.decode_hf_linear_compact(&cells, &mut out, buf).unwrap();
+                assert_eq!(out, input);
+            }
+        }
+    }
+
+    #[test]
+    fn refinement_guard_sees_first_pass_sign_disagreement() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static OBSERVED: AtomicU32 = AtomicU32::new(u32::MAX);
+        let map = CellMap::new(RobustnessMode::B, SpectrumOccupancy::SO_3).unwrap();
+        let protection = MscProtection { part_a: 0, part_b: 1, hierarchical: 0 };
+        for mapping in [Mapping::Qam16, Mapping::Qam64Sm] {
+            let params = MlcParams::msc(mapping, map.msc_cells_per_frame, protection, 60);
+            let data = bits(params.total_bits(), 7);
+            let mut symbols = Vec::new();
+            MlcEncoder::new(params.clone()).encode(&data, &mut symbols);
+            // Reverse one axis of a few low-confidence cells. The decoder
+            // should correct these and compare signs in transmitted order.
+            let mut flipped = 0;
+            let cells: Vec<_> = symbols.into_iter().enumerate().map(|(i, mut sig)| {
+                if i % 53 == 0 {
+                    sig.re = -sig.re;
+                    flipped += 1;
+                    EqCell { sig, chan: 0.01 }
+                } else {
+                    EqCell { sig, chan: 1.0 }
+                }
+            }).collect();
+            OBSERVED.store(u32::MAX, Ordering::Relaxed);
+            let mut decoder = MlcDecoder::new(params, 1).with_quantized_trellis(true);
+            decoder.refinement_guard = Some(|pass, errors| {
+                assert_eq!(pass, 1);
+                OBSERVED.store(errors, Ordering::Relaxed);
+                true
+            });
+            let mut output = Vec::new();
+            decoder.decode(&cells, &mut output);
+            assert_eq!(output, data);
+            let expected = if mapping == Mapping::Qam64Sm {
+                1000 * flipped / (2 * cells.len() as u32)
+            } else {
+                0
+            };
+            assert_eq!(OBSERVED.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
     fn reusing_hard_decision_scratch_preserves_refined_bits() {
         let map = CellMap::new(RobustnessMode::B, SpectrumOccupancy::SO_3).unwrap();
         for mapping in [Mapping::Qam16, Mapping::Qam64Sm] {
@@ -975,11 +1353,17 @@ mod tests {
             let mut reference = MlcDecoder::new(params.clone(), 0).with_quantized_trellis(true);
             let mut reused = MlcDecoder::new(params, 0).with_quantized_trellis(true);
             reused.hard_symbols.reserve_exact(count);
-            for passes in [1, 0, 2, 1] {
+            for passes in [1, 0, 2, 8, 1] {
                 let mut expected = Vec::new();
                 let mut actual = Vec::new();
                 reference.set_iterations(passes);
-                reused.set_iterations(passes);
+                reused.set_iterations(8);
+                reused.refinement_guard = match passes {
+                    0 => Some(|_, _| false),
+                    1 => Some(|next, _| next <= 1),
+                    2 => Some(|next, _| next <= 2),
+                    _ => None,
+                };
                 reference.decode_soft(&cells, &mut expected, &mut metrics);
                 reused.decode_soft(&cells, &mut actual, &mut metrics);
                 assert_eq!(actual, expected);

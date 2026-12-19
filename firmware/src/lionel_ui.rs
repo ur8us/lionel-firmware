@@ -76,6 +76,7 @@ pub const USB_DRIVE_SUPPORTED: bool = cfg!(all(feature = "usb-drive", not(featur
 pub(crate) const CW_VISUAL_KEY: u8 = 45;
 pub(crate) const MORE_DEMO_KEY: u8 = 46;
 pub(crate) const DSC_KEY: u8 = 47;
+pub(crate) const DECODERS_EXTRA_KEY: u8 = 48;
 const MORE_LANDSCAPE_BACK: Rectangle = Rectangle::new(Point::new(1, 87), Size::new(126, 84));
 pub(crate) const ACCENT:Rgb565=Rgb565::new(18,60,24);
 pub(crate) const DIM:Rgb565=Rgb565::new(12,30,16);
@@ -401,6 +402,7 @@ pub struct Panel {
     drm_station_page: usize,
     drm_station_request: Option<u32>,
     drm_station_vhf: bool,
+    drm_station_wide: bool,
     drm_station_failed: bool,
     drm_station_busy: bool,
     drm_station_return: Option<Screen>,
@@ -718,7 +720,11 @@ impl Panel {
         self.drm_station_busy = false;
         self.drm_station_failed = !success;
         if success && matches!(self.screen, Screen::DrmStations | Screen::DrmScan) {
-            self.open_drm(self.drm_station_vhf, Some(self.screen));
+            if self.drm_station_wide {
+                self.open_drm_kind(crate::lionel_decoder::DecoderKind::DrmA, Some(self.screen));
+            } else {
+                self.open_drm(self.drm_station_vhf, Some(self.screen));
+            }
         }
     }
 
@@ -754,7 +760,11 @@ impl Panel {
 
     fn open_drm(&mut self, vhf: bool, return_to_stations: Option<Screen>) {
         use crate::lionel_decoder::DecoderKind;
-        self.decoder = Some(if vhf { DecoderKind::DrmVhf } else { DecoderKind::DrmHf });
+        self.open_drm_kind(if vhf { DecoderKind::DrmVhf } else { DecoderKind::DrmHf }, return_to_stations);
+    }
+
+    fn open_drm_kind(&mut self, kind: crate::lionel_decoder::DecoderKind, return_to_stations: Option<Screen>) {
+        self.decoder = Some(kind);
         self.drm = crate::lionel_drm::Status::default();
         self.drm_service = None;
         self.drm_sd_saved = false;
@@ -915,6 +925,11 @@ impl Panel {
             return Some(CW_VISUAL_KEY);
         }
         if self.screen == Screen::DecodersMore && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into())) {
+            return Some(DECODERS_EXTRA_KEY);
+        }
+        if self.screen == Screen::DecodersExtra
+            && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into()))
+        {
             return Some(DSC_KEY);
         }
         if x < 128 {
@@ -1274,7 +1289,7 @@ impl Panel {
                 Screen::StationDecoder => {
                     let dsc = self.decoder.is_some_and(crate::lionel_decoder::DecoderKind::is_dsc);
                     self.decoder = None;
-                    if dsc { Screen::DecodersMore } else { Screen::Decoders }
+                    if dsc { Screen::DecodersExtra } else { Screen::Decoders }
                 }
                 Screen::Drm => {
                     self.decoder = None;
@@ -1400,6 +1415,7 @@ impl Panel {
                             if let Some(favorite) = favorite {
                                 self.drm_station_request = Some(favorite.hz);
                                 self.drm_station_vhf = favorite.vhf;
+                                self.drm_station_wide = favorite.wide;
                             }
                         }
                         1..=4 => {
@@ -1407,6 +1423,7 @@ impl Panel {
                             if let Some(frequency) = frequency {
                                 self.drm_station_request = Some(frequency);
                                 self.drm_station_vhf = frequency >= 40_000_000;
+                                self.drm_station_wide = false;
                             }
                         }
                         5 => {
@@ -1432,6 +1449,7 @@ impl Panel {
                         if let Some(hit) = self.drm_scan_hits.get(usize::from(key - 1)) {
                             self.drm_station_request = Some(hit.hz);
                             self.drm_station_vhf = false;
+                            self.drm_station_wide = false;
                             self.drm_station_failed = false;
                             self.drm_station_busy = true;
                         }
@@ -1470,7 +1488,7 @@ impl Panel {
                 Screen::Decoders if index == 1 => self.open_station(settings.dcf_station),
                 Screen::Decoders if index == 2 => self.open_station(crate::lionel_decoder::DecoderKind::Ddh47),
                 Screen::Decoders if index == 3 => self.open_rds_details(Screen::Decoders),
-                Screen::DecodersMore if key == DSC_KEY => self.open_station(settings.dsc_channel),
+                Screen::DecodersExtra if key == DSC_KEY => self.open_station(settings.dsc_channel),
                 Screen::StationDecoder if key == STATION_SELECT_KEY => self.screen = Screen::DecoderStations,
                 Screen::DecoderStations => {
                     if let Some(station) = self.decoder.and_then(|kind| kind.station_choices().get(index)).copied() {
@@ -1486,9 +1504,12 @@ impl Panel {
                         }
                     }
                 }
-                Screen::DecodersMore if index == 5 => self.screen = Screen::DecodersExtra,
-                Screen::DecodersMore if matches!(index, 3 | 4) && self.drm_available => {
-                    self.open_drm(index == 4, None);
+                Screen::DecodersMore if key == DECODERS_EXTRA_KEY => self.screen = Screen::DecodersExtra,
+                Screen::DecodersMore if index == 3 && self.drm_available => {
+                    self.open_drm_kind(crate::lionel_decoder::DecoderKind::DrmA, None);
+                }
+                Screen::DecodersMore if matches!(index, 4 | 5) && self.drm_available => {
+                    self.open_drm(index == 5, None);
                 }
                 Screen::Decoders | Screen::DecodersMore | Screen::DecodersExtra
                     if (screen == Screen::Decoders && index < 4)
@@ -1579,7 +1600,9 @@ impl Panel {
                         && let Some(index) = self.drm_favorite_entries.iter().position(|item| item.hz == 0)
                     {
                         let vhf = self.decoder == Some(crate::lionel_decoder::DecoderKind::DrmVhf);
-                        self.drm_favorite_entries[index] = crate::lionel_drm::Favorite::new(settings.frequency, vhf, &service.label);
+                        let mut favorite = crate::lionel_drm::Favorite::new(settings.frequency, vhf, &service.label);
+                        favorite.wide = self.decoder == Some(crate::lionel_decoder::DecoderKind::DrmA);
+                        self.drm_favorite_entries[index] = favorite;
                         self.drm_favorites_changed = true;
                     }
                 }
@@ -3171,7 +3194,8 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         let shortcut = match screen {
             Screen::More if USB_DRIVE_SUPPORTED => Some("USB DRIVE"),
             Screen::Decoders => Some("CW VISUAL"),
-            Screen::DecodersMore => Some("HF DSC"),
+            Screen::DecodersMore => Some("MORE..."),
+            Screen::DecodersExtra => Some("HF DSC"),
             _ => None,
         };
         let back = if screen == Screen::Time {
@@ -3190,7 +3214,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             back.into_styled(button).draw(target)?;
             let usb = more_usb_drive_bounds(false);
             usb.into_styled(button).draw(target)?;
-            draw_menu_label(target, label, usb, Rgb565::WHITE)?;
+            draw_menu_label(target, label, usb, if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE })?;
         } else if screen != Screen::Time {
             Rectangle::new(Point::new(1, 1), Size::new(126, 170)).into_styled(button).draw(target)?;
         }
@@ -3286,9 +3310,9 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
             "FT4",
             "WSPR",
             "FST4W-120",
+            if panel.drm_available { "DRM A" } else { "" },
             if panel.drm_available { "DRM B" } else { "" },
             if panel.drm_available { "DRM E" } else { "" },
-            "MORE...",
         ],
         Screen::DecodersExtra => crate::lionel_ui::EXTRA_DECODER_LABELS,
         Screen::Drm | Screen::DrmServices | Screen::DrmJournaline | Screen::DrmStations | Screen::DrmScan => unreachable!(),
@@ -3469,6 +3493,10 @@ impl Panel {
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }
         if screen == Screen::DecodersMore {
+            if key == DECODERS_EXTRA_KEY { return Some(more_usb_drive_bounds(false)); }
+            if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
+        }
+        if screen == Screen::DecodersExtra {
             if key == DSC_KEY { return Some(more_usb_drive_bounds(false)); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }

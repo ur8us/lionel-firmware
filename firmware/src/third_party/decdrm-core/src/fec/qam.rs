@@ -565,12 +565,15 @@ fn write_huber_standard(
     let n = counts[0][0];
     match known {
         [] => write_axes(cells, order, out, sqrt, |value, weight, _| pair(value, weight, &subsets[0], n)),
+        &[(_, bits)] if n == 1 => write_axes(cells, order, out, sqrt, |value, weight, index| {
+            pair(value, weight, &subsets[usize::from(bits[index] & 1)], 1)
+        }),
         &[(_, bits)] => write_axes(cells, order, out, sqrt, |value, weight, index| {
             pair(value, weight, &subsets[usize::from(bits[index] & 1)], n)
         }),
         &[(_, first), (_, second)] => write_axes(cells, order, out, sqrt, |value, weight, index| {
             let subset = usize::from(first[index] & 1) | usize::from(second[index] & 1) << 1;
-            pair(value, weight, &subsets[subset], n)
+            pair(value, weight, &subsets[subset], 1)
         }),
         _ => unreachable!("standard 64-QAM has at most two other levels"),
     }

@@ -59,20 +59,20 @@ impl CellInterleaver {
 /// are erasures (zero channel weight), so decoding can start before the long
 /// interleaver has filled, as in Dream's `USE_ERASURE_FOR_FASTER_ACQ`.
 #[derive(Debug, Clone)]
-pub struct CellDeinterleaver {
+pub struct CellDeinterleaver<T = EqCell> {
     d: usize,
     table: Vec<usize>,
-    mem: Vec<Vec<EqCell>>,
+    mem: Vec<Vec<T>>,
     cur: Vec<usize>,
 }
 
-impl CellDeinterleaver {
+impl<T: Copy + Default> CellDeinterleaver<T> {
     pub fn new(n_mux: usize, d: usize) -> Self {
         let d = d.max(1);
         Self {
             d,
             table: permutation(n_mux, CELL_INTERLEAVER_T0),
-            mem: vec![vec![EqCell::default(); n_mux]; d],
+            mem: vec![vec![T::default(); n_mux]; d],
             cur: (0..d).collect(),
         }
     }
@@ -87,13 +87,13 @@ impl CellDeinterleaver {
         }
         if erase_incomplete {
             for frame in &mut self.mem {
-                frame.fill(EqCell::default());
+                frame.fill(T::default());
             }
         }
     }
 
     /// Store one cell of a received multiplex frame in transmission order.
-    pub fn store_cell(&mut self, index: usize, cell: EqCell) {
+    pub fn store_cell(&mut self, index: usize, cell: T) {
         let bank = self.cur[index % self.d];
         self.mem[bank][self.table[index]] = cell;
     }
@@ -109,14 +109,14 @@ impl CellDeinterleaver {
     /// Borrow the deinterleaved frame after all its incoming cells were stored.
     /// Discard the first `depth() - 1` frames while the banks fill. A complete
     /// frame overwrites every cell before reusing its bank.
-    pub fn finish_frame(&mut self) -> &[EqCell] {
+    pub fn finish_frame(&mut self) -> &[T] {
         let bank = self.advance_frame();
         &self.mem[bank]
     }
 
     /// Push one received multiplex frame; returns the deinterleaved frame whose
     /// cells are now complete (erasures where nothing was received).
-    pub fn push(&mut self, frame: &[EqCell]) -> Option<Vec<EqCell>> {
+    pub fn push(&mut self, frame: &[T]) -> Option<Vec<T>> {
         let n = self.table.len();
         if frame.len() != n {
             return None;
@@ -125,7 +125,7 @@ impl CellDeinterleaver {
             self.store_cell(index, cell);
         }
         let bank = self.advance_frame();
-        Some(core::mem::replace(&mut self.mem[bank], vec![EqCell::default(); n]))
+        Some(core::mem::replace(&mut self.mem[bank], vec![T::default(); n]))
     }
 }
 

@@ -344,13 +344,22 @@ impl ChannelEstimator {
         // Frequency interpolation.
         let mut chan = core::mem::take(&mut self.channel_buffer);
         chan.resize(self.n_car, Cplx::new(0.0, 0.0));
-        for (h, &(offset, row)) in chan.iter_mut().zip(&self.fw_layout) {
-            let mut acc = Cplx::new(0.0, 0.0);
-            let taps = &self.fw_taps[row..row + self.fw_len];
-            for (&pilot, &tap) in grid[offset..][..self.fw_len].iter().zip(taps) {
-                acc += pilot * tap;
+        // A fixed trip count lets the M33 compiler unroll Mode A's six
+        // complex products without changing their order or precision.
+        let interpolate = |length: usize, chan: &mut [Cplx]| {
+            for (h, &(offset, row)) in chan.iter_mut().zip(&self.fw_layout) {
+                let mut acc = Cplx::new(0.0, 0.0);
+                let taps = &self.fw_taps[row..row + length];
+                for (&pilot, &tap) in grid[offset..][..length].iter().zip(taps) {
+                    acc += pilot * tap;
+                }
+                *h = acc;
             }
-            *h = acc;
+        };
+        if self.fw_len == 6 {
+            interpolate(6, &mut chan);
+        } else {
+            interpolate(self.fw_len, &mut chan);
         }
         self.grid = grid;
 
@@ -394,7 +403,7 @@ impl ChannelEstimator {
     fn update_quality(&mut self, map: &CellMap, cells: &[EqCell], s: usize) {
         let row = map.symbol_cells(s);
         let min_dist4 = |c: Cplx| -> Real {
-            nearest_err(c.re, &QAM4).powi(2) + nearest_err(c.im, &QAM4).powi(2)
+            (c.re.abs() - QAM4[0]).powi(2) + (c.im.abs() - QAM4[0]).powi(2)
         };
 
         // SNR from FAC decisions.
@@ -446,15 +455,19 @@ impl ChannelEstimator {
 
         // MSC MER / WMER.
         if let Some(mapping) = self.msc_mapping {
-            let pam: &[Real] = if mapping == Mapping::Qam16 {
-                &QAM16
-            } else {
-                &QAM64_SM
+            // The PAM levels are symmetric. Only compare positive magnitudes.
+            let error = |v: Real| {
+                let a = v.abs();
+                if mapping == Mapping::Qam16 {
+                    (a - QAM16[0]).abs().min((a - QAM16[2]).abs())
+                } else {
+                    nearest_err(a, &[QAM64_SM[0], QAM64_SM[2], QAM64_SM[4], QAM64_SM[6]])
+                }
             };
             for (c, ty) in row.iter().enumerate() {
                 if ty.is_msc() {
-                    let e = nearest_err(cells[c].sig.re, pam).powi(2)
-                        + nearest_err(cells[c].sig.im, pam).powi(2);
+                    let e = error(cells[c].sig.re).powi(2)
+                        + error(cells[c].sig.im).powi(2);
                     iir1(&mut self.noise_msc[c], e * cells[c].chan, self.lam_msc);
                     iir1(&mut self.sig_msc[c], cells[c].chan, self.lam_msc);
                     self.mer_acc += e;

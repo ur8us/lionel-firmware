@@ -127,14 +127,18 @@ pub struct ReceiverConfig {
     /// Channels in the interleaved input.
     pub channels: usize,
     pub sample_rate: SampleRate,
+    /// Symbol timing to try while automatic robustness detection is running.
+    pub initial_mode: RobustnessMode,
     /// Mirror the spectrum (manual).
     pub flip: bool,
     /// Also accept spectrally inverted signals during acquisition.
     pub auto_flip: bool,
-    /// Additional MLC decoding passes for the MSC. Dream uses 1; 2 (the default, and
-    /// what ES 201 980 annex A assumes) gains ~0.3–0.5 dB with 64-QAM for ~15 % more
-    /// CPU time; more passes gain nothing measurable.
+    /// Maximum additional MLC decoding passes for the MSC.
     pub msc_iterations: usize,
+    /// Called between passes with the number of the next refinement (one-based).
+    /// The second argument is the first-pass 64-QAM sign disagreement in
+    /// parts per thousand (zero for other mappings). False keeps the last complete pass.
+    pub msc_refinement_guard: Option<fn(usize, u32) -> bool>,
     /// Soft metric of the MSC decoder (FAC and SDC keep `MetricKind::default()`,
     /// Dream's). Default: [`MSC_METRIC`].
     pub metric: MetricKind,
@@ -163,9 +167,11 @@ impl Default for ReceiverConfig {
             input: InputFormat::default(),
             channels: 1,
             sample_rate: SampleRate::default(),
+            initial_mode: RobustnessMode::B,
             flip: false,
             auto_flip: true,
             msc_iterations: 2,
+            msc_refinement_guard: None,
             metric: MSC_METRIC,
             diversity_branch: false,
             complete_msc_only: false,
@@ -322,7 +328,7 @@ impl Receiver {
     pub fn new(cfg: ReceiverConfig) -> Self {
         let input = InputConverter::new(cfg.input, cfg.channels, cfg.flip);
         let real = input.is_real();
-        let mode = RobustnessMode::B;
+        let mode = cfg.initial_mode;
         Self {
             acq: Some(FreqAcquisition::at_rate(real, cfg.auto_flip, cfg.sample_rate)),
             acq_power: None,
@@ -446,7 +452,7 @@ impl Receiver {
         self.pending.clear();
         self.conj = false;
         self.track_hz = 0.0;
-        self.mode = RobustnessMode::B;
+        self.mode = self.cfg.initial_mode;
         self.timesync.restart(self.mode);
         self.chain = None;
         self.state = RxState::Acquisition;
@@ -633,7 +639,7 @@ impl Receiver {
         let Some(chain) = self.chain.as_mut() else {
             return;
         };
-        let out = chain.process(&win, metrics);
+        let out = chain.process(win, metrics);
         // The time-pilot monitor alone misfires on harsh channels (mode D on channels
         // 5/6); a good FAC CRC proves the alignment, so a failed one must confirm it.
         if out.alignment_lost && self.state == RxState::Locked && self.bad_facs >= 1 {

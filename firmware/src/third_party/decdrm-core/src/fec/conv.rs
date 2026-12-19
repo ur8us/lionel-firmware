@@ -19,7 +19,8 @@ pub const fn mother_output(reg: u8, j: usize) -> u8 {
 }
 
 /// Six mother bits for each seven-bit encoder register.
-pub(super) const MOTHER_WORDS: [u8; 128] = {
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_parity"))]
+pub(super) static MOTHER_WORDS: [u8; 128] = {
     let mut words = [0; 128];
     let mut register = 0;
     while register < words.len() {

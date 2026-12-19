@@ -42,6 +42,24 @@ impl Fft {
         transform(data, &mut self.output, &mut self.scratch, 1, &self.twiddles);
         data.copy_from_slice(&self.output);
     }
+    /// Return the FFT in plan storage so OFDM can keep the original timing
+    /// window for replay without two extra copies per mixed-radix symbol.
+    pub(crate) fn forward_from(&mut self, input: &[Cplx]) -> &[Cplx] {
+        assert_eq!(input.len(), self.len());
+        if input.len().is_power_of_two() || input.is_empty() {
+            self.output.clear();
+            self.output.extend_from_slice(input);
+            power_of_two(&mut self.output, &self.twiddles);
+        } else {
+            transform(input, &mut self.output, &mut self.scratch, 1, &self.twiddles);
+        }
+        &self.output
+    }
+
+    pub(crate) fn bins(&self) -> &[Cplx] {
+        &self.output
+    }
+
     pub fn inverse(&mut self, data: &mut [Cplx]) {
         for x in data.iter_mut() {
             x.im = -x.im;

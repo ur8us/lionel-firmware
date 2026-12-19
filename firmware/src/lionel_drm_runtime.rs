@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use astra918_firmware::lionel_drm::{
     Status,
-    receiver::{Decoder, HfSampleRate},
+    receiver::{Decoder, HfSampleRate, hf_refinement_allowed},
 };
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -113,20 +113,42 @@ unsafe impl GlobalAlloc for PsramHeap {
                 && embassy_rp::pac::SIO.cpuid().read() == 1;
             // Keep core 1 allocations in its session workspace first, leaving
             // the independently owned fast heap available to the speaker codec.
-            if has_receive_heap && let Ok(ptr) = heap.receive.allocate_first_fit(layout) {
+            // Send large delay lines and frame banks to PSRAM. Leave room
+            // in SRAM for the FFT, pilot buffers and the 9 KiB HF interleaver.
+            let hf_bulk = has_receive_heap && match mode {
+                Some(crate::DecoderKind::DrmA) => layout.size() > 6144,
+                Some(crate::DecoderKind::DrmHf) => layout.size() > 10 * 1024,
+                // Keep the six delay banks and long fallback histories
+                // out of the scratch space for masks and decoded bits.
+                Some(crate::DecoderKind::DrmVhf) => layout.size() > 20 * 1024,
+                _ => false,
+            };
+            // The 24 ksps pilot search needs a 3072-point transform every
+            // 26.7 ms. Prefer the session's receive SRAM for one-transform
+            // buffers and the shared twiddle slice (including Rc counters).
+            // Leave larger delay lines and the bank of 13 spectra in PSRAM.
+            const FFT_BYTES: usize = 3072 * size_of::<(f32, f32)>();
+            let search_buffer = mode == Some(crate::DecoderKind::DrmA)
+                && (FFT_BYTES..=FFT_BYTES + 2 * size_of::<usize>()).contains(&layout.size());
+            if has_receive_heap && (!hf_bulk || search_buffer)
+                && let Ok(ptr) = heap.receive.allocate_first_fit(layout)
+            {
                 return ptr.as_ptr();
             }
             // Keep HF acquisition arrays and the Mode E bit order and
             // decoder working buffers in SRAM when space is available.
-            let fast_limit = if matches!(
-                mode,
-                Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf)
-            ) {
+            let drm = mode.is_some_and(crate::DecoderKind::uses_drm_iq);
+            let fast_limit = if drm {
                 3072 * size_of::<(f32, f32)>() + 16
             } else {
                 8192
             };
-            if matches!(mode, Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf))
+            // The Mode E codec and RF decoder start allocating at different
+            // times depending on signal quality. Don't let a large core 1
+            // traceback or output buffer evict the codec's working set.
+            let codec_reserve = has_receive_heap && mode == Some(crate::DecoderKind::DrmVhf)
+                && layout.size() > 4096;
+            if drm && !hf_bulk && !codec_reserve
                 && heap.fast.size() != 0 && layout.size() <= fast_limit
                 && let Ok(ptr) = heap.fast.allocate_first_fit(layout)
             {
@@ -207,6 +229,8 @@ pub fn init(base: usize, bytes: u32) {
 pub const MIN_PSRAM_BYTES: u32 = 8 * 1024 * 1024;
 pub const HF_CAPTURE_RATE: u32 = 24_000;
 pub const HF_BANDWIDTH: u32 = 10_000;
+pub const HF_WIDE_CAPTURE_RATE: u32 = 48_000;
+pub const HF_WIDE_BANDWIDTH: u32 = 20_000;
 const HF_DECODE_RATE: HfSampleRate = HfSampleRate::Hz12000;
 const IQ_SAMPLES: usize = 64;
 
@@ -223,46 +247,75 @@ pub struct Iq {
 // stream to 12 ksps. On a centred 10 kHz channel the edge loss is below
 // 0.01 dB and the first images at ±7 kHz are rejected by more than 80 dB.
 // Only the 16 symmetric Q15 tap pairs and the centre are nonzero.
-const HF_HALF_BAND: [i32; 16] = [
+#[unsafe(link_section = ".data.drm_hf_taps")]
+static HF_HALF_BAND: [i16; 16] = [
     -4, 12, -24, 44, -73, 113, -169, 244, -344, 477, -656, 908, -1287, 1937, -3385,
     10400,
 ];
-const HF_TAPS: usize = 63;
 
-struct HfInput {
-    // Mirrored history leaves one contiguous convolution window across wrap.
-    history: [(i16, i16); 2 * HF_TAPS],
+pub(super) struct HfInput {
+    // Every other tap is zero except the centre, 15 pairs behind the input.
+    even: [(i16, i16); 16],
+    odd: [u32; 32],
     head: usize,
 }
 
 impl HfInput {
-    fn new() -> Self {
-        Self { history: [(0, 0); 2 * HF_TAPS], head: 0 }
+    pub(super) fn new() -> Self {
+        Self { even: [(0, 0); 16], odd: [0; 32], head: 0 }
     }
 
     fn decimate(&mut self, samples: &[(i16, i16); IQ_SAMPLES], output: &mut [f32]) {
         for (pair, converted) in samples.chunks_exact(2).zip(output.chunks_exact_mut(2)) {
-            for &sample in pair {
-                self.history[self.head] = sample;
-                self.history[self.head + HF_TAPS] = sample;
-                self.head += 1;
-                if self.head == HF_TAPS {
-                    self.head = 0;
-                }
-            }
-            let window = &self.history[self.head..][..HF_TAPS];
-            let (i, q) = window[HF_TAPS / 2];
-            let mut sum_i = i32::from(i) * 16384;
-            let mut sum_q = i32::from(q) * 16384;
-            let symmetric = window.iter().step_by(2).zip(window.iter().rev().step_by(2));
-            for (&tap, (left, right)) in HF_HALF_BAND.iter().zip(symmetric) {
-                sum_i += (i32::from(left.0) + i32::from(right.0)) * tap;
-                sum_q += (i32::from(left.1) + i32::from(right.1)) * tap;
-            }
+            let (sum_i, sum_q) = self.filter_pair(pair);
             const Q30: f32 = 1.0 / (1 << 30) as f32;
             converted[0] = sum_i as f32 * Q30;
             converted[1] = sum_q as f32 * Q30;
         }
+    }
+
+    #[inline(never)]
+    #[unsafe(link_section = ".data.drm_hf_pair")]
+    fn filter_pair(&mut self, pair: &[(i16, i16)]) -> (i32, i32) {
+        let head = self.head;
+        self.even[head & 15] = pair[0];
+        self.odd[head] = u32::from(pair[1].0 as u16) | ((pair[1].1 as u32) << 16);
+        self.head = (head + 1) & 31;
+        let (i, q) = self.even[self.head & 15];
+        let (mut sum_i, mut sum_q) = (i32::from(i) * 16384, i32::from(q) * 16384);
+        // Read symmetric complex samples as packed I/Q. Two signed
+        // halfword MACs per word avoid overflowing a 16-bit pair sum.
+        // SAFETY: index registers wrap within odd[0..32], and each
+        // iteration reads one of the 16 taps. Only registers are modified.
+        unsafe {
+            core::arch::asm!(
+                ".cpu cortex-m33",
+                "2:",
+                "ldrh {tap}, [{coeff}], #2",
+                "ldr {a}, [{samples}, {left}, lsl #2]",
+                "ldr {b}, [{samples}, {right}, lsl #2]",
+                "smlabb {i}, {a}, {tap}, {i}",
+                "smlatb {q}, {a}, {tap}, {q}",
+                "smlabb {i}, {b}, {tap}, {i}",
+                "smlatb {q}, {b}, {tap}, {q}",
+                "add {left}, #1",
+                "sub {right}, #1",
+                "and {left}, #31",
+                "and {right}, #31",
+                "subs {count}, #1",
+                "bne 2b",
+                coeff = inout(reg) HF_HALF_BAND.as_ptr() => _,
+                samples = in(reg) self.odd.as_ptr(),
+                left = inout(reg) self.head => _,
+                right = inout(reg) head => _,
+                count = inout(reg) HF_HALF_BAND.len() => _,
+                i = inout(reg) sum_i,
+                q = inout(reg) sum_q,
+                tap = out(reg) _, a = out(reg) _, b = out(reg) _,
+                options(nostack, readonly),
+            );
+        }
+        (sum_i, sum_q)
     }
 }
 
@@ -318,7 +371,7 @@ pub(crate) fn psram_vec<T>(capacity: usize) -> Option<Vec<T>> {
 #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
 fn archive_capture_ready() -> bool {
     match crate::drm_capture() {
-        Some(crate::DecoderKind::DrmHf) => IQ.pending() <= 32 && IQ_SPILL.pending() == 0,
+        Some(kind) if kind.is_drm_hf() => IQ.pending() <= 32 && IQ_SPILL.pending() == 0,
         Some(crate::DecoderKind::DrmVhf) => MODE_E_SYMBOLS.pending() + MODE_E_SPILL.pending() <= 24,
         _ => true,
     }
@@ -365,16 +418,15 @@ pub fn with_capture(
     memory: &mut [MaybeUninit<u64>],
     run: impl FnOnce(&mut [MaybeUninit<u64>]),
 ) -> bool {
-    let Some((ring, rest)) = memory.split_at_mut_checked(IQ_BYTES.div_ceil(8)) else { return false; };
+    // Keep sequential capture rings in PSRAM, leaving the full session
+    // workspace for random accesses during demapping and decoding.
+    let Some(mut ring) = psram_vec::<u64>(IQ_BYTES.div_ceil(8)) else { return false; };
     let Some(mut spill) = psram_vec::<MaybeUninit<u64>>(SPILL_BYTES.div_ceil(8)) else { return false; };
     #[cfg(feature = "drm-hf-audio")]
     let _audio_queue = {
-        let mode_e = command & crate::DECODER_MASK == crate::DecoderKind::DrmVhf as u32;
-        // Core 1 can deliver several seconds of compressed audio in a burst
-        // while catching up with a full symbol queue. The entries and their
-        // payloads live in PSRAM only for the active receiver session.
-        let slots = if mode_e { 192 } else { 32 };
-        let Some(backing) = psram_vec::<AccessUnit>(slots) else { return false; };
+        // The HF capture queues hold up to 5.8 s of I/Q. Allow the codec
+        // to absorb a burst of 40 ms frames as the receiver catches up.
+        let Some(backing) = psram_vec::<AccessUnit>(192) else { return false; };
         UNITS.lock(|queue| *queue.borrow_mut() = backing.into());
         AudioQueueLease
     };
@@ -385,7 +437,7 @@ pub fn with_capture(
     FAST_RING.store(ring.as_mut_ptr().cast(), Ordering::Relaxed);
     SPILL_BASE.store(spill.as_mut_ptr().addr(), Ordering::Relaxed);
     CAPTURE_READY.store(command, Ordering::Release);
-    run(rest);
+    run(memory);
     CAPTURE_READY.store(0, Ordering::Release);
     let _writer = loop {
         if let Some(lease) = ModeELease::try_lock() { break lease; }
@@ -467,6 +519,7 @@ pub fn capture_iq<const STRIDE: usize>(
     capture: &mut crate::capture::Capture,
     generation: u32,
     allow_spill: bool,
+    wide_frontend: Option<&mut HfInput>,
 ) -> Result<Option<bool>, astra918_firmware::Error> {
     let Some(_lease) = ModeELease::try_lock() else { return Ok(None); };
     if CAPTURE_READY.load(Ordering::Acquire) != generation { return Ok(None); }
@@ -479,13 +532,30 @@ pub fn capture_iq<const STRIDE: usize>(
         }
     });
     let Some((write, block)) = slot else {
-        return capture.read_stride::<STRIDE>(IQ_SAMPLES, |_, _| {}).map(|index| index.map(|_| false));
+        let count = if let Some(frontend) = wide_frontend {
+            *frontend = HfInput::new();
+            2 * IQ_SAMPLES
+        } else { IQ_SAMPLES };
+        return capture.read_stride::<STRIDE>(count, |_, _| {}).map(|index| index.map(|_| false));
     };
-    let index = capture.read_stride::<STRIDE>(IQ_SAMPLES, |offset, sample| {
-        // The capture task exclusively owns the unpublished slot. Write raw
-        // samples without borrowing the record before it is initialized.
-        unsafe { (&raw mut (*block).samples).cast::<(i16, i16)>().add(offset).write(sample) };
-    })?;
+    let index = if let Some(frontend) = wide_frontend {
+        // Core 0 reduces the 48 ksps stream before sharing the I/Q queue.
+        // This leaves core 1 more time for wide-channel error correction.
+        let mut raw = [(0i16, 0i16); 2 * IQ_SAMPLES];
+        let index = capture.read_stride::<STRIDE>(raw.len(), |offset, sample| raw[offset] = sample)?;
+        if index.is_some() {
+            for (offset, pair) in raw.chunks_exact(2).enumerate() {
+                let (i, q) = frontend.filter_pair(pair);
+                let convert = |v: i32| (v >> 15).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                unsafe { (&raw mut (*block).samples).cast::<(i16, i16)>().add(offset).write((convert(i), convert(q))) };
+            }
+        }
+        index
+    } else {
+        capture.read_stride::<STRIDE>(IQ_SAMPLES, |offset, sample| {
+            unsafe { (&raw mut (*block).samples).cast::<(i16, i16)>().add(offset).write(sample) };
+        })?
+    };
     let Some(index) = index else { return Ok(None) };
     let order = IQ_ORDER.load(Ordering::Relaxed);
     unsafe {
@@ -557,12 +627,44 @@ struct ModeESymbol {
     stamp: ModeESymbolStamp,
 }
 
+// Copy consecutive symbol bins as bursts. The RP2350 C library's memcpy
+// interleaves individual PSRAM loads and SRAM stores, breaking the burst.
+#[inline(never)]
+#[unsafe(link_section = ".data.drm_e_compact")]
+unsafe fn copy_carriers(src: *const u32, dst: *mut u32) {
+    const WORDS: usize = 2 * MODE_E_EDGE + 1;
+    // SAFETY: The caller owns a full aligned symbol at each pointer. Only
+    // the source needs to be initialized. The ranges must be disjoint.
+    unsafe {
+        let mut blocks = WORDS / 8;
+        let mut from = src;
+        let mut to = dst;
+        core::arch::asm!(
+            "2:",
+            "ldmia {from}!, {{r2-r5, r8-r10, r12}}",
+            "stmia {to}!, {{r2-r5, r8-r10, r12}}",
+            "subs {blocks}, #1",
+            "bne 2b",
+            from = inout(reg) from,
+            to = inout(reg) to,
+            blocks = inout(reg) blocks => _,
+            out("r2") _, out("r3") _, out("r4") _, out("r5") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r12") _,
+            options(nostack),
+        );
+        core::ptr::copy_nonoverlapping(from, to, WORDS % 8);
+    }
+}
+
 fn read_mode_e_symbol(bins: &mut [Cplx; FFT_BINS]) -> Option<ModeESymbolStamp> {
     let fast = FAST_RING.load(Ordering::Relaxed).cast::<ModeESymbol>();
     let spill = SPILL_BASE.load(Ordering::Relaxed) as *mut ModeESymbol;
     let unpack = |symbol: &ModeESymbol| {
         let (positive, negative) = bins.split_at_mut(FFT_BINS - MODE_E_EDGE);
-        for (bin, &packed) in positive[..=MODE_E_EDGE].iter_mut().chain(negative).zip(&symbol.carriers) {
+        let mut carriers = [0u32; 2 * MODE_E_EDGE + 1];
+        // SAFETY: ring consumer holds this symbol until unpack returns.
+        unsafe { copy_carriers(symbol.carriers.as_ptr(), carriers.as_mut_ptr()) };
+        for (bin, &packed) in positive[..=MODE_E_EDGE].iter_mut().chain(negative).zip(&carriers) {
             *bin = unpack_symbol_bin(packed);
         }
         symbol.stamp
@@ -707,10 +809,11 @@ pub fn capture_mode_e(
                 let bins = input.frontend.carriers();
                 let occupied = bins[..=MODE_E_EDGE].iter().chain(&bins[FFT_BINS - MODE_E_EDGE..]);
                 unsafe {
-                    let carriers = (&raw mut (*slot).carriers).cast::<u32>();
-                    for (offset, &bin) in occupied.enumerate() {
-                        carriers.add(offset).write(pack_symbol_bin(bin));
+                    let mut carriers = [0u32; 2 * MODE_E_EDGE + 1];
+                    for (word, &bin) in carriers.iter_mut().zip(occupied) {
+                        *word = pack_symbol_bin(bin);
                     }
+                    copy_carriers(carriers.as_ptr(), (&raw mut (*slot).carriers).cast::<u32>());
                     (&raw mut (*slot).stamp).write(ModeESymbolStamp {
                         index, order: input.order, epoch: input.epoch,
                     });
@@ -843,13 +946,25 @@ fn metrics_slice(workspace: &mut [MaybeUninit<u64>], count: usize) -> Option<&mu
 pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u64>]) {
     use embassy_time::Instant;
 
-    // Reserve two metrics per 10 kHz Mode B cell. Larger multiplexes use
-    // the decoder's reusable heap buffer, leaving the remaining SRAM shared.
+    let wide = command & crate::DECODER_MASK == crate::DecoderKind::DrmA as u32;
+    let capture_rate = if wide { HF_WIDE_CAPTURE_RATE } else { HF_CAPTURE_RATE };
+    let decode_rate = if wide { HfSampleRate::Hz24000 } else { HF_DECODE_RATE };
+    // Each wide 16-QAM cell needs two signed 16-bit costs. Reserve
+    // space for 6144 cells in the active decoder workspace so scattered
+    // bit-interleaver writes stay in SRAM. Mode B uses floating metrics.
     const HF_METRICS: usize = 2 * 2337;
-    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(HF_METRICS));
-    let mut metrics = metrics_slice(metric_words, HF_METRICS);
+    let metric_count = if wide { 3072 } else { HF_METRICS };
+    let (metric_words, spare) = workspace.split_at_mut(workspace.len().min(metric_count));
+    let mut metrics = metrics_slice(metric_words, metric_count);
     let _receive_sram = ReceiveSram::borrow(spare);
-    let mut decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+    let new_decoder = || if wide {
+        Decoder::for_wide_hf()
+    } else {
+        Decoder::for_realtime_hf(decode_rate, |pass, sign_errors| {
+            hf_refinement_allowed(IQ.pending() + IQ_SPILL.pending(), pass, sign_errors)
+        })
+    };
+    let mut decoder = new_decoder();
     let mut frontend = HfInput::new();
     let mut input = [0.0f32; 4 * IQ_SAMPLES];
     let mut filled = 0;
@@ -872,9 +987,18 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
                 frontend = HfInput::new();
                 filled = 0;
             }
-            next = Some(iq.index + IQ_SAMPLES as u64);
-            frontend.decimate(&iq.samples, &mut input[filled..filled + IQ_SAMPLES]);
-            filled += IQ_SAMPLES;
+            if wide {
+                next = Some(iq.index + 2 * IQ_SAMPLES as u64);
+                for (&(i, q), pair) in iq.samples.iter().zip(input[filled..filled + 2 * IQ_SAMPLES].chunks_exact_mut(2)) {
+                    pair[0] = f32::from(i) * (1.0 / 32768.0);
+                    pair[1] = f32::from(q) * (1.0 / 32768.0);
+                }
+                filled += 2 * IQ_SAMPLES;
+            } else {
+                next = Some(iq.index + IQ_SAMPLES as u64);
+                frontend.decimate(&iq.samples, &mut input[filled..filled + IQ_SAMPLES]);
+                filled += IQ_SAMPLES;
+            }
             Some((iq.index, gap))
         });
         let (index, gap) = match block {
@@ -889,7 +1013,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             gaps += 1;
             defmt::info!("DRM HF input gap: expected={=u64} actual={=u64} count={}", expected, index, gaps);
             drop(decoder);
-            decoder = Decoder::for_firmware_at_rate(HF_DECODE_RATE);
+            decoder = new_decoder();
             previous_clock = None;
             service = u32::MAX;
             previous = Status::default();
@@ -916,9 +1040,9 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
         let started = Instant::now();
         #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
         decoder.services.archive_ready(crate::lionel_sd::ready(), archive_capture_ready(), psram_buffer);
-        // 32 blocks at 24 ksps represent 85 ms of queued I/Q. Prioritize
-        // catching up as soon as the internal queue grows or PSRAM spill is in use.
-        decoder.allow_msc_refinement(IQ.pending() <= 32 && IQ_SPILL.pending() == 0);
+        // One 400 ms frame of 48 ksps input is 300 blocks. Keep up
+        // with capture during sustained fades by skipping optional feedback.
+        decoder.allow_msc_refinement(!wide || IQ.pending() + IQ_SPILL.pending() < 600);
         decoder.push_with_metrics(&input, metrics.as_deref_mut(), |id, params, data, crc| {
             queue_audio(command, current, request, id, &params.type9_bytes, data, crc);
         });
@@ -929,7 +1053,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
         crate::lionel_sd::drain(&mut decoder.services, command);
         peak_decode_us = peak_decode_us.max(started.elapsed().as_micros());
         if stage != decoder.services.stage()
-            || index.saturating_sub(last_report) >= u64::from(HF_CAPTURE_RATE)
+            || index.saturating_sub(last_report) >= u64::from(capture_rate)
         {
             last_report = index;
             let status = decoder.status(AUDIO_GENERATION.load(Ordering::Acquire) == command);
@@ -941,7 +1065,7 @@ pub fn receive(command: u32, current: &AtomicU32, workspace: &mut [MaybeUninit<u
             let queued = IQ.pending() + IQ_SPILL.pending();
             defmt::info!(
                 "DRM HF capture_rate={} decode_rate={} at={=u64} FAC={} SDC={} MSC={} peak_us={=u64} queued={} gaps={} audio_services={}",
-                HF_CAPTURE_RATE, HF_DECODE_RATE.hz(), index, status.digital.fac, status.digital.sdc, status.digital.msc,
+                capture_rate, decode_rate.hz(), index, status.digital.fac, status.digital.sdc, status.digital.msc,
                 peak_decode_us, queued, gaps, status.audio_services().count(),
             );
             peak_decode_us = 0;
@@ -1043,8 +1167,11 @@ mod playback {
     // decoded frame as well so the realtime task never waits for a resize.
     const PREBUFFER: usize = 14_400;
     const TARGET: usize = 18_000;
-    // The stereo USAC service can deliver variably expensive access units
-    // in the same 200 ms superframe. Keep additional decoded audio in PSRAM.
+    // Allow eight 400 ms HF superframes before starting playback. This
+    // covers short fades and the bursty delivery of iterative correction.
+    const HF_PREBUFFER: usize = 38_400;
+    const HF_TARGET: usize = 43_200;
+    // Stereo USAC on Mode E or wide A has variable decode times.
     const USAC_PREBUFFER: usize = 28_800;
     const USAC_TARGET: usize = 36_000;
     const MAX_MONO_FRAME: usize = 8192;
@@ -1061,7 +1188,7 @@ mod playback {
         if crate::DRM_SCANNING.load(Ordering::Acquire) { return None; }
         let generation = crate::DECODER_COMMAND.load(Ordering::Acquire);
         let capture = crate::drm_capture()?;
-        if !matches!(capture, crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf)
+        if !capture.uses_drm_iq()
             || generation & crate::DECODER_MASK != capture as u32
         {
             return None;
@@ -1085,7 +1212,7 @@ mod playback {
     }
 
     pub fn playback_active() -> bool {
-        matches!(crate::drm_capture(), Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf))
+        crate::drm_capture().is_some_and(crate::DecoderKind::uses_drm_iq)
     }
 
     struct Pcm {
@@ -1165,11 +1292,8 @@ mod playback {
             if active != selected {
                 codec = None;
                 config_key = None;
-                let capacity = if crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
-                    USAC_TARGET + MAX_MONO_FRAME
-                } else {
-                    TARGET + MAX_MONO_FRAME
-                };
+                let hf = crate::drm_capture() == Some(crate::DecoderKind::DrmHf);
+                let capacity = (if hf { HF_TARGET } else { USAC_TARGET }) + MAX_MONO_FRAME;
                 let replacement = match (active, selected) {
                     (old, Some(new)) if old.is_none_or(|old: Selection|
                         (old.generation ^ new.generation) & crate::DECODER_MASK != 0
@@ -1181,8 +1305,8 @@ mod playback {
                 let old = PCM.lock(|pcm| {
                     let mut pcm = pcm.borrow_mut();
                     pcm.selection = active;
-                    pcm.prebuffer = PREBUFFER;
-                    pcm.target = TARGET;
+                    pcm.prebuffer = if hf { HF_PREBUFFER } else { PREBUFFER };
+                    pcm.target = if hf { HF_TARGET } else { TARGET };
                     pcm.playing = false;
                     AUDIO_GENERATION.store(0, Ordering::Release);
                     if let Some(samples) = replacement {
@@ -1232,7 +1356,7 @@ mod playback {
                     if !config_key.as_ref().is_some_and(|(epoch, id, key)| {
                         *epoch == unit.epoch && *id == unit.service && key == config
                     }) {
-                        codec = if crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
+                        codec = if matches!(crate::drm_capture(), Some(crate::DecoderKind::DrmVhf | crate::DecoderKind::DrmA)) {
                             let usac = config.first().is_some_and(|byte| byte >> 6 == 3);
                             PCM.lock(|pcm| {
                                 let mut pcm = pcm.borrow_mut();
@@ -1300,6 +1424,14 @@ pub fn receive_mode_e(
             &mut *ptr
         }
     });
+    if let Some(metrics) = metrics.as_deref_mut() {
+        metrics.set_refinement_guard(|| {
+            // 40 OFDM symbols arrive per 100 ms MSC block. Avoid building
+            // up a backlog when the first pass already used the interval.
+            let queued = MODE_E_SYMBOLS.pending() + MODE_E_SPILL.pending();
+            queued < 28
+        });
+    }
     let _receive_sram = ReceiveSram::borrow(spare);
     let initial_drops = dropped.load(Ordering::Relaxed);
     let mut decoder = FrameDecoder::default();

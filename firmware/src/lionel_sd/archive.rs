@@ -166,10 +166,8 @@ pub fn log(record: Record) -> bool {
 }
 
 fn active() -> bool {
-    (!crate::DRM_SCANNING.load(Ordering::Acquire) || crate::lionel_drm_monitor::frequency() != 0) && matches!(
-        crate::drm_capture(),
-        Some(crate::DecoderKind::DrmHf | crate::DecoderKind::DrmVhf)
-    )
+    (!crate::DRM_SCANNING.load(Ordering::Acquire) || crate::lionel_drm_monitor::frequency() != 0)
+        && crate::drm_capture().is_some_and(crate::DecoderKind::uses_drm_iq)
 }
 
 impl Sectors for Card {

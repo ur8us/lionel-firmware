@@ -192,15 +192,26 @@ impl Audio {
 
     #[inline]
     fn resample(&mut self, sample: i32, pcm: &mut impl FnMut(&mut Self, i16)) {
+        if self.rate < 12_000 {
+            // A 9.6 kHz USAC core yields five speaker samples for every four
+            // decoded samples. Carry the last sample across frame boundaries.
+            let previous = self.accum;
+            self.accum = sample;
+            self.phase += 12_000;
+            while self.phase >= self.rate {
+                self.phase -= self.rate;
+                let back = self.phase as i32;
+                pcm(self, ((previous * back + sample * (12_000 - back)) / 12_000) as i16);
+            }
+            return;
+        }
         self.accum += sample;
         self.count += 1;
         self.phase += 12_000;
         if self.phase >= self.rate {
             let out = (self.accum / self.count) as i16;
-            while self.phase >= self.rate {
-                self.phase -= self.rate;
-                pcm(self, out);
-            }
+            self.phase -= self.rate;
+            pcm(self, out);
             self.accum = 0;
             self.count = 0;
         }

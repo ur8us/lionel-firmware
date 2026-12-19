@@ -137,6 +137,7 @@ pub enum DecoderKind {
     Dsc8414 = 35,
     Dsc12577 = 36,
     Dsc16804 = 37,
+    DrmA = 38,
 }
 
 // The settings journal stores the index in this list. Keep the order stable.
@@ -192,6 +193,7 @@ impl DecoderKind {
             30 => Some(Self::Dmr),
             31 => Some(Self::Spectrum),
             32..=37 => Some(DSC_CHANNELS[(code - 32) as usize]),
+            38 => Some(Self::DrmA),
             _ => None,
         }
     }
@@ -219,6 +221,7 @@ impl DecoderKind {
             Self::Mt63 => "MT63",
             Self::Wspr => "WSPR",
             Self::DrmHf => "DRM B",
+            Self::DrmA => "DRM A",
             Self::Fst4w => "FST4W-120",
             Self::DrmVhf => "DRM E",
             Self::Sitor => "SITOR-B",
@@ -302,9 +305,13 @@ impl DecoderKind {
         self.drm_capture_mode().is_some()
     }
 
+    pub const fn is_drm_hf(self) -> bool {
+        matches!(self, Self::DrmHf | Self::DrmA)
+    }
+
     pub const fn drm_capture_mode(self) -> Option<Self> {
         match self {
-            Self::DrmHf | Self::DrmVhf => Some(self),
+            Self::DrmHf | Self::DrmA | Self::DrmVhf => Some(self),
             _ => None,
         }
     }
@@ -584,6 +591,7 @@ impl DecoderResult {
             DecoderKind::Cw => "LISTENING FOR CW",
             DecoderKind::CwDemo => "STARTING CW DEMO",
             DecoderKind::DrmHf => "SEARCHING DRM",
+            DecoderKind::DrmA => "SEARCHING WIDE DRM",
             DecoderKind::DrmVhf => "SEARCHING MODE E",
             DecoderKind::Mt63 => "SEARCHING MT63",
             DecoderKind::Sitor => "SEARCHING SITOR-B",

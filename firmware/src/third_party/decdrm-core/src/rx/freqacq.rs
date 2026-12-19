@@ -178,49 +178,44 @@ impl FreqAcquisition {
         for (i, (w, s)) in self.window.iter().zip(&self.history).enumerate() {
             self.work[i] = s * *w;
         }
-        self.fft.forward(&mut self.work);
-        // Store centred: index j ↔ frequency (j − N/2)·fs/N.
-        let half = self.fft_len / 2;
-        let (negative, positive) = self.work.split_at(half);
-        let psd: Vec<Real> = positive.iter().chain(negative).map(|sample| sample.norm_sqr())
-            .collect();
-        if self.psds.len() == NUM_AVERAGE
-            && let Some(old) = self.psds.pop_front()
-        {
-            for (acc, v) in self.psd_sum.iter_mut().zip(&old) {
-                *acc -= v;
-            }
-        }
-        for (acc, v) in self.psd_sum.iter_mut().zip(&psd) {
-            *acc += v;
+        let bins = self.fft.forward_from(&self.work);
+        // Store centred: index j ↔ frequency (j − N/2)·fs/N. Recycle the
+        // oldest spectrum once the rolling average is full.
+        let (negative, positive) = bins.split_at(self.fft_len / 2);
+        let mut psd = if self.psds.len() == NUM_AVERAGE {
+            self.psds.pop_front().unwrap()
+        } else {
+            vec![0.0; self.fft_len]
+        };
+        for ((sum, slot), bin) in self.psd_sum.iter_mut().zip(&mut psd).zip(positive.iter().chain(negative)) {
+            *sum -= *slot;
+            *slot = bin.norm_sqr();
+            *sum += *slot;
         }
         self.psds.push_back(psd);
     }
 
     fn detect(&mut self, early: bool) -> Option<Acquisition> {
         let n = self.fft_len;
-        let psd: Vec<Real> = self
-            .psd_sum
-            .iter()
-            .map(|v| v / self.psds.len() as Real)
-            .collect();
-        // Noise floor: forward and backward one-pole smoothing, averaged.
-        let mut lr = vec![0.0; n];
-        let mut rl = vec![0.0; n];
-        lr[0] = psd[0];
-        for i in 1..n {
-            lr[i] = (lr[i - 1] - psd[i]) * LAMBDA_FLOOR + psd[i];
+        // The windowed FFT input is dead until the next hop. Reuse its
+        // two components for mean power and the forward noise-floor pass.
+        let count = self.psds.len() as Real;
+        let mut lr = self.psd_sum[0] / count;
+        let mut total = 0.0;
+        for (pair, &sum) in self.work.iter_mut().zip(&self.psd_sum) {
+            let power = sum / count;
+            total += power;
+            lr = (lr - power) * LAMBDA_FLOOR + power;
+            *pair = Cplx::new(power, lr);
         }
-        rl[n - 1] = psd[n - 1];
-        for i in (0..n - 1).rev() {
-            rl[i] = (rl[i + 1] - psd[i]) * LAMBDA_FLOOR + psd[i];
+        self.last_normalised.resize(n, 0.0);
+        let norm = &mut self.last_normalised;
+        let mut rl = self.work[n - 1].re;
+        for (value, pair) in norm.iter_mut().zip(&self.work).rev() {
+            rl = (rl - pair.re) * LAMBDA_FLOOR + pair.re;
+            let floor = 0.5 * (pair.im + rl);
+            *value = if floor > 0.0 { pair.re / floor } else { 0.0 };
         }
-        let norm: Vec<Real> = (0..n)
-            .map(|i| {
-                let floor = 0.5 * (lr[i] + rl[i]);
-                if floor > 0.0 { psd[i] / floor } else { 0.0 }
-            })
-            .collect();
 
         // Both supported rates use the same observation duration and bin spacing.
         let bin_hz = crate::real(SAMPLE_RATE) / FFT_LEN as Real;
@@ -266,14 +261,41 @@ impl FreqAcquisition {
                 }
             }
         }
-        self.last_normalised = norm;
         // Parseval: Σ|X|² = N·Σ|x·w|².
-        let power = psd.iter().sum::<Real>() / (n as Real * self.window_energy);
+        let power = total / (n as Real * self.window_energy);
         best.map(|(d, inv, score)| Acquisition {
             dc_hz: (d as isize - half) as Real * bin_hz,
             inverted: inv,
             score,
             power,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pilot_lock_after_recycling_silent_spectra() {
+        for rate in [SampleRate::Hz24000, SampleRate::default()] {
+            let mut search = FreqAcquisition::at_rate(false, true, rate);
+            let span = ANALYSIS_SPAN / rate.divisor();
+            assert!(search.push(&vec![Cplx::default(); 2 * span]).is_none());
+            let dc = -5000.0;
+            let pilots: Vec<_> = (0..span).map(|i| {
+                let t = (core::f64::consts::TAU as Real) * i as Real / rate.hz() as Real;
+                [750.0, 2250.0, 3000.0].iter().map(|offset| {
+                    let phase = (dc + offset) * t;
+                    Cplx::new(phase.cos(), phase.sin())
+                }).sum::<Cplx>()
+            }).collect();
+            let found = search.push(&pilots).expect("pilot triplet");
+            assert_eq!(found.dc_hz, dc);
+            assert!(!found.inverted);
+            assert_eq!(search.psds.len(), NUM_AVERAGE);
+            search.reset();
+            assert!(search.push(&vec![Cplx::default(); span]).is_none());
+        }
     }
 }

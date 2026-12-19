@@ -56,22 +56,25 @@
    AAC_DECODER_ERROR ErrorStatus;
    INT layer;
    INT nBits;
-@@ -1385,6 +1385,14 @@
+@@ -1385,6 +1385,17 @@
        }
  
        self->streamInfo.numChannels = self->streamInfo.aacNumChannels;
 +      // The receiver's 12 kHz speaker takes its band from the USAC core.
 +      // Independent stereo core channels retain their left/right identity.
 +      const bool coreSpeaker = speakerChannel >= 0 && (self->flags[0] & AC_USAC)
-+          && self->sbrEnabled && self->streamInfo.aacSampleRate >= 16000
-+          && !self->mpsEnableCurr && (self->streamInfo.numChannels == 1
-+                                     || self->streamInfo.numChannels == 2);
++          && self->sbrEnabled && self->streamInfo.aacSampleRate >= 9600
++          // USAC parametric stereo transmits a mono downmix plus spatial
++          // metadata. Mix can use that core. Left/Right still require MPS.
++          && (!self->mpsEnableCurr ||
++              (speakerChannel == 0 && self->streamInfo.numChannels == 1))
++          && (self->streamInfo.numChannels == 1 || self->streamInfo.numChannels == 2);
 +      if (!coreSpeaker) {
 +
  
        {
          FDK_Delay_Apply(
-@@ -1836,6 +1844,24 @@
+@@ -1836,6 +1847,24 @@
          }
        }
  
@@ -96,7 +99,7 @@
        if (self->flags[0] & AC_USAC) {
          if (self->flushStatus == AACDEC_USAC_DASH_IPF_FLUSH_ON &&
              !(flags & AACDEC_CONCEAL)) {
-@@ -2043,6 +2069,30 @@
+@@ -2043,6 +2072,30 @@
    return ErrorStatus;
  }
  

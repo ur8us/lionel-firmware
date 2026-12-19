@@ -19,18 +19,33 @@ pub struct MscMetrics {
     order: ModeEOrders,
 }
 
+impl MscMetrics {
+    pub fn set_refinement_guard(&mut self, allow: fn() -> bool) {
+        self.order.allow_refinement = Some(allow);
+    }
+}
+
+// Group adjacent writes to each delay bank. Alternating six individual
+// PSRAM writes for every six carriers stalls the RP2350 bus.
+const BURST: usize = 8;
 pub(super) struct CellBanks {
+    staging: [[PackedEqCell; BURST]; DEPTH],
     banks: [Vec<PackedEqCell>; DEPTH],
     peaks: [f32; DEPTH],
     base: usize,
+    position: usize,
+    cell_index: usize,
 }
 
 impl CellBanks {
     pub(super) fn new() -> Self {
         Self {
+            staging: [[PackedEqCell::default(); BURST]; DEPTH],
             banks: core::array::from_fn(|_| alloc::vec![PackedEqCell::default(); CELLS]),
             peaks: [0.0; DEPTH],
             base: 0,
+            position: 4 * CELLS,
+            cell_index: 0,
         }
     }
 
@@ -40,7 +55,35 @@ impl CellBanks {
         let bank = if bank >= DEPTH { bank - DEPTH } else { bank };
         let packed = PackedEqCell::pack(cell);
         self.peaks[bank] = self.peaks[bank].max(packed.gain());
-        self.banks[bank][ModeEBankLayout::delay_slot(index)] = packed;
+        let slot = (index / DEPTH) % BURST;
+        self.staging[bank][slot] = packed;
+        // Flush the short final burst for each delay as well. A rejected
+        // frame restarts at slot zero and cannot publish any stale cells.
+        if slot + 1 == BURST || index + DEPTH >= CELLS {
+            let end = ModeEBankLayout::delay_slot(index) + 1;
+            self.banks[bank][end - (slot + 1)..end]
+                .copy_from_slice(&self.staging[bank][..=slot]);
+        }
+    }
+
+    pub fn start_superframe(&mut self) {
+        self.position = 0;
+        self.cell_index = 0;
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, cell: EqCell) -> bool {
+        if self.position == 4 * CELLS {
+            return false;
+        }
+        self.position += 1;
+        self.store(self.cell_index, cell);
+        self.cell_index += 1;
+        if self.cell_index == CELLS {
+            self.cell_index = 0;
+            return true;
+        }
+        false
     }
 
     pub(super) fn clear_peaks(&mut self) {
@@ -65,8 +108,6 @@ pub struct ModeEMsc {
 pub(super) struct Decoder {
     pub multiplex: MultiplexDescription,
     pub bits_per_cell: u8,
-    position: usize,
-    cell_index: usize,
     blocks: usize,
     decoder: MlcDecoder,
 }
@@ -87,31 +128,9 @@ impl Decoder {
         Some(Self {
             multiplex,
             bits_per_cell,
-            position: 4 * CELLS,
-            cell_index: 0,
             blocks: 0,
             decoder,
         })
-    }
-
-    pub fn start_superframe(&mut self) {
-        self.position = 0;
-        self.cell_index = 0;
-    }
-
-    #[inline(always)]
-    pub fn store(&mut self, interleaver: &mut CellBanks, cell: EqCell) -> bool {
-        if self.position == 4 * CELLS {
-            return false;
-        }
-        self.position += 1;
-        interleaver.store(self.cell_index, cell);
-        self.cell_index += 1;
-        if self.cell_index == CELLS {
-            self.cell_index = 0;
-            return true;
-        }
-        false
     }
 
     #[inline(never)]
@@ -184,19 +203,25 @@ mod tests {
             }
             reused.finish();
         }
-        for index in 0..CELLS / 3 {
-            reused.store(index, stale);
+        // A tentative first frame can be rejected by the FAC. Restart
+        // at the next candidate without reusing its partial block.
+        reused.start_superframe();
+        for _ in 0..CELLS / 3 {
+            assert!(!reused.push(stale));
         }
         reused.clear_peaks();
 
         for frame in 0..2 * DEPTH {
+            if frame % 4 == 0 {
+                reused.start_superframe();
+            }
             for index in 0..CELLS {
                 let cell = EqCell {
                     sig: Cplx::new(index as f32, frame as f32),
                     chan: (index + 1) as f32,
                 };
                 reference.store_cell(index, PackedEqCell::pack(cell).unpack());
-                reused.store(index, cell);
+                assert_eq!(reused.push(cell), index + 1 == CELLS);
             }
             let expected = reference.finish_frame();
             let (actual, peak) = reused.finish();

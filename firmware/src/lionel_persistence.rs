@@ -88,7 +88,7 @@ pub fn record_with_favorites(settings: Settings, sequence: u32, favorites: &Favo
     page[82] = 0xd1;
     for (entry, favorite) in page[83..251].chunks_exact_mut(21).zip(favorites) {
         entry[..4].copy_from_slice(&favorite.hz.to_le_bytes());
-        entry[4] = u8::from(favorite.vhf);
+        entry[4] = if favorite.vhf { 1 } else if favorite.wide { 2 } else { 0 };
         entry[5..].copy_from_slice(&favorite.label);
     }
     page[251] = u8::from(settings.rf_waterfall) | (u8::from(settings.audio_waterfall) << 1)
@@ -265,7 +265,7 @@ pub fn decode_favorites(page: &[u8; PAGE]) -> Favorites {
         for (entry, favorite) in page[83..251].chunks_exact(21).zip(&mut favorites) {
             let hz = u32::from_le_bytes(entry[..4].try_into().unwrap());
             if !(crate::lionel::MIN_FREQUENCY..=crate::lionel::MAX_FREQUENCY).contains(&hz)
-                || entry[4] > 1
+                || entry[4] > 2
                 || (entry[4] == 1 && hz < 40_000_000)
             {
                 continue;
@@ -273,6 +273,7 @@ pub fn decode_favorites(page: &[u8; PAGE]) -> Favorites {
             *favorite = Favorite {
                 hz,
                 vhf: entry[4] == 1,
+                wide: entry[4] == 2,
                 label: entry[5..].try_into().unwrap(),
             };
         }
@@ -328,6 +329,7 @@ mod tests {
         let settings = Settings::default();
         let mut favorites = EMPTY_FAVORITES;
         favorites[0] = Favorite::new(15_400_000, false, "Radio Romania");
+        favorites[1] = Favorite { wide: true, ..Favorite::new(1_368_000, false, "NEWS ON AIR") };
         favorites[7] = Favorite::new(99_100_000, true, "Mode E station");
         let mut page = record_with_favorites(settings, 25, &favorites);
         assert_eq!(decode(&page, &commit_page(&page)), Some((settings, 25)));

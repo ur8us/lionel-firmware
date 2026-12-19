@@ -196,7 +196,7 @@ impl Frontend {
             self.prefix_powers[slot] = power;
 
             if self.symbols > 0 {
-                let alpha = if self.timing.is_some() { 0.25 } else { 0.0625 };
+                let alpha = if self.timing.is_some() { 0.2 } else { 0.0625 };
                 self.corr[phase] += (self.rolling_corr - self.corr[phase]) * alpha;
                 self.energy[phase] += (self.rolling_energy - self.energy[phase]) * alpha;
             }
@@ -457,7 +457,7 @@ mod tests {
             mlc::{MlcDecoder, MlcEncoder, MlcParams, ModeEOrders, MscProtection},
             qam::{EqCell, Mapping, PackedEqCell},
         };
-        // The empty permutation cache consists of zero-initialized integers.
+        // Zeroes initialize the permutation cache and disable its optional guard.
         let mut orders = alloc::boxed::Box::<ModeEOrders>::new_uninit();
         let mut orders = unsafe {
             orders.as_mut_ptr().write_bytes(0, 1);

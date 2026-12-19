@@ -890,7 +890,7 @@ fn decoder_core() -> ! {
                 continue;
             }
             let needs_workspace = matches!(kind, DecoderKind::Mt63 | DecoderKind::Dmr) || kind.slot_period_us().is_some()
-                || kind.is_freedv() || matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf);
+                || kind.is_freedv() || kind.uses_drm_iq();
             if !needs_workspace {
                 decode_selection(&mut [], command, kind);
                 continue;
@@ -899,7 +899,7 @@ fn decoder_core() -> ! {
                 #[cfg(feature = "drm-hf")]
                 if kind.uses_drm_iq() {
                     let started = lionel_drm_runtime::with_capture(command, workspace.decoder(), |memory| {
-                        if kind == DecoderKind::DrmHf {
+                        if kind.is_drm_hf() {
                             lionel_drm_runtime::receive(command, &DECODER_COMMAND, memory);
                         } else {
                             lionel_drm_runtime::receive_mode_e(command, &DECODER_COMMAND, &DECODER_DROPPED, memory);
@@ -2665,7 +2665,12 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
             {
                 panel.drm = status;
                 dirty = true;
-                let interval = if cfg!(feature = "drm-hf-audio") && !panel.drm.services.is_empty() {
+                // Mode A may identify just one programme in the first SDC.
+                // Keep the service picker current during acquisition.
+                let acquiring_wide = selected_decoder == Some(DecoderKind::DrmA) && !panel.drm.audio;
+                let interval = if cfg!(feature = "drm-hf-audio") && !panel.drm.services.is_empty()
+                    && !acquiring_wide
+                {
                     Duration::from_secs(15)
                 } else {
                     Duration::from_secs(1)
@@ -3544,6 +3549,8 @@ async fn engine_task(mut capture: capture::Capture) {
     let mut input_rate_limit = 0;
     #[cfg(feature = "drm-hf")]
     let mut stream_drm = None;
+    #[cfg(feature = "drm-hf")]
+    let mut wide_hf_frontend = lionel_drm_runtime::HfInput::new();
     loop {
         #[cfg(not(feature = "basic-receiver"))]
         let demo_deadline = cw_demo.as_ref().and_then(|demo| {
@@ -3569,6 +3576,7 @@ async fn engine_task(mut capture: capture::Capture) {
                 // At 120 ksps this drains about three 64-sample blocks per wake.
                 Some(DecoderKind::DrmVhf) => 1_500,
                 Some(DecoderKind::DrmHf) => 1_000,
+                Some(DecoderKind::DrmA) => 1_000,
                 // FT8 takes 2.67 ms to fill one 64-sample I/Q block at 24 ksps.
                 // DMA continues collecting while the worker runs between polls.
                 #[cfg(not(feature = "basic-receiver"))]
@@ -3653,6 +3661,7 @@ async fn engine_task(mut capture: capture::Capture) {
                             parked_scan = false;
                             input_rate_limit = rate_limit;
                             stream_drm = capture_mode;
+                            wide_hf_frontend = lionel_drm_runtime::HfInput::new();
                         }
                         if decoder.configure(&settings) {
                             // The DMA write cursor can only wrap as fast as the
@@ -3758,7 +3767,8 @@ async fn engine_task(mut capture: capture::Capture) {
                     let read = if capture_mode == DecoderKind::DrmVhf {
                         lionel_drm_runtime::capture_mode_e(&mut capture, generation)
                     } else {
-                        lionel_drm_runtime::capture_iq::<1>(&mut capture, generation, true)
+                        lionel_drm_runtime::capture_iq::<1>(&mut capture, generation, true,
+                            (capture_mode == DecoderKind::DrmA).then_some(&mut wide_hf_frontend))
                     };
                     match read {
                         Ok(Some(accepted)) => {
@@ -4377,6 +4387,7 @@ async fn apply(
                 mode: Mode::Nfm,
                 ..next
             },
+            Some(DecoderKind::DrmA) => astra918_firmware::lionel_drm::wide_hf_settings(next)?,
             _ => next,
         };
         let mut config = capture_settings.radio_config()?;
@@ -4385,11 +4396,12 @@ async fn apply(
             config.rate = astra918_firmware::USB_DECIMATED_RATE;
             config.flags |= astra918_firmware::WIDE_FIR;
             config = config.validate()?;
-        } else if drm == Some(DecoderKind::DrmHf) {
+        } else if drm.is_some_and(DecoderKind::is_drm_hf) {
             #[cfg(feature = "drm-hf")]
             {
-                config.bandwidth = lionel_drm_runtime::HF_BANDWIDTH;
-                config.rate = lionel_drm_runtime::HF_CAPTURE_RATE;
+                let wide = drm == Some(DecoderKind::DrmA);
+                config.bandwidth = if wide { lionel_drm_runtime::HF_WIDE_BANDWIDTH } else { lionel_drm_runtime::HF_BANDWIDTH };
+                config.rate = if wide { lionel_drm_runtime::HF_WIDE_CAPTURE_RATE } else { lionel_drm_runtime::HF_CAPTURE_RATE };
                 config = config.validate()?;
             }
         }
@@ -5471,7 +5483,7 @@ async fn control_task(
                     }
                     #[cfg(feature = "drm-hf-audio")]
                     USB_OFFLINE.sender().send(requested.is_some_and(|kind| {
-                        matches!(kind, DecoderKind::DrmHf | DecoderKind::DrmVhf)
+                        kind.uses_drm_iq()
                     }));
                 }
                 RX_FAULT.store(!initialized, Ordering::Release);

@@ -174,25 +174,37 @@ The modem and speech codec are the upstream **Codec 2 1.2.0** C implementation, 
 
 Uses the 1600 modem and speech path in the same upstream **Codec 2 1.2.0** C revision `310777b` (LGPL-2.1), with Lionel’s Rust audio and session management. Select **Mode** in the FreeDV window. The corresponding Cortex-M33 QEMU speech replay reported 485 locked processing intervals and 104,318 output samples counted by the bench. The two modem modes process different frame sizes. No paired weak-signal or speech-quality comparison with desktop FreeDV is recorded. [Codec 2 source](https://github.com/drowe67/codec2/tree/310777b1c6f1af0bc7c72f5b32f80f6fd9136962) · [Session integration](firmware/src/lionel_freedv_runtime.rs)
 
+### DRM A (medium wave)
+
+Clean audio frames per service from the same 46.34 s wideband I/Q recording. Each decoder received the two multiplexes separately at 48 ksps. Lionel ran in real time on the RP2350 at 288 MHz.
+
+| Frequency (kHz) | Audio service | Codec | Lionel on RP2350 | OnAir-SDR | DecDRM 0.7.1 |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 1368 | NEWS ON AIR | AAC | 535 | 535 | 535 |
+| 1368 | RAGHAM | AAC | 535 | 535 | 535 |
+| 1368 | VIVIDH BHARATI | AAC | 535 | 535 | 535 |
+| 810 | AIR FM Rainbow | xHE-AAC | 405 | 405 | 371 |
+| 810 | AIR News 24x7 | xHE-AAC | 404 | 404 | 369 |
+| **Total** |  |  | **2,414** | **2,414** | **2,345** |
+
 ### DRM B (shortwave)
 
-The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0-or-later). Upstream was already Rust. Lionel adapted it for `no_std` with allocation, single precision, a mixed-radix FFT and bounded MCU workspaces. Core 1 handles RF and multiplex decoding. The public UF2 decodes service information and MOT data. Playback of AAC and xHE-AAC programmes uses a separate private FDK AAC build. [Embedded DecDRM provenance](firmware/src/third_party/decdrm-core/README.md) · [Audio build and distribution terms](#license-and-source-references)
-
-Select **DRM B** or **DRM E** under **More → Decoders → More**. The startup check detects an AP Memory APS6404L-compatible 8 MiB chip on QMI CS1 (GPIO19).
+The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0-or-later). Upstream was already Rust. Lionel adapted it for `no_std` with allocation, single precision, a mixed-radix FFT and bounded MCU workspaces. Core 1 handles RF and multiplex decoding.
 
 #### DRM decoder comparison
 
-Each decoder started with the same off-air I/Q recordings from 2–5 December 2026 and an empty receiver. Each cell gives the number of clean audio frames and, in parentheses, the percentage of the recording’s duration those frames cover. Concealed frames are excluded. Lionel ran on the PC with the firmware frontend and FDK audio path. Dream used the sdroxide port with FAAD2.
+Each cell gives the number of clean audio frames and the percentage of recorded time they cover. Concealed frames are excluded. Lionel on the PC used the firmware frontend and FDK audio path. Dream used the sdroxide port with FAAD2. A dash indicates an unmeasured result.
 
-| Recording (UTC) | Current Lionel | Dream 2.2 | Desktop DecDRM 0.7.1 |
-|---|---:|---:|---:|
-| 2 Dec 19:21, 6.110 MHz, Tiganesti | 1,433 (63.7%) | 1,441 (64.0%) | 1,391 (61.8%) |
-| 2 Dec 19:24, 6.040 MHz, TDF DRM | 998 (44.4%) | 909 (40.4%) | 1,024 (45.5%) |
-| 4 Dec 19:05, 5.955 MHz, Saftica | 6,086 (81.1%) | 5,982 (79.8%) | 6,139 (81.9%) |
-| 4 Dec 19:10, 6.110 MHz, Tiganesti | 3,687 (98.3%) | 3,704 (98.8%) | 3,649 (97.3%) |
-| 4 Dec 21:38, 5.960 MHz, TDF DRM | 2,161 (96.0%) | 2,174 (96.6%) | 2,164 (96.2%) |
-| 5 Dec 08:06, 17.770 MHz, CNR-1 (Tokyo KiwiSDR) | 3,655 (97.5%) | 3,701 (98.7%) | 3,715 (99.1%) |
-| 5 Dec 08:07, 17.700 MHz, CHINA DRM TEST (Škofja Loka KiwiSDR) | 2,140 (91.3%) | Crash | 2,265 (96.6%) |
+| Recording (UTC) | Lionel on RP2350 | Lionel on PC | Dream 2.2 | Desktop DecDRM 0.7.1 | OnAir-SDR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 Dec 19:21, 6.110 MHz, Tiganesti | 1,435 (63.8%) | 1,435 (63.8%) | 1,441 (64.0%) | 1,391 (61.8%) | 1,382 (61.4%) |
+| 2 Dec 19:24, 6.040 MHz, TDF DRM | 1,060 (47.1%) | 1,060 (47.1%) | 909 (40.4%) | 1,024 (45.5%) | 811 (36.0%) |
+| 4 Dec 19:05, 5.955 MHz, Saftica | 6,194 (82.6%) | 6,194 (82.6%) | 5,982 (79.8%) | 6,139 (81.9%) | 6,021 (80.3%) |
+| 4 Dec 19:10, 6.110 MHz, Tiganesti | 3,687 (98.3%) | 3,687 (98.3%) | 3,704 (98.8%) | 3,649 (97.3%) | 3,597 (95.9%) |
+| 4 Dec 21:38, 5.960 MHz, TDF DRM | 2,161 (96.0%) | 2,161 (96.0%) | 2,174 (96.6%) | 2,164 (96.2%) | 2,147 (95.4%) |
+| 5 Dec 08:06, 17.770 MHz, CNR-1 (Tokyo KiwiSDR) | 3,655 (97.5%) | 3,655 (97.5%) | 3,701 (98.7%) | 3,715 (99.1%) | — |
+| 5 Dec 08:07, 17.700 MHz, CHINA DRM TEST (Škofja Loka KiwiSDR, Mode A) | 2,140 (91.3%) | 2,140 (91.3%) | Crash | 2,265 (96.6%) | — |
+| 2 Dec 19:24, 6.040 MHz, TDF DRM · 44 s excerpt | 248 (45.1%) | 248 (45.1%) | — | 246 (44.7%) | 189 (34.4%) |
 
 During the Saftica replay on Lionel’s RP2350 at 288 MHz (Mix audio output), core 1 spent **62.6%** of its time on radio and multiplex decoding. Core 0 spent **37.3%** of its time on AAC audio decoding.
 
@@ -202,35 +214,45 @@ Lionel’s Rust Mode E receiver implements timing, carrier acquisition and equal
 
 #### DRM+ decoder comparison
 
-Each receiver started at the beginning of each recording and acquired the signal itself. The first two numbers in each cell are CRC-valid Fast Access Channel (FAC) and Service Description Channel (SDC) blocks. The third is the number of Main Service Channel (MSC) frames Lionel delivered or nonempty MSC callbacks qt-drmplus reported. The van Katwijk test measured FAC and SDC only. Lionel on the PC and the RP2350 used the same 120 ksps I/Q samples. The two independent desktop receivers took the same recordings at their 192 ksps input rate. [Comedy Radio recording](https://www.radioscanner.ru/forum/topic38832.html) · [British test signal](https://sstv.org.uk/docs/drm/modes/e/)
+Each receiver acquired the signal from the start of the recording. Counts show CRC-valid Fast Access Channel (FAC) and Service Description Channel (SDC) blocks, followed by Main Service Channel (MSC) frames or nonempty qt-drmplus MSC callbacks. The van Katwijk test measured FAC and SDC only. Lionel and OnAir-SDR used 120 ksps I/Q. The other desktop receivers used 192 ksps. The full-length RP2350, van Katwijk and British test results come from earlier runs. [Comedy Radio recording](https://www.radioscanner.ru/forum/topic38832.html) · [British test signal](https://sstv.org.uk/docs/drm/modes/e/)
 
-| Recording | Lionel on RP2350 | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus | Lionel local repairs |
-|---|---:|---:|---:|---:|---:|
-| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,851 / 388 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 | 44,733 |
-| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 586 | 598 / 149 / 0 | 597 / 149 | 0 |
-| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 | 0 |
-| [EuropaPlus multiplex · 95.700 MHz · 24.054 s](https://github.com/Opendigitalradio/qt-drmplus/files/3922609/Recording_IQ_SPb_95700KHz.zip) | 239 / 60 / 226 | 239 / 60 / 226 | 236 / 59 / 0 | 238 / 59 | 964 |
-| [EuropaPlus multiplex · 95.475 MHz · 31.193 s](https://github.com/Opendigitalradio/qt-drmplus/files/3916828/Recording_IQ_SPb_95475KHz.zip) | 309 / 77 / 299 | 309 / 77 / 299 | 280 / 70 / 0 | 0 / 0 | 1,239 |
+| Recording | Lionel on RP2350 (earlier replay) | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus | OnAir-SDR | Lionel PC local repairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,850 / 462 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 | 1,852 / 0 / 0 | 44,658 |
+| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 587 | 595 / 148 / 0 | 597 / 149 | 592 / 0 / 0 | 0 |
+| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 | — | 0 |
+| [EuropaPlus multiplex · 95.700 MHz · 24.054 s](https://github.com/Opendigitalradio/qt-drmplus/files/3922609/Recording_IQ_SPb_95700KHz.zip) | 239 / 60 / 226 | 239 / 60 / 226 | 235 / 58 / 0 | 238 / 59 | 239 / 2 / 0 | 394 |
+| [EuropaPlus multiplex · 95.475 MHz · 31.193 s](https://github.com/Opendigitalradio/qt-drmplus/files/3916828/Recording_IQ_SPb_95475KHz.zip) | 309 / 77 / 299 | 309 / 77 / 299 | 281 / 70 / 0 | 0 / 0 | 8 / 0 / 0 | 2,086 |
 
-Lionel’s local repair count is the number of corrected bit windows in accepted codewords, measured on the PC replay of each recording. Multiple windows can belong to one codeword.
 
-Dream 2.2 and standalone DecDRM 0.7.1 cover DRM30 modes A–D and appear in the shortwave comparison. Mode E uses a different 100 kHz waveform. Lionel implements its own Mode E front end and frame decoder and shares error correction and multiplex code with DecDRM. The PC column runs Lionel’s decoder on the same input as the RP2350. SDRangel also supports Mode E. Its earlier Lionel comparison measured FAC on five-second excerpts of Magnifico. [Dream receiver documentation](https://drm.sourceforge.io/download/DreamDocumentation.pdf#page=5) · [DecDRM receiver](https://github.com/CasualArclamp/DecDRM)
+#### DRM+ clean audio frames
 
-Both independent decoders recovered more service-description blocks than Lionel on the Comedy Radio recording. The tested qt-drmplus build lacks support for the 16-QAM payloads in the two audio recordings. It delivered MSC data on the British 4-QAM signal. The van Katwijk build displayed the Comedy Radio service metadata, crashed when its audio service was selected and returned no decoded audio on Magnifico. [qt-drmplus source](https://github.com/Opendigitalradio/qt-drmplus/tree/3124215) · [van Katwijk receiver source](https://github.com/JvanKatwijk/drmplus/tree/147699f)
+The dB values give the ratio of recorded signal power to added noise power.
 
-The British recording carries a JPEG test card. Lionel delivered 226 MSC frames in a real-time RP2350 replay. The two largest MOT segments each arrived in an 8,200-byte data unit, exceeding the previous 4,092-byte limit. With the corrected limit, Lionel saved one complete 320 × 256 JPEG to microSD. All 17,286 bytes read back through USB Drive matched an independent reassembly of the recording. [Replay regression](firmware/tests/lionel_drm_replay.rs)
+| Recording | Lionel on RP2350 | Lionel on PC | [OnAir-SDR with FAC fix](https://github.com/adswill/OnAir-SDR/issues/951#issuecomment-7872404606) on PC |
+| --- | ---: | ---: | ---: |
+| Comedy Radio · 185.568 s | 4,325 | 4,325 | 4,320 |
+| Magnifico · 60 s | 1,475 | 1,475 | 1,422 |
+| EuropaPlus 95.700 MHz · 24.054 s | 431 | 431 | 427 |
+| EuropaPlus 95.475 MHz · 31.193 s | 558 | 558 | 0 |
+| Comedy Radio · 18 s | 397 | 397 | 392 |
+| Comedy Radio · 18 s · 12 dB | 393 | 397 | 392 |
+| Comedy Radio · 15 s · 12 dB | 323 | 326 | 322 |
+| Magnifico · 15 s · 8 dB | 350 | 350 | 344 |
 
 #### Real-time playback and RP2350 resources
 
-The RP2350B ran at **288 MHz** with **8 MiB external PSRAM**, the DRM screen active and the local FDK audio build. The CMX918 paced the recorded I/Q in real time. CPU percentages cover the full recording, including work queued at the end. Core 0 capture includes the replay-buffer read and FFT. Core 0 audio excludes capture interrupts. The British data-only row and the PSRAM peaks come from the preceding interleaver benchmark.
+The RP2350B ran at **288 MHz** with **8 MiB external PSRAM**, the DRM screen active and the local FDK audio build. The CMX918 paced the recorded I/Q in real time. CPU percentages cover the full recording, including work queued at the end. Core 0 capture includes the replay-buffer read and FFT. Core 0 audio excludes capture interrupts. The full-length results and PSRAM peaks come from earlier benchmarks.
 
 | Recording | Audio units played | Audio sent to speaker | Core 0 capture + FFT | Core 0 audio | Core 1 radio + multiplex | Peak observed PSRAM | Local repairs completed |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| Comedy Radio · 18 s | 379 | 16.17 s | 16.21% | 39.05% | 67.39% | — | — |
+| Comedy Radio · 18 s · 12 dB | 362 | 15.45 s | 16.34% | 36.02% | 83.39% | — | — |
 | Comedy Radio · 185.568 s | 4,307 | 183.77 s | 15.35% | 38.76% | 76.44% | 4.52 MiB | 44,733 |
 | Magnifico · 60 s | 1,465 | 58.60 s | 13.40% | 36.60% | 38.02% | 4.21 MiB | 0 |
 | British test card · 24 s | 0 | Data only | 12.4% | 0.0% | 20.5% | 3.77 MiB | 0 |
 
-On Comedy Radio, 39,576 short windows and 5,157 longer windows repaired 3,572 codewords. Another 28 codewords needed the full decoder. The RP2350 spent 15.119 s in the local routine. On Magnifico the routine checked 14 codewords in 22.6 ms and accepted all 14 without correcting a window.
+In the full-length Comedy Radio replay, 39,576 short windows and 5,157 longer windows repaired 3,572 codewords. Another 28 codewords needed the full decoder. The RP2350 spent 15.119 s in the local routine. On Magnifico the routine checked 14 codewords in 22.6 ms and accepted all 14 without correcting a window.
 
 Mode E spreads each payload frame over six 100 ms transmissions. Lionel keeps six partially assembled frames in one PSRAM chip. For example, cells 0, 6 and 12 in one incoming block belong to the same buffer. Lionel writes them into adjacent locations. The old layout scattered these writes. Keeping nearby cells together improves memory locality, and computing the bit destinations when the multiplex changes removes a 7,460-entry, 16-bit index table (14,920 bytes). [ETSI fixed interleaving, §5.3.3](https://www.etsi.org/deliver/etsi_TS/102300_102399/102349/04.02.01_60/ts_102349v040201p.pdf#page=19)
 

@@ -97,7 +97,7 @@ pub struct TimeSync {
     rate_divisor: usize,
 
     // Full-rate sample buffer; buf[i] has absolute index buf_base + i.
-    buf: Vec<Cplx>,
+    buf: VecDeque<Cplx>,
     buf_base: i64,
 
     // Correlation path.
@@ -181,7 +181,7 @@ impl TimeSync {
             fft_len: mode.fft_size() / rate_divisor,
             sym_len: mode.symbol_len() / rate_divisor,
             rate_divisor,
-            buf: Vec::new(),
+            buf: VecDeque::new(),
             buf_base: 0,
             lpf,
             lpf_delay,
@@ -333,7 +333,7 @@ impl TimeSync {
                 self.dec_origin = self.input_position();
                 self.dec_active = true;
             }
-            self.buf.extend_from_slice(samples);
+            self.buf.extend(samples.iter().copied());
             if self.rate_divisor == DEC {
                 self.dec.extend_from_slice(samples);
             } else {
@@ -342,7 +342,7 @@ impl TimeSync {
             self.evaluate(&mut events);
         } else {
             self.dec_active = false;
-            self.buf.extend_from_slice(samples);
+            self.buf.extend(samples.iter().copied());
         }
         events
     }
@@ -609,7 +609,17 @@ impl TimeSync {
         if rel + self.fft_len > self.buf.len() {
             return None;
         }
-        let samples = self.buf[rel..rel + self.fft_len].to_vec();
+        // Removing old windows only advances the ring head. Copy the FFT
+        // samples once, even when they straddle the end of the ring.
+        let (left, right) = self.buf.as_slices();
+        let mut samples = Vec::with_capacity(self.fft_len);
+        let end = rel + self.fft_len;
+        if rel < left.len() {
+            samples.extend_from_slice(&left[rel..end.min(left.len())]);
+        }
+        if end > left.len() {
+            samples.extend_from_slice(&right[rel.saturating_sub(left.len())..end - left.len()]);
+        }
         let guard_corr = self.guard_correlation(rel);
         let power =
             samples.iter().map(|s| s.norm_sqr()).sum::<Real>() / samples.len().max(1) as Real;

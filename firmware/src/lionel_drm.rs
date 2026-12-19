@@ -5,6 +5,19 @@ use embedded_graphics::{
 };
 use heapless::String;
 
+/// DRM30 wide occupancies (18/20 kHz) extend farther above the nominal
+/// reference carrier than below it. Centre the RF passband on their energy.
+pub const WIDE_HF_OFFSET_HZ: u32 = 5_000;
+
+pub fn wide_hf_settings(
+    settings: crate::lionel::Settings,
+) -> Result<crate::lionel::Settings, crate::Error> {
+    let frequency = settings.frequency.checked_add(WIDE_HF_OFFSET_HZ)
+        .filter(|&hz| hz <= crate::lionel::MAX_FREQUENCY)
+        .ok_or(crate::Error::Frequency)?;
+    Ok(crate::lionel::Settings { frequency, mode: crate::lionel::Mode::Nfm, ..settings })
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Lock {
     #[default]
@@ -58,11 +71,12 @@ pub struct Service {
 pub struct Favorite {
     pub hz: u32,
     pub vhf: bool,
+    pub wide: bool,
     pub label: [u8; 16],
 }
 
 pub type Favorites = [Favorite; 8];
-pub const EMPTY_FAVORITES: Favorites = [Favorite { hz: 0, vhf: false, label: [0; 16] }; 8];
+pub const EMPTY_FAVORITES: Favorites = [Favorite { hz: 0, vhf: false, wide: false, label: [0; 16] }; 8];
 
 impl Favorite {
     pub fn new(hz: u32, vhf: bool, label: &str) -> Self {
@@ -198,6 +212,7 @@ pub mod receiver {
         pub services: Services,
         metadata_only: bool,
         allow_refinement: bool,
+        wide_hf: bool,
     }
 
     impl Default for Decoder {
@@ -206,23 +221,45 @@ pub mod receiver {
         }
     }
 
+    /// Budget a one-based MSC refinement against the combined HF capture queues.
+    pub fn hf_refinement_allowed(queued: u32, pass: usize, sign_errors_per_mille: u32) -> bool {
+        // At 24 kHz, each 400 ms frame spans 150 blocks of 64 samples.
+        const FRAME: u32 = 150;
+        // A high fraction of 64-QAM sign mismatches suggests a deep fade.
+        // Limit such frames to one refinement only under pressure. Tighten
+        // the threshold once the backlog reaches two seconds. These are
+        // scheduling heuristics, never grounds for discarding a frame.
+        let fade = (queued >= 2 * FRAME && sign_errors_per_mille >= 70)
+            || (queued >= 5 * FRAME && sign_errors_per_mille > 45);
+        if pass > 1 && fade {
+            return false;
+        }
+        // Protect the first four passes. Shed passes five through eight
+        // progressively, keeping >2 s free in the 2,176-block queues.
+        let margin = if pass <= 4 { 1 } else { pass.min(8) as u32 };
+        queued < 9 * FRAME - (FRAME / 2) * margin
+    }
+
     impl Decoder {
         fn at_rate(sample_rate: HfSampleRate) -> Self {
+            Self::configured(ReceiverConfig { sample_rate, ..ReceiverConfig::default() })
+        }
+
+        fn configured(config: ReceiverConfig) -> Self {
             Self {
                 rx: Receiver::new(ReceiverConfig {
                     input: InputFormat::Iq { swap: false },
                     channels: 2,
-                    sample_rate,
                     complete_msc_only: true,
                     quantized_msc: true,
                     msc_iterations: 0,
-                    metric: decdrm_embedded_core::rx::MSC_METRIC,
-                    ..ReceiverConfig::default()
+                    ..config
                 }),
                 config: None,
                 services: Services::default(),
                 metadata_only: false,
                 allow_refinement: true,
+                wide_hf: false,
             }
         }
     }
@@ -640,6 +677,32 @@ pub mod receiver {
             Self { services: Services::for_firmware(), ..Self::at_rate(rate) }
         }
 
+        pub fn for_realtime_hf(rate: HfSampleRate, guard: fn(usize, u32) -> bool) -> Self {
+            Self {
+                services: Services::for_firmware(),
+                ..Self::configured(ReceiverConfig {
+                    sample_rate: rate,
+                    msc_refinement_guard: Some(guard),
+                    ..ReceiverConfig::default()
+                })
+            }
+        }
+
+        pub fn for_wide_hf() -> Self {
+            // Starting on B's guard interval discards early A symbols and can
+            // miss the first multiplex description for an entire SDC cycle.
+            Self {
+                services: Services::for_firmware(),
+                wide_hf: true,
+                ..Self::configured(ReceiverConfig {
+                    sample_rate: HfSampleRate::Hz24000,
+                    initial_mode: decdrm_embedded_core::params::RobustnessMode::A,
+                    metric: decdrm_embedded_core::fec::qam::MetricKind::DreamLinear,
+                    ..ReceiverConfig::default()
+                })
+            }
+        }
+
         pub fn for_metadata() -> Self {
             Self::for_metadata_at_rate(HfSampleRate::default())
         }
@@ -681,12 +744,17 @@ pub mod receiver {
             metrics: Option<&mut [decdrm_embedded_core::fec::BitMetric]>,
             mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
-            let refine = self.allow_refinement && !self.metadata_only
-                && self.rx.status().mode == Some(decdrm_embedded_core::params::RobustnessMode::B)
-                && self.services.ensemble.channel().is_some_and(|channel| {
-                    matches!(channel.msc_mode, MscMode::Qam16Sm | MscMode::Qam64Sm)
-                });
-            self.rx.set_msc_iterations(if refine { 2 } else { 0 });
+            use decdrm_embedded_core::params::RobustnessMode;
+            let iterations = if self.allow_refinement && !self.metadata_only {
+                let mode = self.rx.status().mode;
+                let mapping = self.services.ensemble.channel().map(|channel| channel.msc_mode);
+                match (self.wide_hf, mode, mapping) {
+                    (true, Some(RobustnessMode::A), Some(MscMode::Qam16Sm)) => 1,
+                    (false, Some(RobustnessMode::B), Some(MscMode::Qam16Sm | MscMode::Qam64Sm)) => 8,
+                    _ => 0,
+                }
+            } else { 0 };
+            self.rx.set_msc_iterations(iterations);
             for event in self.rx.push_with_metrics(input, metrics) {
                 match event {
                     ReceiverEvent::Fac(fac) => {
@@ -878,10 +946,83 @@ pub mod receiver {
             rx::MscFrame,
         };
 
+        fn test_fac(config: decdrm_embedded_core::tx::TxConfig) -> Fac {
+            use decdrm_embedded_core::fac::{ChannelParams, ServiceParams};
+            Fac {
+                channel: ChannelParams {
+                    enhancement: false,
+                    frame_index: 0,
+                    afs_valid: true,
+                    occupancy: config.occupancy,
+                    interleaving: config.interleaving,
+                    msc_mode: config.msc_mode,
+                    sdc_mode: config.sdc_mode,
+                    num_audio: 1,
+                    num_data: 0,
+                    reconfiguration_index: 0,
+                    toggle: false,
+                },
+                service: ServiceParams {
+                    service_id: 1,
+                    short_id: 0,
+                    audio_ca: false,
+                    language: 0,
+                    is_data: false,
+                    descriptor: 0,
+                    data_ca: false,
+                },
+            }
+        }
+
+        #[test]
+        fn hf_refinement_budget_protects_capture_during_fades() {
+            assert!(hf_refinement_allowed(299, 8, 70));
+            assert!(hf_refinement_allowed(300, 1, 70));
+            assert!(!hf_refinement_allowed(300, 2, 70));
+            assert!(hf_refinement_allowed(749, 8, 69));
+            assert!(!hf_refinement_allowed(750, 8, 0));
+            assert!(hf_refinement_allowed(750, 1, 46));
+            assert!(hf_refinement_allowed(750, 4, 45));
+            assert!(!hf_refinement_allowed(750, 2, 46));
+            assert!(hf_refinement_allowed(1274, 4, 0));
+            assert!(!hf_refinement_allowed(1275, 4, 0));
+            assert!(!hf_refinement_allowed(975, 5, 0));
+            assert!(hf_refinement_allowed(974, 5, 0));
+            assert!(!hf_refinement_allowed(1275, 1, 0));
+        }
+
+        #[test]
+        fn mode_a_acquires_first_sdc_on_entry_and_restart() {
+            use decdrm_embedded_core::{
+                params::RobustnessMode,
+                tx::{Transmitter, TxConfig},
+            };
+            let config = TxConfig { mode: RobustnessMode::A, ..TxConfig::default() };
+            let mut tx = Transmitter::new(config).unwrap();
+            let bits = vec![0; tx.msc_capacity().total_bits()];
+            let fac = test_fac(config);
+            // Join at frame 1. The next SDC starts 800 ms later. The narrow
+            // synthetic signal fits the wide decoder's 24 kHz input.
+            tx.transmit_frame(&fac, &bits, None).unwrap();
+            let mut samples = Vec::new();
+            for _ in 0..4 {
+                let wave = tx.transmit_frame(&fac, &bits, None).unwrap();
+                samples.extend(wave.iter().step_by(2).flat_map(|v| [v.re, v.im]));
+            }
+            let mut decoder = Decoder::for_wide_hf();
+            for _ in 0..2 {
+                for block in samples.chunks(256) {
+                    decoder.push(block, |_, _, _, _| {});
+                }
+                assert_eq!(decoder.status(false).digital.sdc, 1);
+                decoder.rx.restart();
+                decoder.services.reset();
+            }
+        }
+
         #[test]
         fn hf_timing_acquires_all_four_robustness_modes() {
             use decdrm_embedded_core::{
-                fac::{ChannelParams, Fac, ServiceParams},
                 params::RobustnessMode,
                 tx::{Transmitter, TxConfig},
             };
@@ -897,30 +1038,7 @@ pub mod receiver {
                     rx.push(&[0.0; 512], |_, _, _, _| {});
                 }
                 let bits = vec![0; tx.msc_capacity().total_bits()];
-                let fac = Fac {
-                    channel: ChannelParams {
-                        enhancement: false,
-                        frame_index: 0,
-                        afs_valid: true,
-                        occupancy: config.occupancy,
-                        interleaving: config.interleaving,
-                        msc_mode: config.msc_mode,
-                        sdc_mode: config.sdc_mode,
-                        num_audio: 1,
-                        num_data: 0,
-                        reconfiguration_index: 0,
-                        toggle: false,
-                    },
-                    service: ServiceParams {
-                        service_id: 1,
-                        short_id: 0,
-                        audio_ca: false,
-                        language: 0,
-                        is_data: false,
-                        descriptor: 0,
-                        data_ca: false,
-                    },
-                };
+                let fac = test_fac(config);
                 for _ in 0..12 {
                     let wave = tx.transmit_frame(&fac, &bits, None).unwrap();
                     let iq: Vec<_> = wave.iter().flat_map(|iq| [iq.re, iq.im]).collect();

@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 const PAIRS: usize = NUM_STATES / 2;
 const LABELS: [u8; PAIRS] = output_table();
 const COST_START: u16 = 0x4000;
-const NORMALIZE_EVERY: usize = 32;
+const NORMALIZE_EVERY: usize = 16;
 // At most six signed weights of magnitude 255 contribute per step. Any
 // state can reach any other in six steps, so the spread after those steps
-// is at most 6 * 6 * 255. Even the larger initial spread has 32 steps of
+// is at most 6 * 6 * 255. Even the larger initial spread has 16 steps of
 // headroom before the next normalization.
 const _: () = {
     assert!((CONSTRAINT_LENGTH - 1) * 6 * 255 < COST_START as usize);
+    assert!(2 * (CONSTRAINT_LENGTH - 1) * 6 * 255 + NORMALIZE_EVERY * 6 * 255 <= u16::MAX as usize);
     assert!(COST_START as usize + NORMALIZE_EVERY * 6 * 255 <= u16::MAX as usize);
 };
 
@@ -120,9 +121,7 @@ union States {
     packed: [u32; PAIRS],
 }
 
-const TRACEBACK: usize = 48;
-const CHUNK: usize = 64;
-const HISTORY: usize = (TRACEBACK + CHUNK).next_power_of_two();
+const HISTORY: usize = 128;
 
 #[inline(always)]
 fn compact_pairs(mut bits: u32) -> u32 {
@@ -149,6 +148,7 @@ fn parent(history: &[u64; HISTORY], step: usize, state: usize) -> usize {
     (state >> 1) | (origin << (CONSTRAINT_LENGTH - 2))
 }
 
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".data.drm_packed_costs"))]
 #[inline(never)]
 fn stable_prefix(
     history: &[u64; HISTORY],
@@ -156,10 +156,12 @@ fn stable_prefix(
     emitted: usize,
     data: &mut [u8],
 ) -> Option<usize> {
-    let end = processed - TRACEBACK;
+    // All paths through the current states agree before their first
+    // common ancestor. Use the entire ring to find it on noisy signals.
+    // Fall back to full traceback if too little space would be freed.
     let mut active = u64::MAX;
     let mut step = processed;
-    while step != end && !active.is_power_of_two() {
+    while step > emitted + 16 && !active.is_power_of_two() {
         step -= 1;
         active = parent_set(active, history[step % HISTORY]);
     }
@@ -167,13 +169,15 @@ fn stable_prefix(
         return None;
     }
     let mut state = active.trailing_zeros() as usize;
-    for previous in (end..step).rev() {
+    let mut bits = [0u8; HISTORY];
+    for previous in (emitted..step).rev() {
+        bits[previous - emitted] = (state & 1) as u8;
         state = parent(history, previous, state);
     }
-    for previous in (emitted..end).rev() {
-        data[previous] = (state & 1) as u8;
-        state = parent(history, previous, state);
-    }
+    // A codeword may reside in PSRAM. Write packed words in increasing
+    // address order instead of issuing one backwards byte store per bit.
+    let end = step.min(data.len());
+    data[emitted..end].copy_from_slice(&bits[..end - emitted]);
     Some(end)
 }
 
@@ -273,7 +277,14 @@ impl ViterbiDecoder {
             let start = pos.saturating_sub(BEFORE).max(last_repair);
             let end = (pos + AFTER).min(masks.len());
             repaired_steps += end - start;
-            if repaired_steps > masks.len() / 2 { return false; }
+            // Dense errors make local searches duplicate the full trellis.
+            // If over half the first few hundred steps already need repairs,
+            // switch directly to the ordinary full-codeword decoder.
+            if repaired_steps > masks.len() / 2
+                || (repaired_steps >= 360 && repaired_steps * 2 > end)
+            {
+                return false;
+            }
             let count = |slice: &[PunctureMask]| slice.iter().map(|m| m.count_ones() as usize).sum::<usize>();
             let first = input - count(&masks[start..pos]);
             let next = input + count(&masks[pos..end]);
@@ -331,13 +342,14 @@ impl ViterbiDecoder {
     }
 
     /// Scale each level's finite soft differences to the packed trellis range.
-    /// Report the selected codeword's cost in the original metric units.
+    /// Optionally score the selected codeword in the original metric units.
     pub(crate) fn decode_quantized(
         &mut self,
         metrics: &[BitMetric],
         masks: &[PunctureMask],
         weights: &mut Vec<i16>,
         out: &mut Vec<u8>,
+        score: bool,
     ) -> Option<f32> {
         let mut peak = 0.0f32;
         for metric in metrics {
@@ -358,6 +370,7 @@ impl ViterbiDecoder {
             if weight > 0.0 { magnitude } else if weight < 0.0 { -magnitude } else { 0 }
         }));
         self.decode_packed_costs(weights, masks, out)?;
+        if !score { return Some(f32::NAN); }
 
         let mut costs = metrics.iter();
         let mut register = 0usize;
@@ -401,8 +414,12 @@ impl ViterbiDecoder {
         let size = if repair.is_some() { masks.len() } else { masks.len().checked_sub(CONSTRAINT_LENGTH - 1)? };
         let mut emitted = 0;
         let mut processed = 0;
-        let mut next_prefix = TRACEBACK + CHUNK;
-        let mut long_history = !WINDOW || repair.is_some();
+        // Local repairs fit in the SRAM ring even when an earlier long
+        // codeword grew the fallback vector into external memory.
+        let local = repair.is_some() && masks.len() <= HISTORY;
+        let mut next_prefix = if local { usize::MAX } else { HISTORY };
+        let mut long_history = !WINDOW || (repair.is_some() && !local);
+        let mut buffered = 0;
         out.clear();
         out.resize(size, 0);
         self.decisions.clear();
@@ -470,7 +487,14 @@ impl ViterbiDecoder {
             );
             let choices = u64::from(decide_lo) | u64::from(decide_hi) << 32;
             if long_history {
-                self.decisions.push(choices);
+                // Batch the fallback writes. A word at a time interleaves
+                // PSRAM stores with every step of the hot trellis loop.
+                history[buffered] = choices;
+                buffered += 1;
+                if buffered == HISTORY {
+                    self.decisions.extend_from_slice(&history);
+                    buffered = 0;
+                }
                 processed += 1;
             } else {
                 history[processed % HISTORY] = choices;
@@ -478,7 +502,7 @@ impl ViterbiDecoder {
                 if processed == next_prefix {
                     if let Some(prefix) = stable_prefix(&history, processed, emitted, out) {
                         emitted = prefix;
-                        next_prefix += CHUNK;
+                        next_prefix = emitted + HISTORY;
                     } else {
                         // Every earlier emitted bit belongs to all surviving
                         // paths. Preserve costs and copy only the suffix that
@@ -491,10 +515,17 @@ impl ViterbiDecoder {
             }
             if processed % NORMALIZE_EVERY == 0 {
                 // SAFETY: The next-state cost array is fully initialized.
-                let next_costs = unsafe { &mut next.scalar };
-                let minimum = *next_costs.iter().min().unwrap();
-                for cost in next_costs {
-                    *cost -= minimum;
+                // After six steps every state is reachable from the
+                // cheapest predecessor. State zero therefore exceeds the
+                // minimum by at most six worst-case branch costs. Subtract
+                // a common lower bound and leave this much headroom.
+                let zero = unsafe { next.scalar[0] };
+                let minimum = zero.saturating_sub(((CONSTRAINT_LENGTH - 1) * 6 * 255) as u16);
+                // Both halves are at least the minimum, so a word subtract
+                // cannot borrow between lanes. All u32 bit patterns are valid.
+                let pair = u32::from(minimum) * 0x0001_0001;
+                for costs in unsafe { &mut next.packed } {
+                    *costs -= pair;
                 }
             }
             core::mem::swap(&mut old, &mut next);
@@ -508,13 +539,18 @@ impl ViterbiDecoder {
             unsafe { &old.scalar }.iter().enumerate().min_by_key(|(_, value)| *value)?.0
         } else { 0 };
         if long_history {
-            for (offset, &decision) in self.decisions.iter().enumerate().rev() {
-                let step = emitted + offset;
-                if step < size {
-                    out[step] = (state & 1) as u8;
+            self.decisions.extend_from_slice(&history[..buffered]);
+            // Copy in increasing address order for sequential PSRAM reads,
+            // then trace backwards in the same local ring.
+            for chunk in self.decisions.rchunks(HISTORY) {
+                history[..chunk.len()].copy_from_slice(chunk);
+                for i in (0..chunk.len()).rev() {
+                    processed -= 1;
+                    if processed < size {
+                        out[processed] = (state & 1) as u8;
+                    }
+                    state = parent(&history, i, state);
                 }
-                let predecessor = ((decision >> state) & 1) as usize;
-                state = (state >> 1) | (predecessor << (CONSTRAINT_LENGTH - 2));
             }
         } else {
             for step in (emitted..processed).rev() {

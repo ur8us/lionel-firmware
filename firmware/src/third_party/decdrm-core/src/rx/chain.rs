@@ -155,7 +155,10 @@ pub(super) struct SymbolChain {
     /// The most recent windows given to the channel estimator (samples, timing
     /// shift, frame symbol index), replayed through a new carrier layout when the
     /// spectrum occupancy changes so the estimator's delay line is not lost.
-    recent: VecDeque<(Vec<Cplx>, i64, usize)>,
+    recent: VecDeque<(i64, usize)>,
+    // Store cold FFT windows in one bulk allocation. Keeping many small
+    // windows alive exhausts the SRAM needed for the live pilot filters.
+    recent_samples: VecDeque<Cplx>,
     // Demapper state.
     /// Index within its super frame of the frame being demapped (see `demap`).
     frame_id: Option<usize>,
@@ -193,6 +196,7 @@ pub(super) struct SymbolChain {
     sf_synced: bool,
     msc: Option<MscDecoder>,
     msc_iterations: usize,
+    msc_refinement_guard: Option<fn(usize, u32) -> bool>,
     complete_msc_only: bool,
     quantized_msc: bool,
     /// A diversity branch: hand the MSC cells out per multiplex frame instead of
@@ -234,6 +238,7 @@ impl SymbolChain {
             history: super::scatter::ChannelHistory::new(&map),
             cells: Vec::new(),
             recent: VecDeque::new(),
+            recent_samples: VecDeque::new(),
             frame_id: None,
             identity_trusted: true,
             identity_misses: 0,
@@ -255,8 +260,10 @@ impl SymbolChain {
             sf_synced: false,
             msc: None,
             msc_iterations: cfg.msc_iterations,
+            msc_refinement_guard: cfg.msc_refinement_guard,
             complete_msc_only: cfg.complete_msc_only,
-            quantized_msc: cfg.quantized_msc && mode == RobustnessMode::B,
+            quantized_msc: cfg.quantized_msc && (mode == RobustnessMode::B
+                || (mode == RobustnessMode::A && cfg.sample_rate == super::SampleRate::Hz24000)),
             cells_out: cfg.diversity_branch,
             tracking: false,
             timing_tracking: false,
@@ -312,7 +319,7 @@ impl SymbolChain {
             && let Some(map) = CellMap::new(self.map.mode(), fac.channel.occupancy)
         {
             let map = Rc::new(map);
-            self.ofdm = OfdmDemod::at_rate(&map, cfg.sample_rate);
+            self.ofdm.reconfigure(&map, cfg.sample_rate);
             self.frame.reconfigure(&map);
             self.chanest = ChannelEstimator::new(Rc::clone(&map));
             if self.tracking {
@@ -324,8 +331,10 @@ impl SymbolChain {
             // Without this, the old delay line is lost, and with it symbol 0 of the
             // next frame, its FAC and the next SDC block.
             let mut cells = Vec::new();
-            for (samples, shift, symbol) in &self.recent {
-                self.ofdm.demodulate(samples, &mut cells);
+            let n = map.mode().fft_size() / cfg.sample_rate.divisor();
+            let windows = self.recent_samples.make_contiguous().chunks_exact(n);
+            for (samples, (shift, symbol)) in windows.zip(&self.recent) {
+                self.ofdm.demodulate_cells(samples, &mut cells);
                 if let Some(eq) = self.chanest.process(&cells, *symbol, *shift) {
                     self.chanest.recycle(eq);
                 }
@@ -381,6 +390,7 @@ impl SymbolChain {
                 // combiner decodes.
                 self.msc = (!self.cells_out).then(|| {
                     MscDecoder::new(c, self.map.msc_cells_per_frame, self.msc_iterations, metric)
+                        .with_refinement_guard(self.msc_refinement_guard)
                         .complete_only(self.complete_msc_only)
                         .with_quantized_trellis(self.quantized_msc)
                 });
@@ -389,7 +399,7 @@ impl SymbolChain {
     }
 
     pub fn process(
-        &mut self, win: &SymbolWindow, metrics: Option<&mut [crate::fec::BitMetric]>,
+        &mut self, win: SymbolWindow, metrics: Option<&mut [crate::fec::BitMetric]>,
     ) -> ChainOutput {
         let mut out = ChainOutput {
             freq_delta_hz: 0.0,
@@ -400,7 +410,7 @@ impl SymbolChain {
             events: Vec::new(),
         };
         let mut cells = core::mem::take(&mut self.cells);
-        self.ofdm.demodulate(&win.samples, &mut cells);
+        self.ofdm.demodulate_cells(&win.samples, &mut cells);
         let fs = self.frame.process(&cells, win.shift);
         out.sro_estimate = fs.sro_estimate;
         out.alignment_lost = fs.alignment_lost;
@@ -430,6 +440,7 @@ impl SymbolChain {
             self.msc_gap = true;
             self.sf_synced = false;
             self.recent.clear();
+            self.recent_samples.clear();
             self.history.clear();
         }
         let eq = self.chanest.process(&cells, fs.symbol, win.shift);
@@ -452,19 +463,17 @@ impl SymbolChain {
 
     /// Keep the window just given to the channel estimator for a possible replay
     /// (enough for the estimator's warm-up plus its delay line).
-    fn remember(&mut self, win: &SymbolWindow, symbol: usize) {
+    fn remember(&mut self, win: SymbolWindow, symbol: usize) {
         let keep = 2 * self.chanest.delay() + 1;
-        let mut buf = if self.recent.len() >= keep {
-            self.recent
-                .pop_front()
-                .map(|(b, _, _)| b)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        buf.clear();
-        buf.extend_from_slice(&win.samples);
-        self.recent.push_back((buf, win.shift, symbol));
+        let n = win.samples.len();
+        if self.recent.is_empty() {
+            self.recent_samples.reserve_exact(keep * n);
+        } else if self.recent.len() >= keep {
+            self.recent.pop_front();
+            self.recent_samples.drain(..n);
+        }
+        self.recent_samples.extend(&win.samples);
+        self.recent.push_back((win.shift, symbol));
     }
 
     /// Keep the latest cells of each channel for the constellation plots (a frame's
