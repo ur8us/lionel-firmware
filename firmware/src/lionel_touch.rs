@@ -1022,7 +1022,7 @@ impl Tracker {
                         } else if panel.is_dmr_view() && y >= 548 {
                             crate::lionel_portrait::dmr_volume_point(x, y)
                         } else {
-                            crate::lionel_portrait::logical_in_mode(panel.screen, x, y, settings.mode)
+                            crate::lionel_portrait::logical_in_mode(panel, x, y, settings.mode)
                         }
                     });
                 match logical {
@@ -1594,7 +1594,10 @@ mod tests {
     fn new_audio_tap_after_ambiguous_lifts_is_kept_but_nearby_echoes_are_rejected() {
         // Recorded portrait sequence: the last UP was x=423, and an Audio
         // DOWN at x=453 arrived 69,551 us later. A blanket 70 ms guard lost it.
-        for (x, accepted) in [(423, false), (556, false), (453, true)] {
+        // The recorded coordinate now lands on RF/IF. Also exercise the
+        // new Audio row without changing the original trace.
+        for (x, expected) in [(423, Screen::Home), (556, Screen::Home),
+                              (453, Screen::Gain), (515, Screen::Audio)] {
             let mut reader = SingleTouch::default();
             let trace = [
                 (0, report(&[(0, 0, 556, 58), (1, 2, 437, 65)])),
@@ -1615,8 +1618,8 @@ mod tests {
                     tracker.update(&mut panel, e, crate::lionel::Settings::default());
                 }
             }
-            assert_eq!(presses, usize::from(accepted));
-            assert_eq!(panel.screen, if accepted { Screen::Audio } else { Screen::Home });
+            assert_eq!(presses, usize::from(expected != Screen::Home));
+            assert_eq!(panel.screen, expected);
         }
     }
 

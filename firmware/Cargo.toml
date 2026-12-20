@@ -1,4 +1,5 @@
 [package]
+autobins = false
 name = "astra918-firmware"
 version = "0.1.0"
 edition = "2024"
@@ -18,13 +19,6 @@ drm-journaline = ["drm-hf", "decdrm-embedded-core/journaline"]
 usb-drive = ["dep:hadris-io"]
 drm-sd = ["drm-hf", "usb-drive", "dep:hadris-fat", "dep:miniz_oxide"]
 freedv = ["dep:linked_list_allocator"]
-
-[[bin]]
-name = "astra918"
-path = "src/main.rs"
-required-features = ["device"]
-test = false
-bench = false
 
 [[bin]]
 name = "lionel"

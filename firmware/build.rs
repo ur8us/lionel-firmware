@@ -303,54 +303,18 @@ fn main() {
     }
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-        let layout = fs::read_to_string("memory.x").unwrap();
-        let layout = if env::var_os("CARGO_FEATURE_BOARD_LIONEL").is_some() {
-            let ram = "RAM   : ORIGIN = 0x20000000, LENGTH = 512K";
-            assert!(
-                layout.contains("4M - 8K") && layout.contains(ram),
-                "unexpected base memory layout"
-            );
-            let layout = layout
-                .replace("4M - 8K", "16M - 8K")
-                .replace(ram, "RAM   : ORIGIN = 0x20000000, LENGTH = 520K");
-            // In the optional image the DSP configuration call alone can
-            // reserve 24 KiB, before driver frames and nested interrupts.
-            let stack_kib = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some() {
-                32
-            } else if env::var_os("CARGO_FEATURE_DRM_HF").is_none() {
-                // Leave room for high-rate capture interrupts during RF recovery.
-                64
-            } else if env::var_os("CARGO_FEATURE_DRM_HF_AUDIO").is_some() {
-                // FDK AAC runs on core 0 alongside the capture and USB
-                // interrupt handlers. A 48 KiB stack overflowed during AAC.
-                64
-            } else {
-                48
-            };
-            let workspace_minimum = if env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some() {
-                ""
-            } else if env::var_os("CARGO_FEATURE_DRM_HF").is_some() {
-                // The DRM reserve is available to timed decoders when PSRAM
-                // is absent. Leave enough for WSPR and its audio history.
-                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 234K, \"Lionel DRM requires SRAM for timed decoders without PSRAM\");\n"
-            } else {
-                "ASSERT(__decoder_workspace_end - __decoder_workspace_start >= 220192, \"Lionel requires room for the shared LCD frame\");\n"
-            };
-            format!(
-                "{layout}\n\
-                 /* Reserve the DMA ring at the already aligned start of SRAM. */\n\
-                 SECTIONS {{\n\
-                     .capture_dma ORIGIN(RAM) (NOLOAD) : {{ KEEP(*(.capture_dma)); }} > RAM\n\
-                 }} INSERT BEFORE .data;\n\
-                 _stack_end = _stack_start - {stack_kib}K;\n\
-                 __decoder_workspace_start = ALIGN(__euninit, 8);\n\
-                 __decoder_workspace_end = _stack_end;\n\
-                 ASSERT(__decoder_workspace_start <= __decoder_workspace_end, \"Lionel requires {stack_kib} KiB for the core-0 stack\");\n{workspace_minimum}"
-            )
-        } else {
-            layout
-        };
-        fs::write(out.join("memory.x"), layout).unwrap();
+        let basic = env::var_os("CARGO_FEATURE_BASIC_RECEIVER").is_some();
+        let drm = env::var_os("CARGO_FEATURE_DRM_HF").is_some();
+        let audio = env::var_os("CARGO_FEATURE_DRM_HF_AUDIO").is_some();
+        // Keep room for capture and USB interrupts during DSP reconfiguration.
+        // FDK AAC also runs on core 0 and needs the larger stack.
+        let stack_kib = if basic { 32 } else if audio || !drm { 64 } else { 51 };
+        // Without PSRAM, timed decoders borrow the DRM workspace. Leave
+        // enough for WSPR and its audio history, or just the shared LCD frame.
+        let minimum = if basic { 0 } else if drm { 234 * 1024 } else { 220192 };
+        println!("cargo:rustc-link-arg-bin=lionel=--defsym=__lionel_stack_size={}", stack_kib * 1024);
+        println!("cargo:rustc-link-arg-bin=lionel=--defsym=__lionel_workspace_min={minimum}");
+        fs::copy("memory.x", out.join("memory.x")).unwrap();
         println!("cargo:rustc-link-search={}", out.display());
     }
 }

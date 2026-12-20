@@ -355,7 +355,7 @@ pub struct HomeRds {
 
 #[derive(Default)]
 pub struct Panel {
-    pub cw_view: crate::lionel_cw::View,
+    pub cw_view: crate::lionel_cw_ui::Display,
     pub cw_demo_seconds: u8,
     #[cfg(feature = "touch-trace")]
     pub touch_dots: [Option<crate::lionel_touch::Point>; 2],
@@ -918,17 +918,17 @@ impl Panel {
         }
         if self.screen == Screen::More && x >= 470 && y >= 86 && !cfg!(feature = "basic-receiver") {
             let point = Point::new(x.into(), y.into());
-            return more_demo_buttons(false, self.drm_available)
+            return more_demo_buttons(self.drm_available)
                 .find_map(|(key, bounds)| bounds.contains(point).then_some(key));
         }
-        if self.screen == Screen::Decoders && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into())) {
+        if self.screen == Screen::Decoders && more_usb_drive_bounds().contains(Point::new(x.into(), y.into())) {
             return Some(CW_VISUAL_KEY);
         }
-        if self.screen == Screen::DecodersMore && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into())) {
+        if self.screen == Screen::DecodersMore && more_usb_drive_bounds().contains(Point::new(x.into(), y.into())) {
             return Some(DECODERS_EXTRA_KEY);
         }
         if self.screen == Screen::DecodersExtra
-            && more_usb_drive_bounds(false).contains(Point::new(x.into(), y.into()))
+            && more_usb_drive_bounds().contains(Point::new(x.into(), y.into()))
         {
             return Some(DSC_KEY);
         }
@@ -940,7 +940,7 @@ impl Panel {
             }
             if self.screen == Screen::More && USB_DRIVE_SUPPORTED {
                 let point = Point::new(i32::from(x), i32::from(y));
-                return if more_usb_drive_bounds(false).contains(point) { Some(MORE_USB_DRIVE) }
+                return if more_usb_drive_bounds().contains(point) { Some(MORE_USB_DRIVE) }
                     else { MORE_LANDSCAPE_BACK.contains(point).then_some(0) };
             }
             if self.screen==Screen::Frequency {
@@ -2613,16 +2613,12 @@ pub(crate) fn decoder_preset_bounds(portrait: bool, key: u8) -> Option<Rectangle
     })
 }
 
-pub(crate) fn more_usb_drive_bounds(portrait: bool) -> Rectangle {
-    if portrait {
-        Rectangle::new(Point::new(5, 586), Size::new(162, 45))
-    } else {
-        Rectangle::new(Point::new(1, 1), Size::new(126, 84))
-    }
+fn more_usb_drive_bounds() -> Rectangle {
+    Rectangle::new(Point::new(1, 1), Size::new(126, 84))
 }
 
-fn more_demo_buttons(portrait: bool, drm: bool) -> impl Iterator<Item = (u8, Rectangle)> {
-    let (x, y, width, height) = if portrait { (5, 460, 162, 72) } else { (471, 87, 169, 84) };
+fn more_demo_buttons(drm: bool) -> impl Iterator<Item = (u8, Rectangle)> {
+    let (x, y, width, height) = (471, 87, 169, 84);
     let demo_width = if drm { width / 2 } else { width };
     let demo = Rectangle::new(Point::new(x, y), Size::new(demo_width, height));
     let more = Rectangle::new(
@@ -2632,13 +2628,12 @@ fn more_demo_buttons(portrait: bool, drm: bool) -> impl Iterator<Item = (u8, Rec
     core::iter::once((MORE_DEMO_KEY, demo)).chain(drm.then_some((6, more)))
 }
 
-pub(crate) fn draw_more_demo_buttons<D: DrawTarget<Color = Rgb565>>(
+fn draw_more_demo_buttons<D: DrawTarget<Color = Rgb565>>(
     target: &mut D,
     panel: &Panel,
-    portrait: bool,
     style: PrimitiveStyle<Rgb565>,
 ) -> Result<(), D::Error> {
-    for (key, bounds) in more_demo_buttons(portrait, panel.drm_available) {
+    for (key, bounds) in more_demo_buttons(panel.drm_available) {
         let label = if key == MORE_DEMO_KEY { "DEMO" } else { "MORE..." };
         let color = if key == MORE_DEMO_KEY { Rgb565::WHITE } else { NAVIGATION };
         bounds.into_styled(style).draw(target)?;
@@ -3212,7 +3207,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         };
         if let Some(label) = shortcut {
             back.into_styled(button).draw(target)?;
-            let usb = more_usb_drive_bounds(false);
+            let usb = more_usb_drive_bounds();
             usb.into_styled(button).draw(target)?;
             draw_menu_label(target, label, usb, if label == "MORE..." { NAVIGATION } else { Rgb565::WHITE })?;
         } else if screen != Screen::Time {
@@ -3384,7 +3379,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
         }
     }
     if screen == Screen::More && !cfg!(feature = "basic-receiver") {
-        draw_more_demo_buttons(target, panel, false, button)?;
+        draw_more_demo_buttons(target, panel, button)?;
     }
     if screen == Screen::Time {
         let mut label: String<16> = String::new();
@@ -3485,19 +3480,19 @@ impl Panel {
         };
         if self.is_visual_cw() { return Some(crate::lionel_cw_ui::back(false)); }
         if screen == Screen::More && matches!(key, MORE_DEMO_KEY | 6) {
-            return more_demo_buttons(false, self.drm_available)
+            return more_demo_buttons(self.drm_available)
                 .find_map(|(button, bounds)| (button == key).then_some(bounds));
         }
         if screen == Screen::Decoders {
-            if key == CW_VISUAL_KEY { return Some(more_usb_drive_bounds(false)); }
+            if key == CW_VISUAL_KEY { return Some(more_usb_drive_bounds()); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }
         if screen == Screen::DecodersMore {
-            if key == DECODERS_EXTRA_KEY { return Some(more_usb_drive_bounds(false)); }
+            if key == DECODERS_EXTRA_KEY { return Some(more_usb_drive_bounds()); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }
         if screen == Screen::DecodersExtra {
-            if key == DSC_KEY { return Some(more_usb_drive_bounds(false)); }
+            if key == DSC_KEY { return Some(more_usb_drive_bounds()); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }
         if screen.is_spectrum() {
@@ -3511,7 +3506,7 @@ impl Panel {
             return decoder_preset_bounds(false, key);
         }
         if screen == Screen::More && USB_DRIVE_SUPPORTED {
-            if key == MORE_USB_DRIVE { return Some(more_usb_drive_bounds(false)); }
+            if key == MORE_USB_DRIVE { return Some(more_usb_drive_bounds()); }
             if key == 0 { return Some(MORE_LANDSCAPE_BACK); }
         }
         if matches!(screen, Screen::DrmStations | Screen::DrmScan) && key != 0 {

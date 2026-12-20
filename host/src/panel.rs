@@ -430,7 +430,7 @@ fn coordinate(point: Point) -> Result<(u16, u16), std::num::TryFromIntError> {
 fn panel_coordinate(panel: &Panel, point: Point, mode: Mode) -> Option<(u16, u16)> {
     let (x, y) = coordinate(point).ok()?;
     if panel.orientation % 2 == 1 {
-        astra918_firmware::lionel_portrait::logical_in_mode(panel.screen, x, y, mode)
+        astra918_firmware::lionel_portrait::logical_in_mode(panel, x, y, mode)
     } else {
         Some((x, y))
     }

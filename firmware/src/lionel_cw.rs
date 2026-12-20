@@ -11,10 +11,18 @@ type Fft = FftAnalyzer<FFT, { FFT / 2 }>;
 
 const ENV_TAPS: usize = 19;
 const ENV_WINDOW: usize = 64;
+// The four-sample divider and ring index share a wrapping byte.
+const _: () = assert!(ENV_WINDOW.is_power_of_two() && 4 * ENV_WINDOW <= 256);
 const TIMING_RUNS: usize = 24;
+const FAST_COST_PER_RUN: f32 = 0.24;
+const BAYES_COST_PER_RUN: f32 = 0.19;
 // Envelope samples are 1/300 s apart. A fit without both marks and
 // spaces is left to the spectral detector (for example during acquisition).
 const MAX_FAST_DOT: f32 = 8.6;
+// Accommodate compressed spacing. Inter-letter gaps are normally three
+// dits and inter-word gaps seven, with considerable variation by hand.
+const WORD_GAP: f32 = 4.5;
+const INITIAL_DOT: f32 = 7.0;
 const BEAM: usize = 4;
 const PENDING: usize = 8;
 
@@ -114,9 +122,6 @@ struct Run {
 /// Short coherent windows preserve fast dits. Fit the speed to both marks
 /// and spaces, and retain the acquisition runs so they can be decoded too.
 struct FastKeyer {
-    env: [f32; ENV_WINDOW],
-    next_env: usize,
-    ticks: u32,
     threshold: f32,
     on: bool,
     age: u16,
@@ -131,9 +136,6 @@ struct FastKeyer {
 impl Default for FastKeyer {
     fn default() -> Self {
         Self {
-            env: [0.0; ENV_WINDOW],
-            next_env: 0,
-            ticks: 0,
             threshold: f32::INFINITY,
             on: false,
             age: 0,
@@ -150,8 +152,17 @@ impl Default for FastKeyer {
 impl FastKeyer {
     fn fit(&self) -> Option<(f32, f32, usize)> {
         let mut winner = (0.0, f32::INFINITY, 0);
-        for quarter in 18..=144 {
+        // Every term is non-negative. A partial fit that already costs
+        // more than an accepted timing can never improve it.
+        let limit = self.runs.len() as f32 * FAST_COST_PER_RUN;
+        'candidate: for quarter in 18..=144 {
             let dot = 0.25 * quarter as f32;
+            // Acquisition requires a fast winner. Still check slower
+            // hypotheses for aliases, but stop when one wins.
+            if self.dot == 0.0 && dot > MAX_FAST_DOT && winner.1 >= limit {
+                return None;
+            }
+            let bound = winner.1.min(limit);
             let mut cost = 0.0;
             let mut dit = 0;
             let mut dah = 0;
@@ -177,8 +188,14 @@ impl FastKeyer {
                     outliers += usize::from(error > 0.62);
                     cost += 0.75 * error.min(1.0);
                 }
+                if cost >= bound {
+                    continue 'candidate;
+                }
             }
             if dit >= 2 && dah >= 2 && short >= 2 && cost < winner.1 {
+                if self.dot == 0.0 && dot > MAX_FAST_DOT {
+                    return None;
+                }
                 winner = (dot, cost, outliers);
             }
         }
@@ -196,7 +213,7 @@ impl FastKeyer {
                 append(&mut self.text, letter(self.code));
                 self.code = 1;
             }
-            if frames >= self.dot * 5.2 && !self.text.is_empty() && !self.text.ends_with(' ') {
+            if frames >= self.dot * WORD_GAP && !self.text.is_empty() && !self.text.ends_with(' ') {
                 append(&mut self.text, ' ');
             }
         }
@@ -216,7 +233,7 @@ impl FastKeyer {
         }
         self.last_fit = 0;
         if let Some((dot, error, outliers)) = self.fit() {
-            let reliable = error < self.runs.len() as f32 * 0.24 && outliers <= 1;
+            let reliable = error < self.runs.len() as f32 * FAST_COST_PER_RUN && outliers <= 1;
             if self.dot == 0.0 && dot <= MAX_FAST_DOT && reliable {
                 self.dot = dot;
                 let runs = self.runs.clone();
@@ -229,15 +246,9 @@ impl FastKeyer {
         }
     }
 
-    fn push(&mut self, amplitude: f32, minimum: f32) {
-        self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 3 == 0 {
-            self.env[self.next_env] = amplitude;
-            self.next_env = (self.next_env + 1) & (ENV_WINDOW - 1);
-            let mut local = self.env;
-            let peak = local.iter().copied().fold(0.0, f32::max);
-            let (_, floor, _) = local.select_nth_unstable_by(ENV_WINDOW / 4, f32::total_cmp);
-            self.threshold = (0.30 * peak + 0.70 * *floor).max(*floor * 1.5).max(minimum);
+    fn push(&mut self, amplitude: f32, minimum: f32, levels: Option<(f32, f32)>) {
+        if let Some((floor, peak)) = levels {
+            self.threshold = (0.30 * peak + 0.70 * floor).max(floor * 1.5).max(minimum);
         }
         let on = amplitude > self.threshold;
         self.age = self.age.saturating_add(1);
@@ -251,7 +262,7 @@ impl FastKeyer {
             self.on = on;
             self.edge = 0;
         }
-        if self.dot != 0.0 && !self.on && self.age >= (self.dot * 5.2) as u16 {
+        if self.dot != 0.0 && !self.on && self.age >= (self.dot * WORD_GAP) as u16 {
             self.emit(Run {
                 on: false,
                 frames: self.age.min(255) as u8,
@@ -298,9 +309,6 @@ impl MorsePath {
 
 /// Coherent key evidence and a bounded search over Morse marks and spaces.
 struct BayesianKeyer {
-    env: [f32; ENV_WINDOW],
-    next_env: usize,
-    ticks: u32,
     low: f32,
     high: f32,
     evidence: f32,
@@ -319,9 +327,6 @@ struct BayesianKeyer {
 impl Default for BayesianKeyer {
     fn default() -> Self {
         Self {
-            env: [0.0; ENV_WINDOW],
-            next_env: 0,
-            ticks: 0,
             low: 0.0,
             high: 0.0,
             evidence: 0.0,
@@ -350,7 +355,9 @@ impl BayesianKeyer {
         // Fit recent mark+space pairs. Adding their durations cancels both
         // key weighting and the envelope detector's common edge bias.
         let skip = self.runs.len().saturating_sub(TIMING_RUNS);
-        for half in 10..=72 {
+        let limit = self.runs.len().min(TIMING_RUNS) as f32 * BAYES_COST_PER_RUN;
+        'candidate: for half in 10..=72 {
+            let bound = winner.2.min(limit);
             let dot = 0.5 * half as f32;
             let reciprocal = dot.recip();
             let mut cost = 0.0;
@@ -390,6 +397,9 @@ impl BayesianKeyer {
                     compact += usize::from(two < 0.29);
                     normal += usize::from((2.65..5.5).contains(&gap));
                     cost += one.min(two + 0.16).min(letter + 0.08);
+                    if cost >= bound {
+                        continue 'candidate;
+                    }
                 }
             }
             if dit >= 2 && dah >= 2 && short >= 2 && cost < winner.2 {
@@ -587,7 +597,8 @@ impl BayesianKeyer {
         }
         self.last_fit = 0;
         if let Some((dot, bias, error, outliers, compact)) = self.fit() {
-            let reliable = error < self.runs.len().min(TIMING_RUNS) as f32 * 0.19 && outliers <= 1;
+            let reliable = error < self.runs.len().min(TIMING_RUNS) as f32 * BAYES_COST_PER_RUN
+                && outliers <= 1;
             let evidence = if cancelled {
                 reliable
             } else {
@@ -607,15 +618,9 @@ impl BayesianKeyer {
         }
     }
 
-    fn push(&mut self, amplitude: f32, minimum: f32, cancelled: bool) {
-        self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 3 == 0 {
-            self.env[self.next_env] = amplitude;
-            self.next_env = (self.next_env + 1) & (ENV_WINDOW - 1);
-            let mut local = self.env;
-            let peak = local.iter().copied().fold(0.0, f32::max);
-            let (_, floor, _) = local.select_nth_unstable_by(ENV_WINDOW / 4, f32::total_cmp);
-            self.low = (*floor).max(minimum * 0.65);
+    fn push(&mut self, amplitude: f32, minimum: f32, cancelled: bool, levels: Option<(f32, f32)>) {
+        if let Some((floor, peak)) = levels {
+            self.low = floor.max(minimum * 0.65);
             self.high = peak.max(minimum * 2.0);
         }
         // For equal-scale amplitude models, the sign of the log
@@ -667,8 +672,60 @@ pub struct View {
     pub stations: heapless::Vec<Station, LANES>,
 }
 
+// Both timing decoders use the same envelope unless a nearby carrier
+// is being cancelled. Only compute a second percentile while the windows
+// actually contain different samples.
+struct Envelopes {
+    raw: [f32; ENV_WINDOW],
+    clean: [f32; ENV_WINDOW],
+    ticks: u8,
+    different: u8,
+}
+
+impl Default for Envelopes {
+    fn default() -> Self {
+        Self {
+            raw: [0.0; ENV_WINDOW],
+            clean: [0.0; ENV_WINDOW],
+            ticks: 0,
+            different: 0,
+        }
+    }
+}
+
+impl Envelopes {
+    fn levels(mut samples: [f32; ENV_WINDOW]) -> (f32, f32) {
+        let peak = samples.iter().copied().fold(0.0, f32::max);
+        let (_, floor, _) = samples.select_nth_unstable_by(ENV_WINDOW / 4, f32::total_cmp);
+        (*floor, peak)
+    }
+
+    fn push(&mut self, raw: f32, clean: f32) -> Option<[(f32, f32); 2]> {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks & 3 != 0 {
+            return None;
+        }
+        let i = (self.ticks as usize / 4) % ENV_WINDOW;
+        self.raw[i] = raw;
+        self.clean[i] = clean;
+        self.different = if raw == clean {
+            self.different.saturating_sub(1)
+        } else {
+            ENV_WINDOW as u8
+        };
+        let raw = Self::levels(self.raw);
+        let clean = if self.different == 0 {
+            raw
+        } else {
+            Self::levels(self.clean)
+        };
+        Some([raw, clean])
+    }
+}
+
 #[derive(Default)]
 struct Track {
+    envelopes: Envelopes,
     bin: usize,
     origin: usize,
     drift: u8,
@@ -687,6 +744,12 @@ struct Track {
     letter_len: usize,
     marks: u8,
     has_dash: bool,
+    noise: f32,
+    above_floor: bool,
+    seen_tone: bool,
+    recent_marks: u8,
+    since_mark: u16,
+    confirmed: bool,
     text: String<96>,
     filter: KeyFilter,
     fast: FastKeyer,
@@ -695,6 +758,32 @@ struct Track {
 }
 
 impl Track {
+    // Evaluate complete marks across FFT frames. A single spike or
+    // continuous carrier cannot qualify a lane. Keep weak elements during
+    // fades once three of the last eight marks support the timing.
+    fn finish_mark(&mut self) {
+        let duration = self.age as f32 / self.dot;
+        let plausible =
+            self.above_floor && ((duration - 1.0).abs() < 0.58 || (duration - 3.0).abs() < 1.2);
+        if plausible {
+            if !self.seen_tone {
+                // Acquisition may have followed several weak noise peaks.
+                // Discard those before interpreting the first clear mark.
+                self.text.clear();
+                self.code = 1;
+                self.letter_len = 0;
+                self.dot = INITIAL_DOT;
+                self.marks = 0;
+                self.has_dash = false;
+            }
+            self.since_mark = 0;
+        }
+        self.seen_tone |= self.above_floor;
+        self.above_floor = false;
+        self.recent_marks = (self.recent_marks << 1) | u8::from(plausible);
+        self.confirmed |= self.recent_marks.count_ones() >= 3;
+    }
+
     fn key(&mut self, on: bool) {
         // Confirm both edges for the same number of hops. A brief fade or
         // noise spike leaves the duration of the current Morse element intact.
@@ -705,6 +794,10 @@ impl Track {
         };
         let on = if self.edge_frames >= 2 { on } else { self.on };
         self.age = self.age.saturating_add(1);
+        self.since_mark = self.since_mark.saturating_add(1);
+        if self.on && !on {
+            self.finish_mark();
+        }
         // A timing estimate lets us discard noise bursts well short of a dit.
         let shortest_mark = if self.dot >= 6.0 { 0.62 } else { 0.55 };
         if self.on && !on && self.age >= 3 && self.age as f32 >= self.dot * shortest_mark {
@@ -749,7 +842,7 @@ impl Track {
             self.age = 0;
             self.on = on;
         }
-        if !on && self.code > 1 && self.age as f32 >= self.dot * 1.95 {
+        if !on && self.code > 1 && self.age as f32 >= self.dot * 1.85 {
             let decoded = letter(self.code);
             let decoded = if decoded == '?'
                 && self.code != 76
@@ -764,7 +857,7 @@ impl Track {
             self.letter_len = 0;
         }
         if !on
-            && self.age as f32 > self.dot * 5.2
+            && self.age as f32 > self.dot * WORD_GAP
             && !self.text.is_empty()
             && !self.text.ends_with(' ')
         {
@@ -1071,7 +1164,11 @@ impl Tracker {
             } else {
                 &t.text
             };
-            if t.bin != 0 && (bayes || fast || (t.marks >= 3 && t.has_dash)) && !text.is_empty() {
+            if t.bin != 0
+                && t.confirmed
+                && (bayes || fast || (t.marks >= 3 && t.has_dash))
+                && !text.is_empty()
+            {
                 let _ = v.stations.push(Station {
                     hz: libm::roundf(t.hz) as u16,
                     text: text.clone(),
@@ -1231,14 +1328,21 @@ impl Tracker {
             for chunk in samples.chunks_exact(HOP / 2) {
                 let phase = t.filter.phase;
                 let wanted = t.filter.push(chunk, step);
+                let raw = magnitude(wanted);
                 let envelope = if let Some((_, _, _, hz, peak)) = interfering {
                     t.interference
                         .push(chunk, wanted, phase, step, phase_step(hz, pitch), peak)
                 } else {
-                    magnitude(wanted)
+                    raw
                 };
-                t.fast.push(magnitude(wanted), minimum);
-                t.bayes.push(envelope, minimum, interfering.is_some());
+                let levels = t.envelopes.push(raw, envelope);
+                t.fast.push(raw, minimum, levels.map(|v| v[0]));
+                t.bayes.push(
+                    envelope,
+                    minimum,
+                    interfering.is_some(),
+                    levels.map(|v| v[1]),
+                );
             }
             let close = neighbours
                 .iter()
@@ -1335,6 +1439,13 @@ impl Tracker {
                     t.hz += 0.12 * (frequency(first, j, pitch, power) - t.hz);
                 }
             }
+            // Smooth the band median over about 160 ms. A louder part of
+            // the passband raises the evidence threshold locally, but cap
+            // that correction so a strong neighbour cannot blind the lane.
+            t.noise += 0.04 * (noise - t.noise);
+            let base = t.noise.max(1e-8);
+            let floor = base.max(0.7 * noise_floor[k].min(4.0 * base));
+            t.above_floor |= on && level > 18.0 * floor;
             t.key(on);
             let expired = if t.fast.dot != 0.0 {
                 t.fast.age > if t.fast.on { 400 } else { 1800 }
@@ -1343,7 +1454,16 @@ impl Tracker {
                 (!t.on && t.age > if t.marks < 2 { 75 } else { 900 })
                     || (t.on && t.age > if collecting_fast_marks { 300 } else { 200 })
             };
-            if expired {
+            // Noise can keep toggling the key after a caller leaves.
+            // Allow at least a word space plus a dash for slow stations.
+            // A weak caller near a dominant signal gets an extra second
+            // to survive masking while the stronger station is keyed.
+            let grace = if close && t.carrier_peak * 12.0 < self.band_peak {
+                300.0_f32
+            } else {
+                150.0
+            };
+            if expired || t.since_mark > grace.max(12.0 * t.dot) as u16 {
                 *t = Track::default();
             }
         }
@@ -1391,8 +1511,9 @@ impl Tracker {
                 age: 3,
                 on: true,
                 code: 1,
-                dot: 7.0, // Initial estimate in 80-sample hops (about 26 WPM).
+                dot: INITIAL_DOT, // Initial estimate in 80-sample hops (about 26 WPM).
                 idle_power: noise,
+                noise,
                 ..Track::default()
             };
         }
@@ -1468,6 +1589,60 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn cancellation_keeps_independent_envelope_statistics_until_it_leaves_the_window() {
+        let mut env = Envelopes::default();
+        for n in 1..=4 * (ENV_WINDOW + 1) {
+            let raw = if n == 4 { 25.0 } else { 1.0 };
+            let levels = env.push(raw, 1.0);
+            if n % 4 != 0 {
+                assert!(levels.is_none());
+            } else {
+                let [raw, clean] = levels.unwrap();
+                assert_eq!(raw.1, if n <= 4 * ENV_WINDOW { 25.0 } else { 1.0 });
+                assert_eq!(clean.1, 1.0);
+                assert_eq!(raw.0, clean.0);
+            }
+        }
+    }
+
+    #[test]
+    fn lane_confirmation_follows_noise_without_filtering_real_repeated_e_and_t() {
+        // Peaks can pass spectral acquisition yet be too weak to prove
+        // keying. The same absolute peaks on a quieter band should copy.
+        let mut tracker = Tracker::default();
+        let mut band = Band {
+            serial: 0,
+            first: -34,
+            pitch: 700,
+            power: [0.0; BINS],
+            clean: [0.0; BINS],
+            coherent: [true; BINS],
+            noise: 1.0,
+            floor: [0.0; BINS],
+            samples: [(0, 0); HOP],
+        };
+        let mut send = |noise: f32, expect_noise: bool| {
+            band.noise = noise;
+            for dits in [3, 1, 3, 1, 1, 1, 3, 3, 3] {
+                for n in 0..(dits + 7) * 7 {
+                    band.power[34] = if n < dits * 7 { 14.0 } else { 0.0 };
+                    band.clean = band.power;
+                    band.serial += 1;
+                    if tracker.push(&band) && expect_noise {
+                        assert!(tracker.view().stations.is_empty());
+                    }
+                }
+            }
+            tracker.view()
+        };
+        assert!(send(1.0, true).stations.is_empty());
+        let view = send(0.1, false);
+        assert_eq!(view.stations.len(), 1);
+        assert!(view.stations[0].text.contains("E E E T T T"), "{view:?}");
+        assert!(send(1.0, false).stations.is_empty());
+    }
+
+    #[test]
     fn spectral_keyer_ignores_bursts_shorter_than_a_dit() {
         let mut track = Track {
             dot: 10.0,
@@ -1488,10 +1663,16 @@ mod tests {
     #[test]
     fn bayesian_keyer_separates_two_dit_letter_gaps() {
         let mut keyer = BayesianKeyer::default();
+        let mut envelopes = Envelopes::default();
         let message = "Q2GIP 6PW45 5JHJC RNY1S";
         let mut hold = |amplitude, dits| {
             for _ in 0..14 * dits {
-                keyer.push(amplitude, 0.02, false);
+                keyer.push(
+                    amplitude,
+                    0.02,
+                    false,
+                    envelopes.push(amplitude, amplitude).map(|v| v[1]),
+                );
             }
         };
         hold(0.0, 7);

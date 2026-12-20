@@ -150,8 +150,8 @@ fn transaction(operation: Operation<'_>, start: bool) -> u32 {
 #[inline(always)]
 fn select(active: bool) {
     pac::QMI.direct_csr().modify(|v| v.set_assert_cs0n(active));
-    // Meet both parts' CS-high separation (>=50 ns) at 150 MHz.
-    unsafe { core::arch::asm!("nop", "nop", "nop", "nop", "nop", "nop", "nop", "nop", options(nomem, nostack, preserves_flags)); }
+    // Even at 288 MHz, 16 cycles keep CS high for at least 50 ns.
+    unsafe { core::arch::asm!(".rept 16", "nop", ".endr", options(nomem, nostack, preserves_flags)); }
 }
 #[inline(always)]
 fn byte(value: u8) -> u8 {

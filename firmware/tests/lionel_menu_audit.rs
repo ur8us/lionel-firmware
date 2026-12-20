@@ -121,7 +121,9 @@ fn fast_two_then_four_in_every_physical_orientation() {
             let (x,y)=match rotation {0=>(x,y),1=>(639-y,x),2=>(639-x,171-y),_=>(y,171-x)};
             Point{x,y}
         };
-        for (digit, time) in [(2, 0), (4, 45_000)] {
+        // A DOWN and a delayed UP alone are rejected as possible hover.
+        // Confirm both real taps with a MOVE scan and the required dwell.
+        for (digit, time, confirmed) in [(2, 0, false), (2, 100_000, true), (4, 155_000, true)] {
             let mut frame = [0; 32];
             let Point {x, y} = raw(digit);
             let [high, low] = (x + 1).to_be_bytes();
@@ -130,10 +132,16 @@ fn fast_two_then_four_in_every_physical_orientation() {
             frame[3] = low;
             frame[5] = y as u8;
             assert!(touch.contacts(Some(&frame), Some(time), time).is_empty());
-            frame[2] |= 0x40;
-            for (_, contact) in touch.contacts(Some(&frame), Some(time + 40_000), time + 40_000) {
+            if confirmed {
+                frame[2] = high | 0x80;
+                assert!(touch.contacts(Some(&frame), Some(time + 25_000), time + 25_000).is_empty());
+            }
+            frame[2] = high | 0x40;
+            let at = time + if confirmed { 50_000 } else { 40_000 };
+            for (_, contact) in touch.contacts(Some(&frame), Some(at), at) {
                 tracker.update(&mut panel, contact, settings);
             }
+            if !confirmed { assert!(panel.entry().is_empty()); }
         }
         assert_eq!(panel.entry(),"24","rotation {}",rotation);
     }

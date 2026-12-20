@@ -13,13 +13,13 @@ import tempfile
 
 
 KEYS = {  # upright landscape and portrait display coordinates
-    "mode": ((55, 137), (82, 310)),
+    "mode": ((55, 137), (82, 322)),
     "back": ((55, 137), (82, 25)),
     "cancel": ((55, 32), (82, 25)),
-    "audio": ((450, 140), (82, 466)),
-    "gain": ((310, 140), (82, 414)),
+    "audio": ((450, 140), (82, 532)),
+    "gain": ((310, 140), (82, 462)),
     "freq": ((185, 42), (82, 85)),
-    "more": ((580, 140), (82, 520)),
+    "more": ((580, 140), (82, 602)),
     "settings": ((210, 40), (82, 90)),
 }
 SCREENS = {"home": 0, "mode": 1, "more": 2, "audio": 18, "freq": 26, "gain": 12, "settings": 19}

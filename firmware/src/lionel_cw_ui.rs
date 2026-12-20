@@ -1,5 +1,5 @@
 //! Frequency-anchored text lanes for the visual Morse decoder.
-use crate::lionel_cw::LANES;
+use crate::lionel_cw::{LANES, Station, View};
 use crate::lionel_ui::{NAVIGATION, Panel, Screen};
 use core::fmt::Write;
 use embedded_graphics::{
@@ -13,15 +13,91 @@ use embedded_graphics::{
     text::Text,
 };
 
+const HOLD_MS: u32 = 4_000;
+// Two FFT bins. A returning caller can drift a little between reports.
+const REPLACE_HZ: u16 = 45;
+
+struct Line {
+    station: Station,
+    held_since: Option<u32>,
+}
+
+/// Keep old text on the display without occupying a decoder track.
+#[derive(Default)]
+pub struct Display {
+    generation: u32,
+    spectrum: [u8; 32],
+    lines: heapless::Vec<Line, LANES>,
+}
+
+impl Display {
+    fn live(&self) -> impl Iterator<Item = &Station> {
+        self.lines
+            .iter()
+            .filter(|l| l.held_since.is_none())
+            .map(|l| &l.station)
+    }
+
+    pub fn update(&mut self, generation: u32, report: Option<View>, now: u32) -> bool {
+        let mut dirty = false;
+        if self.generation != generation {
+            self.generation = generation;
+            self.lines.clear();
+            self.spectrum.fill(0);
+            dirty = true;
+        }
+        let count = self.lines.len();
+        self.lines
+            .retain(|l| l.held_since.is_none_or(|t| now.wrapping_sub(t) < HOLD_MS));
+        dirty |= self.lines.len() != count;
+
+        let Some(view) = report else { return dirty };
+        dirty |= self.spectrum != view.spectrum;
+        self.spectrum = view.spectrum;
+        if self.live().eq(view.stations.iter()) {
+            return dirty;
+        }
+
+        // Rebuild live rows from this report. Never renew a hold just
+        // because another report arrives or the spectrum changes.
+        self.lines.retain_mut(|line| {
+            if view
+                .stations
+                .iter()
+                .any(|s| s.hz.abs_diff(line.station.hz) <= REPLACE_HZ)
+            {
+                return false;
+            }
+            line.held_since.get_or_insert(now);
+            true
+        });
+        while self.lines.len() + view.stations.len() > LANES {
+            let oldest = self
+                .lines
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, l)| now.wrapping_sub(l.held_since.unwrap_or(now)))
+                .unwrap()
+                .0;
+            self.lines.swap_remove(oldest);
+        }
+        for station in view.stations {
+            let _ = self.lines.push(Line {
+                station,
+                held_since: None,
+            });
+        }
+        self.lines.sort_unstable_by_key(|l| l.station.hz);
+        true
+    }
+}
+
 pub(crate) fn back(portrait: bool) -> Rectangle {
     if portrait {
         Rectangle::new(Point::new(4, 600), Size::new(164, 39))
     } else {
         Rectangle::new(Point::new(564, 1), Size::new(73, 42))
     }
-}
-pub(crate) fn entry() -> Rectangle {
-    Rectangle::new(Point::new(5, 548), Size::new(162, 72))
 }
 pub(crate) fn portrait_back_point(x: u16, y: u16) -> Option<(u16, u16)> {
     back(true)
@@ -71,7 +147,8 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     let green = Rgb565::new(18, 60, 24);
     let muted = Rgb565::new(16, 39, 20);
     let small = MonoTextStyle::new(&FONT_6X10, muted);
-    let stations = &panel.cw_view.stations;
+    let stations = &panel.cw_view.lines;
+    let live = panel.cw_view.live().count();
     let n = stations.len();
     let demo = panel.screen == Screen::CwDemo;
     let mut label = heapless::String::<32>::new();
@@ -102,7 +179,7 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     )
     .draw(d)?;
     label.clear();
-    let _ = write!(label, "{} SIGNAL{}", n, if n == 1 { "" } else { "S" });
+    let _ = write!(label, "{} SIGNAL{}", live, if live == 1 { "" } else { "S" });
     Text::new(
         &label,
         if portrait {
@@ -197,11 +274,11 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
     let mut dense = [false; LANES];
     for j in 0..n {
         let i = if portrait { n - 1 - j } else { j };
-        let hz = stations[i].hz;
+        let hz = stations[i].station.hz;
         dense[j] = stations
             .iter()
             .enumerate()
-            .any(|(k, s)| k != i && hz.abs_diff(s.hz) < 300);
+            .any(|(k, s)| k != i && hz.abs_diff(s.station.hz) < 300);
         points[j] = axis(hz.into());
         sizes[j] = if portrait {
             if dense[j] { 24 } else { 34 }
@@ -218,7 +295,10 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
         if portrait { 588 } else { 636 },
     );
     for j in 0..n {
-        let s = &stations[if portrait { n - 1 - j } else { j }];
+        let line = &stations[if portrait { n - 1 - j } else { j }];
+        let s = &line.station;
+        let line_held = line.held_since.is_some();
+        let ink = if line_held { muted } else { green };
         let start = points[j];
         let center = start + sizes[j] / 2;
         let font = if dense[j] {
@@ -234,7 +314,7 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
             Text::new(
                 line,
                 Point::new(x, center + font.character_size.height as i32 / 2 - 1),
-                MonoTextStyle::new(font, green),
+                MonoTextStyle::new(font, ink),
             )
             .draw(d)?;
         } else {
@@ -246,7 +326,14 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
                         start,
                         128 - row as i32 * (font.character_size.height as i32 + 1),
                     ),
-                    MonoTextStyle::new(font, if row == 0 { green } else { Rgb565::WHITE }),
+                    MonoTextStyle::new(
+                        font,
+                        if row == 0 || line_held {
+                            ink
+                        } else {
+                            Rgb565::WHITE
+                        },
+                    ),
                 )
                 .draw(d)?;
             }
@@ -258,6 +345,57 @@ pub(crate) fn draw<D: DrawTarget<Color = Rgb565>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn report(tones: &[u16]) -> Option<View> {
+        let mut v = View::default();
+        for &hz in tones {
+            v.stations
+                .push(Station {
+                    hz,
+                    text: "CQ W1AW".try_into().unwrap(),
+                })
+                .unwrap();
+        }
+        Some(v)
+    }
+
+    #[test]
+    fn text_remains_four_seconds_after_loss_even_across_timer_wrap() {
+        let mut d = Display::default();
+        let start = u32::MAX - 1000;
+        assert!(d.update(1, report(&[700]), start - 160));
+        assert!(d.update(1, report(&[]), start));
+        assert_eq!(d.live().count(), 0);
+        assert!(!d.update(1, report(&[]), start.wrapping_add(3000)));
+        assert!(!d.update(1, None, start.wrapping_add(3999)));
+        assert_eq!(d.lines[0].station.text, "CQ W1AW");
+        assert!(d.update(1, None, start.wrapping_add(4000)));
+        assert!(d.lines.is_empty());
+    }
+
+    #[test]
+    fn live_callers_take_precedence_and_retuning_clears_the_hold() {
+        let mut d = Display::default();
+        d.update(1, report(&[300, 500]), 0);
+        d.update(1, report(&[500]), 160);
+        d.update(1, report(&[]), 320);
+        let mut tones: [u16; LANES] = core::array::from_fn(|i| 700 + 180 * i as u16);
+        d.update(1, report(&tones[1..]), 480);
+        assert_eq!(d.lines.len(), LANES);
+        assert_eq!(d.lines[0].station.hz, 500);
+        assert_eq!(d.lines[0].held_since, Some(320));
+        d.update(1, report(&tones), 640);
+        assert!(d.live().map(|s| s.hz).eq(tones));
+        d.update(1, report(&[]), 800);
+        tones[0] += 15;
+        d.update(1, report(&tones[..1]), 960);
+        assert_eq!(d.lines.len(), LANES);
+        assert_eq!(d.lines[0].station.hz, 715);
+        assert_eq!(d.lines[0].held_since, None);
+        assert_eq!(d.lines[1].held_since, Some(800));
+        assert!(d.update(2, None, 1000));
+        assert!(d.lines.is_empty());
+    }
+
     #[test]
     fn dense_lanes_stay_inside_and_do_not_overlap_at_either_edge() {
         for center in [4, 300, 632] {
@@ -296,7 +434,7 @@ mod navigation {
             };
             p.screen = Screen::Decoders;
             let (x, y) = if portrait {
-                crate::lionel_portrait::logical(Screen::Decoders, 85, 578).unwrap()
+                crate::lionel_portrait::logical(Screen::Decoders, 85, 505).unwrap()
             } else {
                 (55, 40)
             };
@@ -331,7 +469,7 @@ mod navigation {
             let mut panel = Panel::default();
             panel.screen = Screen::More;
             for (landscape, vertical, destination) in [
-                ((510, 130), (40, 500), Screen::Demo),
+                ((510, 130), (40, 518), Screen::Demo),
                 ((200, 42), (86, 100), Screen::CwDemo),
                 ((600, 20), (86, 620), Screen::Demo),
             ] {
@@ -353,7 +491,7 @@ mod navigation {
             panel.screen = Screen::More;
             panel.drm_available = true;
             let (x, y) = if portrait {
-                crate::lionel_portrait::logical(Screen::More, 126, 500).unwrap()
+                crate::lionel_portrait::logical(Screen::More, 126, 598).unwrap()
             } else {
                 (600, 130)
             };

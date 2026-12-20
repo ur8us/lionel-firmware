@@ -2576,13 +2576,10 @@ async fn panel_task(mut display: lcd::Display, device_info: DeviceInfo) {
         }
         DRM_VIEW_ACTIVE.store(desired_decoder.is_some_and(DecoderKind::uses_drm_iq), Ordering::Release);
         #[cfg(not(feature = "basic-receiver"))]
-        if panel.is_visual_cw()
-            && let Some(view) = with_cw_exchange(DECODER_COMMAND.load(Ordering::Acquire),
-                |exchange| exchange.report.take()).flatten()
-            && view != panel.cw_view
-        {
-            panel.cw_view = view;
-            dirty = true;
+        if panel.is_visual_cw() {
+            let generation = DECODER_COMMAND.load(Ordering::Acquire);
+            let report = with_cw_exchange(generation, |exchange| exchange.report.take()).flatten();
+            dirty |= panel.cw_view.update(generation, report, Instant::now().as_millis() as u32);
         }
         #[cfg(not(feature = "basic-receiver"))]
         if panel.screen == Screen::RdsDetails || background_rds {
@@ -4624,17 +4621,18 @@ async fn main(spawner: Spawner) {
     // The linker places the core-0 stack above the decoder workspace.
     embassy_rp::install_core0_stack_guard().expect("core-0 stack guard");
     let mut config = embassy_rp::config::Config::default();
-    let clock_hz = match option_env!("LIONEL_CLOCK_MHZ") {
-        Some("180") => 180_000_000,
-        Some("240") => 240_000_000,
-        Some("252") => 252_000_000,
-        Some("288") => 288_000_000,
-        _ => 150_000_000,
+    const CLOCK_HZ: u32 = match option_env!("LIONEL_CLOCK_MHZ") {
+        None => 288_000_000,
+        Some(mhz) => match mhz.as_bytes() {
+            b"180" => 180_000_000,
+            b"240" => 240_000_000,
+            b"252" => 252_000_000,
+            b"288" => 288_000_000,
+            _ => panic!("Unsupported LIONEL_CLOCK_MHZ"),
+        },
     };
-    if clock_hz != 150_000_000 {
-        config.clocks = embassy_rp::clocks::ClockConfig::system_freq(clock_hz)
-            .expect("Lionel system PLL");
-    }
+    config.clocks = embassy_rp::clocks::ClockConfig::system_freq(CLOCK_HZ)
+        .expect("Lionel system PLL");
     let p = embassy_rp::init(config);
     let amplifier = Output::new(p.PIN_0, Level::Low);
     // AP3032 CTRL is pulled high on the PCB. Disable it immediately, before

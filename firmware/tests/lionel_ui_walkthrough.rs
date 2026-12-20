@@ -69,9 +69,9 @@ fn drm_station_picker_pages_and_retunes_in_every_rotation() {
             assert!(touch.update(panel, Contact::Pressed(point), receiver.applied()).is_none());
             assert!(touch.update(panel, Contact::Lifted(point), receiver.applied()).is_none());
         };
-        let menu = if portrait { (128, 490) } else { (598, 130) };
-        // Demo fills the whole tile until DRM is available.
-        click(&mut panel, &mut receiver, menu);
+        let menu = if portrait { (128, 596) } else { (598, 130) };
+        // Portrait keeps Demo on its own row even when DRM is available.
+        click(&mut panel, &mut receiver, if portrait { (128, 518) } else { menu });
         assert_eq!(panel.screen, Screen::Demo);
         click(&mut panel, &mut receiver, if portrait { (86, 25) } else { (54, 138) });
         assert_eq!(panel.screen, Screen::More);
@@ -346,7 +346,7 @@ fn device_info_opens_and_returns_without_editing_settings() {
             ..Settings::default()
         };
         for ((lx, ly), (px, py), expected) in [
-            ((550, 140), (80, 518), Screen::More),
+            ((550, 140), (80, 602), Screen::More),
             ((200, 40), (80, 95), Screen::Settings),
             ((550, 130), (80, 485), Screen::SettingsMore),
             ((550, 40), (80, 245), Screen::DeviceInfo),

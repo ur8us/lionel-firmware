@@ -33,6 +33,13 @@ class Uf2Validation(unittest.TestCase):
         self.assertNotIn("drm-sd", basic_features)
         self.assertNotIn("freedv", basic_features)
 
+    def test_overclocked_default_and_explicit_builds(self):
+        for env in ({}, {"LIONEL_DRM": "receive"}, {"LIONEL_DRM": "audio"}):
+            self.assertEqual(build_variant(env)[3], "288")
+        self.assertEqual(build_variant({"LIONEL_CLOCK_MHZ": "288"})[0], "lionel-288mhz")
+        with self.assertRaises(ValueError):
+            build_variant({"LIONEL_CLOCK_MHZ": "150"})
+
     def test_full_receiver_always_includes_drm(self):
         with self.assertRaises(ValueError):
             build_variant({"LIONEL_DRM": "off"})

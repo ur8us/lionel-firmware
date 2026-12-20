@@ -123,9 +123,9 @@ def build_variant(environ):
     journaline = environ.get("LIONEL_DRM_JOURNALINE", "0")
     if journaline not in ("0", "1"):
         raise ValueError("LIONEL_DRM_JOURNALINE must be 0 or 1")
-    clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "150")
-    if clock_mhz not in ("150", "180", "240", "252", "288"):
-        raise ValueError("LIONEL_CLOCK_MHZ must be 150, 180, 240, 252 or 288")
+    clock_mhz = environ.get("LIONEL_CLOCK_MHZ", "288")
+    if clock_mhz not in ("180", "240", "252", "288"):
+        raise ValueError("LIONEL_CLOCK_MHZ must be 180, 240, 252 or 288")
     js8_dictionary = bool(environ.get("LIONEL_JS8_SOURCE"))
     basic = (environ.get("LIONEL_BASIC_RECEIVER") == "1"
              and requested_drm in (None, "off") and not js8_dictionary)
@@ -147,7 +147,7 @@ def build_variant(environ):
         directory = f"drm-{drm}-journaline"
     if js8_dictionary:
         directory = (directory or "lionel") + "-js8"
-    if clock_mhz != "150":
+    if "LIONEL_CLOCK_MHZ" in environ:
         directory = f"{directory or 'lionel'}-{clock_mhz}mhz"
     if basic:
         features.append("basic-receiver")

@@ -63,6 +63,7 @@ jobs:
           manifest = json.loads((directory / 'build.json').read_text())
           expected = {'device', 'board-lionel', 'drm-sd', 'freedv'}
           if (set(manifest['features']) != expected or manifest['drm'] != 'receive'
+                  or manifest['system_clock_hz'] != 288_000_000
                   or manifest['drm_journaline'] or manifest['basic_receiver']
                   or manifest['source_revision'] != os.environ['GITHUB_SHA']):
               raise SystemExit('Build does not match the standard firmware configuration')
