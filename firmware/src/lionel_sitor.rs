@@ -171,8 +171,9 @@ impl Decoder {
             self.dry = 0;
         }
         // The midpoint of the transition in the correlation output defines
-        // the timing origin. Only a confident crossing can correct the clock.
-        if power >= 1e-4 && signal.abs() > power * 0.10 {
+        // the timing origin. Use hysteresis and a small phase correction so
+        // a noisy transition cannot pull the sampling point far off centre.
+        if power >= 1e-4 && signal.abs() > power * 0.35 {
             let high = signal > 0.0;
             if Some(high) != self.level {
                 if self.level.is_none() {
@@ -184,7 +185,7 @@ impl Decoder {
                     // in-bit noise edge must never jump past the slice at 80.
                     if self.polarity.is_none() || error.abs() <= BIT_SAMPLES / 4 {
                         self.phase =
-                            (self.phase - (error / 3).clamp(-10, 10)).rem_euclid(BIT_SAMPLES);
+                            (self.phase - (error / 8).clamp(-10, 10)).rem_euclid(BIT_SAMPLES);
                     }
                 }
                 self.level = Some(high);
@@ -214,7 +215,7 @@ impl Decoder {
     fn bit(&mut self, bit: i8) -> bool {
         let Some(inverted) = self.polarity else {
             self.bit_history = (self.bit_history >> 1) | (u64::from(bit > 0) << 41);
-            self.bit_valid = (self.bit_valid >> 1) | (u64::from(bit.abs() >= 20) << 41);
+            self.bit_valid = (self.bit_valid >> 1) | (u64::from(bit.abs() >= 8) << 41);
             let mismatch = self.bit_history ^ PREAMBLE;
             let inverted = mismatch.count_ones() > 21;
             let wrong = if inverted { mismatch ^ MASK } else { mismatch };
