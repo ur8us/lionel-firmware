@@ -40,7 +40,7 @@ impl<'a> Decoder<'a> {
         self.monitor.push(sample)
     }
 
-    pub fn messages(&mut self, slot: u64, active: impl Fn() -> bool) -> heapless::Vec<Message, 16> {
+    pub fn messages(&mut self, slot: u64, mut active: impl FnMut() -> bool) -> heapless::Vec<Message, 16> {
         self.monitor.prepare();
         self.assemblies
             .retain(|entry| (entry.slot + 1) % 5760 == slot);

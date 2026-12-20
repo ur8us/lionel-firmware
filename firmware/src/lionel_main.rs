@@ -821,7 +821,7 @@ impl TimedDecoder<'_> {
     fn collect_messages(
         &mut self,
         slot: u64,
-        active: impl Fn() -> bool,
+        active: impl FnMut() -> bool,
         messages: &mut heapless::Vec<lionel_ft8::Message, MAX_SLOT_MESSAGES>,
     ) {
         messages.clear();
@@ -1601,6 +1601,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         FT8_MAX_REPLAY_US.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
                     }
                 }
+                let mut search_after_block = false;
                 for sample in &block.samples[..usize::from(block.len)] {
                     #[cfg(feature = "drm-hf")]
                     if let Some(search) = &mut extra
@@ -1608,9 +1609,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     {
                         search.push_tail(ft, *sample);
                     }
-                    timed_history.write(timed_head, *sample);
-                    timed_head = (timed_head + 1) % timed_history.len();
-                    timed_len = (timed_len + 1).min(timed_history.len());
+                    timed_history.append(&mut timed_head, &mut timed_len, *sample);
                     if timed_collecting && replay_pending != 0 {
                         replay_pending += 1;
                         continue;
@@ -1667,14 +1666,34 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             timed_result_ready = false;
                             fst_search_slot = timed_slot;
                         } else {
-                            decoder.collect_messages(
-                                timed_slot.unwrap_or(0),
-                                || DECODER_COMMAND.load(Ordering::Acquire) == command,
-                                timed_messages,
-                            );
-                            completed_slot = timed_slot;
+                            search_after_block = true;
                         }
                     }
+                }
+                if search_after_block {
+                    // Finish the current block first so the pre-roll stays in
+                    // sample order. WSPR and JS8 search synchronously and can
+                    // outlast the 256 ms input queue. Drain it between candidates
+                    // while the completed spectrogram is still in use.
+                    decoder.collect_messages(
+                        timed_slot.unwrap_or(0),
+                        || {
+                            while DECODER_COMMAND.load(Ordering::Acquire) == command {
+                                let Ok(next) = DECODER_AUDIO.try_receive() else { return true };
+                                if next.generation != command { return false; }
+                                if !stream.accept(&next) {
+                                    timed_head = 0;
+                                    timed_len = 0;
+                                }
+                                for &sample in &next.samples[..usize::from(next.len)] {
+                                    timed_history.append(&mut timed_head, &mut timed_len, sample);
+                                }
+                            }
+                            false
+                        },
+                        timed_messages,
+                    );
+                    completed_slot = timed_slot;
                 }
             } else if let DecoderSession::Sitor(sitor) = &mut session {
                 if !continuous {

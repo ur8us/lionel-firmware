@@ -71,6 +71,13 @@ impl TimedHistory<'_> {
         }
     }
 
+    #[inline]
+    pub fn append(&mut self, head: &mut usize, retained: &mut usize, sample: i16) {
+        self.write(*head, sample);
+        *head = (*head + 1) % self.len();
+        *retained = (*retained + 1).min(self.len());
+    }
+
     pub fn read(&self, index: usize) -> i16 {
         match self {
             Self::Linear(pcm) => pcm[index],
@@ -637,6 +644,23 @@ mod tests {
         assert_eq!(deep.deadline(edge, edge, 0, true), edge + 11_750_000);
         let small = Ft8SearchWindow::new(2 * TIMED_HISTORY_SAMPLES, true);
         assert_eq!(small.deadline(edge, edge, 0, false), edge + 1_600_000);
+    }
+
+    #[test]
+    fn synchronous_search_preserves_next_slot_preroll_across_block_boundaries() {
+        let mut pcm = [0; TIMED_HISTORY_SAMPLES];
+        let mut history = TimedHistory::Linear(&mut pcm);
+        let (mut head, mut retained) = (0, 0);
+        // The last 17 samples of the capture block precede the 56 blocks
+        // that arrived while WSPR was searching on the receiver.
+        let end = TIMED_HISTORY_SAMPLES + 17 + 56 * BLOCK_SAMPLES;
+        for i in 0..end {
+            history.append(&mut head, &mut retained, i as i16);
+        }
+        assert_eq!(timed_replay_samples(0, retained), (0, TIMED_HISTORY_SAMPLES));
+        for i in 0..retained {
+            assert_eq!(history.read((head + i) % retained), (end - retained + i) as i16);
+        }
     }
 
     #[test]
