@@ -690,6 +690,7 @@ impl Drop for CwCapture {
 
 use astra918_firmware::lionel_decoder::{
     FT8_EXTENDED_HISTORY, FT8_EXTRA_HISTORY, FT8_SRAM_HISTORY, Ft8SearchWindow,
+    ft4_deadline_us, ft4_handover_us,
 };
 
 struct TimedSession<'a> {
@@ -1071,13 +1072,16 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let external_state: Option<&mut [MaybeUninit<u64>]> = None;
     let external_bytes = external_state.as_ref().map_or(0, |state| size_of_val(*state));
     let workspace_bytes = size_of_val(workspace);
-    // Keep the following FT8 slot while core 1 searches the preceding one.
-    // Allocate this buffer only for FT8 and release it on decoder exit.
+    // Only the active mode owns a history ring. FT4 uses linear i16
+    // samples and falls back to one second in the shared SRAM arena.
     #[cfg(feature = "drm-hf")]
-    let mut extended_history = (kind == DecoderKind::Ft8)
-        .then(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTRA_HISTORY / size_of::<u64>())
-            .or_else(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>())))
-        .flatten();
+    let mut extended_history = match kind {
+        DecoderKind::Ft8 => lionel_drm_runtime::allocate_timed_workspace(FT8_EXTRA_HISTORY / size_of::<u64>())
+            .or_else(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>())),
+        DecoderKind::Ft4 => lionel_drm_runtime::allocate_timed_workspace(
+            astra918_firmware::lionel_decoder::FT4_EXTENDED_HISTORY * size_of::<i16>() / size_of::<u64>()),
+        _ => None,
+    };
     #[cfg(feature = "drm-hf")]
     let history = extended_history.as_deref_mut();
     #[cfg(not(feature = "drm-hf"))]
@@ -1147,7 +1151,8 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     search.service(decoder, primary_done);
                     search.drain_into(&mut timed.messages);
                 }
-                let result = if primary_done { core::task::Poll::Ready(None) }
+                let expired = kind == DecoderKind::Ft4 && step_started.as_micros() >= ft_deep_until_us;
+                let result = if primary_done || expired { core::task::Poll::Ready(None) }
                     else { decoder.poll_message_with_depth(step_started.as_micros() < ft_deep_until_us) };
                 if kind == DecoderKind::Ft8 {
                     FT8_MAX_STEP_US.fetch_max(step_started.elapsed().as_micros() as u32, Ordering::Relaxed);
@@ -1398,7 +1403,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     }
                     continue;
                 };
-                if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
+                if matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft4) && let TimedDecoder::Ft(ft) = decoder {
                     let tuning = block.frequency_hz | (u32::from(block.mode == Mode::Lsb) << 31);
                     if ft8_tuning != tuning {
                         #[cfg(feature = "drm-hf")] { extra = None; }
@@ -1502,6 +1507,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                     // deadline and can pad the earliest part of the pre-roll.
                     let grace_us = match kind {
                         DecoderKind::Ft8 => Ft8SearchWindow::new(timed_history.len(), ft_extra_slot).handover_phase_us,
+                        DecoderKind::Ft4 => ft4_handover_us(timed_history.len()),
                         DecoderKind::Ft2 => 1_000_000,
                         _ => 0,
                     };
@@ -1525,13 +1531,16 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         fst_search_slot = None;
                         let was_tracking = timed_slot.is_some();
                         timed_slot = Some(slot);
+                        if kind == DecoderKind::Ft4 && let TimedDecoder::Ft(ft) = decoder {
+                            ft.set_slot_context(slot as u32, ft8_tuning);
+                        }
                         if kind == DecoderKind::Ft8 && let TimedDecoder::Ft(ft) = decoder {
                             ft.set_slot_context(slot as u32, ft8_tuning);
                             ft.set_capture_depth(UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth.uses_deep())));
                         }
                         replay_pending = 0;
                         let (missing, replay) = timed_replay_samples(phase_us, timed_len);
-                        let reset_with_history = was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2)
+                        let reset_with_history = was_tracking && !matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2)
                             && timed_len == TIMED_HISTORY_SAMPLES;
                         capture_nominal_ms = nominal_start_in_capture_ms(kind, phase_us,
                             if reset_with_history { replay } else { missing + replay });
@@ -1549,7 +1558,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                         if timed_collecting {
                             // RTC reads are not aligned to the second. The prior
                             // second covers the possible observation delay.
-                            if matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft2) {
+                            if matches!(kind, DecoderKind::Ft8 | DecoderKind::Ft4 | DecoderKind::Ft2) {
                                 replay_pending = replay;
                             } else {
                                 let oldest = (timed_head + timed_history.len() - replay) % timed_history.len();
@@ -1626,6 +1635,10 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
                             // Bound optional work by the available audio history.
                             ft_deep_until_us = 0;
                             ft_extra_slot = false;
+                            if kind == DecoderKind::Ft4 && let Some((capture_slot, phase_us)) = slot {
+                                ft_deep_until_us = ft4_deadline_us(timed_history.len(), block.capture_read_us,
+                                    phase_us, timed_slot == Some(capture_slot));
+                            }
                             if kind == DecoderKind::Ft8 && UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth.uses_deep()))
                                 && let Some((capture_slot, phase_us)) = slot {
                                 ft_extra_slot = UI_SETTINGS.lock(|s| s.borrow().is_some_and(|s| s.0.ft8_depth == astra918_firmware::lionel::Ft8Depth::Extra));

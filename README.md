@@ -73,6 +73,19 @@ The table is sorted by the PC total column.
 
 ![FT8 decodes vs. processing time](images/ft8-decodes-vs-processing-time.svg)
 
+#### FT4 comparison — 143 slots
+
+| Decoder | Local | Twente | Contest | Synthetic | Total | Mean time | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ft8_lib | 3 | 127 | 7 | 95 | 232 | 10 ms | 18 ms |
+| OnAir-SDR | 2 | 141 | 13 | 107 | 263 | 60 ms | 161 ms |
+| Original Lionel PC | 6 | 161 | 13 | 118 | 298 | 8 ms | 9 ms |
+| Original Lionel RP2350 | 6 | 161 | 13 | 118 | 298 | 313 ms | 331 ms |
+| WSJT-X Deep | 8 | 183 | 16 | 173 | 380 | 152 ms | 1,007 ms |
+| JTDX Deep SWL | 7 | 194 | 16 | 164 | 381 | 723 ms | 1,847 ms |
+| **Improved Lionel PC** | **12** | **205** | **16** | **174** | **407** | 30 ms | 53 ms |
+| **Improved Lionel RP2350** | **12** | **205** | **16** | **174** | **407** | **1,246 ms** | **2,161 ms** |
+
 ### WSPR
 
 Original Lionel Rust receiver (MIT). It implements the WSPR sync vector, deinterleaving, convolutional-code recovery and message unpacking. WSJT-X (GPL-3.0-or-later) provided protocol parameters and the external `wsprsim` test vector. [Receiver and reference-slot test](firmware/src/lionel_wspr.rs)

@@ -469,7 +469,7 @@ static bool ftx_try_ldpc(const ftx_waterfall_t *wf, const float llr[], int itera
     status->ldpc_errors = ft8_layered_decode(llr, iterations, bits, belief);
     if (!status->ldpc_errors && check_message(wf, bits, message, status)) return true;
     if (!osd) return false;
-    status->ldpc_errors = ft8_osd(llr, belief, bits, wf->residual != NULL);
+    status->ldpc_errors = ft8_osd(llr, belief, bits, wf->residual != NULL || (wf->protocol == FTX_PROTOCOL_FT4 && wf->num_bins == 144));
     return !status->ldpc_errors && check_message(wf, bits, message, status);
 }
 
@@ -894,15 +894,29 @@ bool ft8_try_calls(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
 bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
                    const float raw[], ftx_message_t *msg, ftx_decode_status_t *status)
 {
-    if (!h || !h->count || !h->tuning)
-        return false;
+    bool four = wf->protocol == FTX_PROTOCOL_FT4;
+    if (!h || (!four && (!h->count || !h->tuning))) return false;
+    // FT4 scrambles the 77 information bits before CRC and LDPC. Rank
+    // calls in plain text, then restore the channel polarity for the FEC.
+    float plain[77];
+    const float *votes = raw;
+    if (four) {
+        for (int i = 0; i < 77; ++i)
+            plain[i] = (kFT4_XOR_sequence[i/8] & (128 >> (i%8))) ? -raw[i] : raw[i];
+        votes = plain;
+    }
     float scale[2] = {0, 0};
     for (int i = 0; i < 58; ++i)
         scale[i / 29] += fabsf(raw[i]);
     for (int i = 0; i < 2; ++i)
         scale[i] = 1.f / (0.001f + scale[i]);
-    int hz = (2 * c->freq_offset + c->freq_sub) * 25 / 8;
+    int bin = 2 * c->freq_offset + c->freq_sub;
+    int hz = four ? (bin * 125 + 6) / 12 : bin * 25 / 8;
     ft8_prior_t best[FT8_CALL_PRIORS] = {0};
+    if (four) {
+        float cq = call_vote(votes, 4, scale[0]);
+        if (cq > .30f) rank_prior(best, 4, 0, 0, cq);
+    }
     for (unsigned i = 0; i < h->count; ++i) {
         const ft8_exchange_t *e = &h->recent[i];
         unsigned age = (5760 + h->slot - e->slot) % 5760;
@@ -912,8 +926,8 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
         bool near = abs(hz - (int)e->hz) <= 12;
         uint32_t to = age & 1 ? e->from : e->to;
         uint32_t from = age & 1 ? e->to : e->from;
-        float a = call_vote(raw, to, scale[0]);
-        float b = from == 4 ? -1.f : call_vote(raw + 29, from, scale[1]);
+        float a = call_vote(votes, to, scale[0]);
+        float b = from == 4 ? -1.f : call_vote(votes + 29, from, scale[1]);
         float bonus = near && !(age & 1) ? 0.14f : 0.f;
         if (a > -0.02f && b > -0.02f && a + b > (bonus ? 0.22f : 0.42f))
             rank_prior(best, to, from, e->exchange, (a + b) * 0.5f + 0.19f + bonus);
@@ -926,6 +940,7 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
         const ft8_prior_t p = best[k];
         float soft[FTX_LDPC_N];
         memcpy(soft, raw, sizeof(soft));
+        if (four) memcpy(soft, plain, sizeof(plain));
         if (p.to)
             apply_field(soft, 29, p.to);
         if (p.from)
@@ -950,7 +965,13 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
                 else
                     apply_field(soft + 59, 8, 32435 >> 7);
             }
-            if (!ftx_try_ldpc(wf, soft, 10, attempt == 0 && k == 0 && p.rank > 0.55f, msg, status))
+            float encoded[FTX_LDPC_N];
+            if (four) {
+                memcpy(encoded, soft, sizeof(encoded));
+                for (int i = 0; i < 77; ++i)
+                    if (kFT4_XOR_sequence[i/8] & (128 >> (i%8))) encoded[i] = -soft[i];
+            }
+            if (!ftx_try_ldpc(wf, four ? encoded : soft, 10, attempt == 0 && k == 0 && p.rank > 0.55f, msg, status))
                 continue;
             if ((p.to && payload_field(msg->payload, 0, 29) != p.to) ||
                 (p.from && payload_field(msg->payload, 29, 29) != p.from) ||

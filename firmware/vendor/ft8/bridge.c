@@ -40,6 +40,12 @@ typedef struct {
             float weights[NFFT / 2 + 1];
         } other;
         struct {
+            int16_t samples[576];
+            float weights[289];
+            ftx_candidate_t peaks[OTHER_MESSAGES];
+            uint8_t words[OTHER_MESSAGES][FTX_LDPC_N_BYTES];
+        } four;
+        struct {
             int16_t window[NFFT / 2];
             float weights[NFFT / 4 + 1];
             uint16_t pcm_scale[2 * FT8_LATE_BLOCKS];
@@ -112,8 +118,9 @@ size_t lionel_ft8_tail_samples(void)
 size_t lionel_ft_hot_bytes(int mode)
 {
     if (mode == 4) return sizeof(lionel_ft8_t); // Auxiliary FT8 reads 16-bit residual PCM.
-    // One signed byte per 6 kHz sample and one scale per half-symbol.
-    if (mode == 1) return sizeof(lionel_ft8_t) + MAX_BLOCKS * (288 + 4);
+    // One byte per sample and one scale per half-symbol. FT4 retains
+    // the 12 kHz waveform for cancellation. FT2 uses 6 kHz.
+    if (mode == 1) return sizeof(lionel_ft8_t) + MAX_BLOCKS * (576 + 4);
     if (mode == 3) return sizeof(lionel_ft8_t) + FT2_BLOCKS * (144 + 4);
     return sizeof(lionel_ft8_t) + FT8_WATERFALL_BYTES / 4;
 }
@@ -122,6 +129,9 @@ size_t lionel_ftx_other_workspace_bytes(void)
 {
     return sizeof(lionel_ft8_t) + OTHER_WATERFALL_BYTES;
 }
+
+_Static_assert(sizeof(lionel_ft8_t) + MAX_BLOCKS * 580 + OTHER_WATERFALL_BYTES + 24000 <= 234 * 1024,
+               "FT4 no longer fits Lionel without PSRAM");
 
 size_t lionel_ft4_workspace_bytes(void)
 {
@@ -199,6 +209,10 @@ static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t 
     decoder->capture_deep = mode == 0;
     decoder->samples = mode == 0 ? decoder->capture.ft8.window : decoder->capture.other.samples;
     decoder->window = mode == 0 ? decoder->capture.ft8.weights : decoder->capture.other.weights;
+    if (mode == 1) {
+        decoder->samples = decoder->capture.four.samples;
+        decoder->window = decoder->capture.four.weights;
+    }
     decoder->symbol_samples = mode == 3 ? 288 : decoder->ft4 ? 576 : decoder->js8 ? NFFT : NFFT / 2;
     decoder->fft_size = decoder->ft4 ? 2 * decoder->symbol_samples : NFFT;
     size_t fft_bytes = sizeof(decoder->workspace.bytes);
@@ -249,13 +263,15 @@ static void ft8_store_row(lionel_ft8_t *decoder, uint8_t *destination, unsigned 
     uint8_t staged[2 * NBINS];
     uint8_t *row = (decoder->residual_pcm || decoder->pcm_nibbles || decoder->four_audio) ? staged : destination;
     int symbol = decoder->symbol_samples;
-    if (decoder->four_audio) {
-        int8_t *dst = decoder->four_audio + hop * (symbol/4);
+    if (decoder->four_audio && !decoder->deep_pass) {
+        int8_t *dst = decoder->four_audio + hop * (symbol == 576 ? 288 : symbol / 4);
         int peak=1;
         for(int i=0;i<symbol/2;++i){int v=decoder->samples[i];if(v>peak)peak=v;if(-v>peak)peak=-v;}
         decoder->four_scales[hop]=peak;
         int gain=(127<<16)/peak;
-        for (int i=0;i<symbol/4;++i) dst[i]=(((decoder->samples[2*i]+decoder->samples[2*i+1])/2)*gain+32768)>>16;
+        if (symbol == 576) {
+            for (int i = 0; i < 288; ++i) dst[i] = (decoder->samples[i] * gain + 32768) >> 16;
+        } else for (int i=0;i<symbol/4;++i) dst[i]=(((decoder->samples[2*i]+decoder->samples[2*i+1])/2)*gain+32768)>>16;
     }
     float timebuf[NFFT];
     for (int i = 0; i < symbol; i++) {
@@ -398,7 +414,7 @@ int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
     if (decoder->pcm_nibbles) memset(decoder->pcm_nibbles, 0x88, rows * (NBINS / 2));
     if (decoder->four_audio) {
         memset(decoder->four_scales, 0, rows * sizeof(uint16_t));
-        memset(decoder->four_audio, 0, rows * (symbol / 4));
+        memset(decoder->four_audio, 0, rows * (symbol == 576 ? 288 : symbol / 4));
     }
     memset(decoder->samples, 0, decoder->used * sizeof(decoder->samples[0]));
     return 1;
@@ -463,6 +479,10 @@ static bool prepare_slice(lionel_ft8_t *decoder)
         }
         decoder->candidates_count = keep_distinct_peaks(decoder->candidates, kept, ordinary,
                                                         decoder->candidates_count, limit);
+    }
+    if (decoder->symbol_samples == 576 && decoder->four_audio && decoder->wf.num_blocks == MAX_BLOCKS) {
+        decoder->late_candidates = ft4_bands(&decoder->wf, decoder->candidates + decoder->candidates_count, 16);
+        decoder->candidates_count += decoder->late_candidates;
     }
     decoder->deferred_retries = 0;
     decoder->prepared = true;
@@ -548,13 +568,42 @@ static int candidate_start_ms(const lionel_ft8_t *decoder, const ftx_candidate_t
 int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MESSAGE_LENGTH], int *hz,
                     int *snr_db, int *start_ms)
 {
+    bool four = decoder->symbol_samples == 576 && decoder->four_audio;
+    bool extend_four = four && allow_deep;
     allow_deep = allow_deep && decoder->capture_deep;
-    if (decoder->deep_pass && !allow_deep)
+    if (four && decoder->deep_pass && !extend_four) return 0;
+    if (four && decoder->deep_pass && !decoder->prepared) {
+        if (decoder->suppressed < decoder->decoded_count) {
+            int station = decoder->suppressed++;
+            ft4_subtract(decoder->four_audio, decoder->four_scales, decoder->wf.num_blocks,
+                         &decoder->capture.four.peaks[station], decoder->capture.four.words[station], decoder->baseband);
+            return -1;
+        }
+        if (decoder->rebuilt < 2 * decoder->wf.num_blocks) {
+            int h = decoder->rebuilt++;
+            for (int j = 0; j < 2; ++j) {
+                int16_t *dst = decoder->samples + 288 * j;
+                if (h + j == 2 * decoder->wf.num_blocks) {
+                    memset(dst, 0, 288 * sizeof(*dst));
+                    continue;
+                }
+                int scale = decoder->four_scales[h + j];
+                const int8_t *src = decoder->four_audio + 288 * (h + j);
+                for (int k = 0; k < 288; ++k) {
+                    int value = src[k] * scale / 127;
+                    dst[k] = value > INT16_MAX ? INT16_MAX : value;
+                }
+            }
+            ft8_store_row(decoder, decoder->waterfall + 2 * decoder->wf.num_bins * h, h);
+            return -1;
+        }
+    }
+    if (!four && decoder->deep_pass && !allow_deep)
         return 0;
-    // Each pass removes only newly decoded signals. With a separate PCM
+    // Each FT8 pass removes only newly decoded signals. With a separate PCM
     // buffer the residual stays at 16 bits across all passes. The compact
     // fallback reconstructs it from the previous pass before subtraction.
-    if (decoder->deep_pass && !decoder->prepared) {
+    if (!four && decoder->deep_pass && !decoder->prepared) {
         uint8_t *audio = decoder->residual_pcm ? decoder->residual_pcm : decoder->waterfall;
         if (!decoder->residual_pcm && decoder->unpacked < 2 * decoder->wf.num_blocks) {
             for (int i = 0; i < 4 && decoder->unpacked < 2 * decoder->wf.num_blocks; ++i)
@@ -614,9 +663,18 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         }
         ftx_message_t message;
         ftx_decode_status_t status = {0};
-        bool ordinary = retry == RETRY_IDLE && !targeted && ftx_decode_candidate(&decoder->wf, candidate, 20, &message, &status);
-        if (!ordinary && decoder->four_audio && candidate->score >= 7 && decoder->next_candidate <= 24) {
-            ordinary = ft4_fine_decode(&decoder->wf,candidate,decoder->four_audio,decoder->four_scales,decoder->symbol_samples/2,decoder->baseband,&message,&status);
+        bool band = four && decoder->next_candidate > decoder->candidates_count - decoder->late_candidates;
+        if (band && (!extend_four ||
+            !ft4_acquire(candidate, decoder->four_audio, decoder->four_scales, decoder->baseband))) return -1;
+        bool four_assisted = false;
+        // Spend fewer iterations on coarse FT4 peaks. Refined candidates
+        // get a full soft decode with the original samples.
+        bool ordinary = retry == RETRY_IDLE && !targeted &&
+            ftx_decode_candidate(&decoder->wf, candidate, four ? 9 : 20, &message, &status);
+        if (!ordinary && decoder->four_audio && candidate->score >= 7 && (decoder->next_candidate <= (four ? 20 : 24) || band)) {
+            ordinary = ft4_fine_decode(&decoder->wf, candidate, decoder->four_audio, decoder->four_scales,
+                                       four ? 576 : decoder->symbol_samples / 2, decoder->baseband,
+                                       &message, &status, &decoder->calls, &four_assisted);
         }
         bool coherent = false, assisted = false;
         int retry_limit = decoder->deep_pass ? 26 : 32;
@@ -687,20 +745,29 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
             decoder->capture.ft8.peaks[decoder->decoded_count] = *candidate;
             memcpy(decoder->capture.ft8.words[decoder->decoded_count], status.codeword, sizeof(status.codeword));
         }
+        if (four) {
+            if (!ft4_verify(decoder->four_audio, decoder->four_scales, decoder->wf.num_blocks,
+                            candidate, status.codeword, decoder->baseband)) return -1;
+            decoder->capture.four.peaks[decoder->decoded_count] = *candidate;
+            memcpy(decoder->capture.four.words[decoder->decoded_count], status.codeword, sizeof(status.codeword));
+        }
         if (decoder->deep_pass || coherent || assisted)
             ++decoder->deep_messages;
         decoder->decoded[decoder->decoded_count++] = message;
         float spacing = (decoder->ft4 ? 12000.0f : 6000.0f) / decoder->symbol_samples;
         *hz = (int)((candidate->freq_offset + (float)candidate->freq_sub / decoder->wf.freq_osr) * spacing +
                     status.freq + 0.5f - (decoder->wf.residual ? 1.5625f : 0.f));
-        if (assisted) ++decoder->assisted_messages;
-        else if (decoder->capture_deep) ft8_calls_remember(&decoder->calls, &message, *hz, 2 * candidate->time_offset + candidate->time_sub);
+        if (assisted || four_assisted) ++decoder->assisted_messages;
+        else if (decoder->capture_deep || four)
+            ft8_calls_remember(&decoder->calls, &message, *hz, 2 * candidate->time_offset + candidate->time_sub);
         *start_ms = candidate_start_ms(decoder, candidate);
+        if (four) *start_ms += (int)roundf(status.time * 1000);
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
-    if (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && decoder->deep_pass < FT8_RESIDUAL_PASSES &&
-        decoder->decoded_count > decoder->suppressed && decoder->decoded_count < FT8_MESSAGES) {
+    if (((extend_four && decoder->deep_pass < 2) ||
+         (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && decoder->deep_pass < FT8_RESIDUAL_PASSES)) &&
+        decoder->decoded_count > decoder->suppressed && decoder->decoded_count < message_limit) {
         ++decoder->deep_pass;
         decoder->unpacked = decoder->rebuilt = 0;
         decoder->prepared = false;

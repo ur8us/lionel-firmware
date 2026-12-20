@@ -12,6 +12,23 @@ pub const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
 pub const FT8_EXTRA_HISTORY: usize = 16 * TIMED_HISTORY_SAMPLES;
 pub const FT8_SRAM_HISTORY: usize = 54_000;
 
+// Keep the incoming slot, including its pre-roll, while FT4 cancels
+// decoded stations. The SRAM-only ring holds just the pre-roll.
+pub const FT4_EXTENDED_HISTORY: usize = 6 * TIMED_HISTORY_SAMPLES;
+
+pub fn ft4_handover_us(samples: usize) -> u32 {
+    let extra = samples.min(FT4_EXTENDED_HISTORY).saturating_sub(TIMED_HISTORY_SAMPLES);
+    (extra as u64 * 1_000_000 / TIMED_HISTORY_SAMPLES as u64) as u32
+}
+
+pub fn ft4_deadline_us(samples: usize, capture_us: u64, phase_us: u32, same_slot: bool) -> u64 {
+    // All times refer to sample capture, so queueing and replay reduce
+    // the available search time. Reserve 200 ms to drain the last step.
+    let remaining = if same_slot { 7_500_000 } else { 0 };
+    let offset = remaining + i64::from(ft4_handover_us(samples)) - 200_000 - i64::from(phase_us);
+    capture_us.saturating_add_signed(offset)
+}
+
 #[derive(Clone, Copy)]
 pub struct Ft8SearchWindow {
     stop_phase_us: u32,
@@ -629,6 +646,20 @@ mod tests {
     extern crate std;
 
     use super::*;
+    #[test]
+    fn ft4_cutoff_preserves_preroll_with_and_without_psram() {
+        let start = 100_000_000;
+        for (samples, grace) in [(12_000, 0), (72_000, 5_000_000)] {
+            assert_eq!(ft4_handover_us(samples), grace);
+            for (shift, phase) in [(0, 6_224_000), (0, 7_499_000), (7_500_000, 300_000)] {
+                let capture = start + shift + u64::from(phase);
+                assert_eq!(ft4_deadline_us(samples, capture, phase, shift == 0),
+                           start + 7_300_000 + u64::from(grace));
+            }
+        }
+        assert_eq!(ft4_deadline_us(0, 0, 0, false), 0);
+    }
+
     #[test]
     fn ft8_extra_stops_at_the_same_utc_edge_even_if_capture_runs_late() {
         let window = Ft8SearchWindow::new(FT8_EXTRA_HISTORY, true);

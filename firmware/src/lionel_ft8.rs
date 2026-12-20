@@ -891,6 +891,67 @@ mod tests {
     }
 
     #[test]
+    fn ft4_recovers_quiet_audio_before_baseband_quantization() {
+        let wav = include_bytes!("../tests/data/ft4-k1abc.wav");
+        let mut workspace = vec![MaybeUninit::uninit(); Decoder::ft4_workspace_words()];
+        let mut decoder = Decoder::new(&mut workspace, true).unwrap();
+        let mut rng = 733u32;
+        for i in 0..102_000usize {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (rng >> 29) as i16 - 4;
+            let signal = i.checked_sub(12_288)
+                .and_then(|n| wav.get(44 + 2*n..46 + 2*n))
+                .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]) / 3200);
+            if decoder.push(signal + noise) { break; }
+        }
+        let m = decoder.next_message().expect("low-level FT4");
+        assert_eq!(m.text, "CQ K1ABC FN42");
+    }
+
+    #[test]
+    fn ft4_separates_overlapping_stations_and_clears_the_residual() {
+        // Upstream ft8_lib and WSJT-X tones, without the two ramp symbols.
+        let strong = b"0132103311233031311022211311130221023122331233121020312120023303212310121232302300012010023332113303201";
+        let weak = b"0132000033100311223001232122222301023133133212030010203302302123232310023013321010022120010111100133201";
+        let words = Decoder::ft4_workspace_words();
+        assert!(words * 8 + 24_000 <= 234 * 1024);
+        let mut workspace = vec![MaybeUninit::uninit(); words];
+        let mut decoder = Decoder::new(&mut workspace, true).unwrap();
+        let mut phases = [0.0; 2];
+        decoder.set_slot_context(1, 7_047_500);
+        for n in 0..102_000usize {
+            let mut sample = 0.0;
+            for (j, (tones, start, hz, level)) in [
+                (strong, 16_000, 1320.0, 10000.0),
+                (weak, 17_000, 1351.0, 2500.0),
+            ].into_iter().enumerate() {
+                if let Some(tone) = n.checked_sub(start).and_then(|i| tones.get(i / 576)) {
+                    let drift = if j == 1 { (n as f64 - 47_000.0) / 20_000.0 } else { 0.0 };
+                    phases[j] += core::f64::consts::TAU *
+                        ((hz + drift) / 12_000.0 + f64::from(tone - b'0') / 576.0);
+                    sample += level * libm::sin(phases[j]);
+                }
+            }
+            if decoder.push(sample as i16) { break; }
+        }
+        let mut found = [false; 2];
+        while let Some(m) = decoder.next_message() {
+            match m.text.as_str() {
+                "CQ K1ABC FN42" => found[0] = true,
+                "KB0VHA KA1YQC R 539 MA" => found[1] = true,
+                _ => panic!("unexpected FT4 message {:?}", m.text),
+            }
+        }
+        assert_eq!(found, [true; 2]);
+        decoder.reset();
+        decoder.set_slot_context(2, 7_047_500);
+        for _ in 0..102_000 {
+            if decoder.push(0) { break; }
+        }
+        assert!(decoder.next_message().is_none());
+    }
+
+    #[test]
     fn decodes_ft4_roundup_exchange() {
         // WSJT-X genft4 tone sequence for KB0VHA KA1YQC R 539 MA.
         let tones = b"0132000033100311223001232122222301023133133212030010203302302123232310023013321010022120010111100133201";
