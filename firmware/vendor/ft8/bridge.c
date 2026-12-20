@@ -23,6 +23,7 @@
 #define FTX_SYNC_PEAKS 192
 #define DECODE_CANDIDATES 64
 #define FT8_MESSAGES 96
+#define FT4_MESSAGES 64
 #define OTHER_MESSAGES 32
 #define FT8_RESIDUAL_PASSES 3
 #define DEEP_CANDIDATES 40
@@ -42,8 +43,8 @@ typedef struct {
         struct {
             int16_t samples[576];
             float weights[289];
-            ftx_candidate_t peaks[OTHER_MESSAGES];
-            uint8_t words[OTHER_MESSAGES][FTX_LDPC_N_BYTES];
+            ftx_candidate_t peaks[FT4_MESSAGES];
+            uint8_t words[FT4_MESSAGES][FTX_LDPC_N_BYTES];
         } four;
         struct {
             int16_t window[NFFT / 2];
@@ -648,7 +649,8 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
     }
     bool targeted = retry == RETRY_IDLE && allow_deep && !decoder->deep_pass && decoder->next_candidate >= decoder->candidates_count &&
                     decoder->call_index < decoder->calls.count && decoder->call_targets < 20;
-    int message_limit = decoder->wf.protocol == FTX_PROTOCOL_FT8 ? FT8_MESSAGES : OTHER_MESSAGES;
+    int message_limit = decoder->wf.protocol == FTX_PROTOCOL_FT8 ? FT8_MESSAGES :
+                        four ? FT4_MESSAGES : OTHER_MESSAGES;
     if ((retry != RETRY_IDLE || targeted || decoder->next_candidate < decoder->candidates_count) && decoder->decoded_count < message_limit) {
         ftx_candidate_t *candidate;
         if (retry != RETRY_IDLE) {
@@ -671,7 +673,10 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         // get a full soft decode with the original samples.
         bool ordinary = retry == RETRY_IDLE && !targeted &&
             ftx_decode_candidate(&decoder->wf, candidate, four ? 9 : 20, &message, &status);
-        if (!ordinary && decoder->four_audio && candidate->score >= 7 && (decoder->next_candidate <= (four ? 20 : 24) || band)) {
+        // On crowded FT4 slots, real signals extend further down the ranked
+        // sync peaks. Expand only after several verified decodes.
+        int fine_limit = four ? (decoder->decoded_count >= 6 ? 40 : 20) : 24;
+        if (!ordinary && decoder->four_audio && candidate->score >= 7 && (decoder->next_candidate <= fine_limit || band)) {
             ordinary = ft4_fine_decode(&decoder->wf, candidate, decoder->four_audio, decoder->four_scales,
                                        four ? 576 : decoder->symbol_samples / 2, decoder->baseband,
                                        &message, &status, &decoder->calls, &four_assisted);
@@ -765,7 +770,10 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         *snr_db = estimate_snr(&decoder->wf, candidate, spacing);
         return 1;
     }
-    if (((extend_four && decoder->deep_pass < 2) ||
+    // A third cancellation pass can expose more overlapping FT4 stations.
+    // Keep the normal two passes for sparse slots and respect allow_deep.
+    unsigned four_passes = decoder->decoded_count >= 8 ? 3 : 2;
+    if (((extend_four && decoder->deep_pass < four_passes) ||
          (allow_deep && decoder->wf.protocol == FTX_PROTOCOL_FT8 && decoder->deep_pass < FT8_RESIDUAL_PASSES)) &&
         decoder->decoded_count > decoder->suppressed && decoder->decoded_count < message_limit) {
         ++decoder->deep_pass;
