@@ -28,12 +28,29 @@ fn drm_saved_badge_draws_in_both_layouts_and_clears_on_new_reception() {
     for rotation in 0..4 {
         panel.orientation = rotation;
         frame.set_orientation(rotation);
+        panel.drm.offset_hz = None;
         panel.drm_sd_saved = false;
         draw(&mut frame, &panel, &receiver.applied()).unwrap();
         let hidden = frame.pixels().to_vec();
         panel.drm_sd_saved = true;
         draw(&mut frame, &panel, &receiver.applied()).unwrap();
         assert_ne!(frame.pixels().as_slice(), hidden.as_slice());
+        let saved = frame.pixels().to_vec();
+        panel.drm.offset_hz = Some(-10_123);
+        draw(&mut frame, &panel, &receiver.applied()).unwrap();
+        let both = frame.pixels().to_vec();
+        assert_ne!(both, saved);
+        panel.drm_sd_saved = false;
+        draw(&mut frame, &panel, &receiver.applied()).unwrap();
+        for (i, &byte) in frame.pixels().iter().enumerate() {
+            if hidden[i] != saved[i] {
+                assert_eq!(both[i], saved[i]);
+                assert_eq!(byte, hidden[i]);
+            } else {
+                assert_eq!(byte, both[i]);
+            }
+        }
+        panel.drm_sd_saved = true;
     }
 
     tap(&mut panel, &mut receiver, 60, 140);
@@ -41,6 +58,7 @@ fn drm_saved_badge_draws_in_both_layouts_and_clears_on_new_reception() {
     tap(&mut panel, &mut receiver, 350, 130);
     assert_eq!(panel.screen, Screen::Drm);
     assert!(!panel.drm_sd_saved);
+    assert_eq!(panel.drm.offset_hz, None);
 }
 
 #[test]

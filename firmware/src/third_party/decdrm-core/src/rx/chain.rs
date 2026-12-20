@@ -39,6 +39,25 @@ pub struct SdcBlock {
     pub crc_ok: bool,
 }
 
+impl SdcBlock {
+    pub(super) fn from_bits(bits: &[u8]) -> Self {
+        let l = bits.len();
+        let data_bytes = l.saturating_sub(20) / 8;
+        let mut r = crate::bits::BitReader::from_bits(bits);
+        let afs_index = r.read(4) as u8;
+        let data: Vec<u8> = (0..data_bytes).map(|_| r.read_byte()).collect();
+        let rx_crc = r.read(16);
+        let mut crc = Crc::crc16();
+        crc.add_byte(afs_index);
+        crc.add_bytes(&data);
+        SdcBlock {
+            afs_index,
+            data,
+            crc_ok: crc.value() == rx_crc,
+        }
+    }
+}
+
 /// One decoded multiplex frame: the MSC bit stream of 400 ms, ready for
 /// demultiplexing with the SDC multiplex description.
 #[derive(Debug, Clone)]
@@ -757,20 +776,7 @@ impl SymbolChain {
     fn decode_sdc(&mut self) -> SdcBlock {
         let mut bits = Vec::new();
         self.sdc_dec.decode(&self.sdc_cells, &mut bits);
-        let l = bits.len();
-        let data_bytes = l.saturating_sub(20) / 8;
-        let mut r = crate::bits::BitReader::from_bits(&bits);
-        let afs_index = r.read(4) as u8;
-        let data: Vec<u8> = (0..data_bytes).map(|_| r.read_byte()).collect();
-        let rx_crc = r.read(16);
-        let mut crc = Crc::crc16();
-        crc.add_byte(afs_index);
-        crc.add_bytes(&data);
-        SdcBlock {
-            afs_index,
-            data,
-            crc_ok: crc.value() == rx_crc,
-        }
+        SdcBlock::from_bits(&bits)
     }
 
     fn decode_msc(

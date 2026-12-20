@@ -340,6 +340,12 @@ fn equalize_sample(raw: Cplx, carrier: i32, first_gain: i32, channel: &[Cplx], t
 }
 
 impl FrameDecoder {
+    /// The prefix resolves only a fraction of a carrier. The frame pilots
+    /// locate the whole-carrier shift in the corrected FFT.
+    pub fn frequency_offset_hz(&self, fractional_hz: f32) -> i32 {
+        libm::roundf(self.offset as f32 * (super::OUTPUT_RATE / N as f32) + fractional_hz) as i32
+    }
+
     pub fn for_metadata() -> Self {
         Self::new(false)
     }
@@ -658,13 +664,16 @@ mod tests {
     #[test]
     fn frame_pilots_survive_a_small_timing_error_in_both_directions() {
         let decoder = FrameDecoder::for_metadata();
-        for (delay, offset) in [(-2, -3), (2, 4), (0, 0)] {
+        for (delay, offset, expected_hz) in [(-2, -3, -1260), (2, 4, 1851), (0, 0, 73)] {
             let mut bins = [Cplx::new(0.0, 0.0); N];
             for &(carrier, phase) in &TIME {
                 let rotation = delay * carrier * 1024 / N as i32;
                 bins[(carrier + offset).rem_euclid(N as i32) as usize] = phasor(phase + rotation);
             }
             assert_eq!(decoder.sync(&bins), Some(offset));
+            let mut receiver = FrameDecoder::for_metadata();
+            receiver.prepare_symbol(&bins);
+            assert_eq!(receiver.frequency_offset_hz(73.0), expected_hz);
         }
         assert_eq!(decoder.sync(&[Cplx::new(0.0, 0.0); N]), None);
     }

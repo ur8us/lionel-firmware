@@ -145,6 +145,8 @@ pub struct Status {
     pub mode: char,
     pub bandwidth_hz: u32,
     pub carriers: Option<u16>,
+    /// Received DRM reference frequency minus the dial frequency, in Hz.
+    pub offset_hz: Option<i32>,
     pub snr_db: Option<i16>,
     pub mer_db: Option<i16>,
     pub digital: DigitalStream,
@@ -206,6 +208,14 @@ pub mod receiver {
         first_half: Option<LogicalFrame>,
     }
 
+    // Keep averaged signalling separate from live MSC, the SD archive and
+    // UTC autoset. Only direct reception may configure the audio decoder.
+    struct WeakReception {
+        sync: decdrm_embedded_core::rx::weak_a::WeakA,
+        info: Services,
+        age: usize,
+    }
+
     pub struct Decoder {
         rx: Receiver,
         config: Option<MscConfig>,
@@ -213,6 +223,8 @@ pub mod receiver {
         metadata_only: bool,
         allow_refinement: bool,
         wide_hf: bool,
+        searching: usize,
+        weak: Option<alloc::boxed::Box<WeakReception>>,
     }
 
     impl Default for Decoder {
@@ -260,6 +272,8 @@ pub mod receiver {
                 metadata_only: false,
                 allow_refinement: true,
                 wide_hf: false,
+                searching: 0,
+                weak: None,
             }
         }
     }
@@ -771,6 +785,10 @@ pub mod receiver {
             mut audio: impl FnMut(u8, &AudioParams, &[u8], Option<u8>),
         ) {
             use decdrm_embedded_core::params::RobustnessMode;
+            if self.weak.as_ref().is_some_and(|weak| weak.sync.tracking()) {
+                self.track_weak_a(input);
+                return;
+            }
             let iterations = if self.allow_refinement && !self.metadata_only {
                 let mode = self.rx.status().mode;
                 let mapping = self.services.ensemble.channel().map(|channel| channel.msc_mode);
@@ -800,9 +818,84 @@ pub mod receiver {
                     self.rx.set_msc_config(config);
                 }
             }
+            if self.wide_hf {
+                self.track_weak_a(input);
+            }
+        }
+
+        fn track_weak_a(&mut self, input: &[f32]) {
+            const RATE: usize = 24_000;
+            if self.rx.status().state == RxState::Locked || self.services.digital.sdc != 0 {
+                self.searching = 0;
+                self.weak = None;
+                return;
+            }
+            self.searching = self.searching.saturating_add(input.len() / 2);
+            if self.searching < RATE * 2 {
+                return;
+            }
+            let weak = self.weak.get_or_insert_with(|| {
+                alloc::boxed::Box::new(WeakReception {
+                    sync: decdrm_embedded_core::rx::weak_a::WeakA::new(),
+                    info: Services::default(),
+                    age: 0,
+                })
+            });
+            let tracking = weak.sync.tracking();
+            let report = weak.sync.push(input);
+            if !tracking && weak.sync.tracking() {
+                // Restart the audio path at a clean boundary after any time
+                // spent exclusively combining control channels.
+                self.rx.restart();
+                self.services.reset();
+                self.config = None;
+                self.rx.set_msc_config(None);
+            }
+            if weak.sync.direct_fac() || (tracking && !weak.sync.tracking()) {
+                self.weak = None;
+                self.searching = 0;
+                return;
+            }
+            weak.info.select(self.services.requested_service);
+            weak.age += input.len() / 2;
+            if weak.age > RATE * 48 {
+                weak.info.reset();
+                weak.age = 0;
+            }
+            if let Some(report) = report {
+                if report.new_fac {
+                    for fac in &report.fac {
+                        weak.info.update_fac(fac);
+                    }
+                }
+                if let Some(block) = report.sdc {
+                    weak.info.update_sdc(&block.data);
+                }
+                weak.age = 0;
+            }
+        }
+
+        fn dial_offset_hz(&self, dc_hz: f32) -> i32 {
+            // wide_hf_settings tunes above the dial to capture asymmetric occupancies.
+            let shift = if self.wide_hf { super::WIDE_HF_OFFSET_HZ } else { 0 };
+            libm::roundf(dc_hz + shift as f32) as i32
         }
 
         pub fn status(&self, audio: bool) -> Status {
+            if let Some(weak) = &self.weak && weak.info.digital.fac != 0 {
+                use decdrm_embedded_core::params::{ChannelLayout, RobustnessMode, SpectrumOccupancy};
+                let occupancy = SpectrumOccupancy::SO_4;
+                return weak.info.status(Status {
+                    lock: Lock::Tracking,
+                    mode: 'A',
+                    offset_hz: Some(self.dial_offset_hz(weak.sync.dc_frequency_hz())),
+                    bandwidth_hz: (occupancy.bandwidth_khz() * 1000.0) as u32,
+                    carriers: ChannelLayout::new(RobustnessMode::A, occupancy)
+                        .map(ChannelLayout::active_carriers),
+                    audio_backend: cfg!(feature = "drm-hf-audio"),
+                    ..Status::default()
+                });
+            }
             let status = self.rx.status();
             self.services.status(Status {
                 lock: match status.state {
@@ -821,6 +914,9 @@ pub mod receiver {
                     .filter(|_| status.fac_ok != 0)
                     .and_then(|(mode, occupancy)| decdrm_embedded_core::params::ChannelLayout::new(mode, occupancy))
                     .map(decdrm_embedded_core::params::ChannelLayout::active_carriers),
+                offset_hz: status.dc_frequency_hz
+                    .filter(|hz| status.state != RxState::Acquisition && hz.is_finite())
+                    .map(|hz| self.dial_offset_hz(hz)),
                 snr_db: (status.state == RxState::Locked)
                     .then_some(status.snr_db).flatten().map(|db| libm::roundf(db) as i16),
                 mer_db: status.mer_db.map(|v| v as i16),
@@ -919,6 +1015,9 @@ pub mod receiver {
                 mode: 'E',
                 bandwidth_hz: 100_000,
                 carriers: self.services.stage().0.then_some(crate::lionel_drm_mode_e::CARRIER_COUNT),
+                offset_hz: self.frontend.timing()
+                    .filter(|_| self.services.stage().0)
+                    .map(|timing| self.decoder.frequency_offset_hz(timing.offset_hz)),
                 ..Status::default()
             })
         }
@@ -1015,6 +1114,87 @@ pub mod receiver {
             assert!(!hf_refinement_allowed(975, 5, 0));
             assert!(hf_refinement_allowed(974, 5, 0));
             assert!(!hf_refinement_allowed(1275, 1, 0));
+        }
+
+        fn exercise_weak_a(fixed_identity: Option<u8>) -> bool {
+            use decdrm_embedded_core::{
+                params::{RobustnessMode, SpectrumOccupancy},
+                tx::{Transmitter, TxConfig},
+            };
+            let config = TxConfig {
+                mode: RobustnessMode::A,
+                occupancy: SpectrumOccupancy::SO_4,
+                ..TxConfig::default()
+            };
+            let mut tx = Transmitter::new(config).unwrap();
+            tx.set_fixed_fac_identity(fixed_identity);
+            let bits = vec![0; tx.msc_capacity().total_bits()];
+            let fac = test_fac(config);
+            let mut decoder = Decoder::for_wide_hf();
+            let mut seed = 42u32;
+            let mut noise = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) / i32::MAX as f32
+            };
+            let mut combined = false;
+            let frames = if fixed_identity.is_some() { 80 } else { 96 };
+            for frame in 0..frames {
+                let wave = tx.transmit_frame(&fac, &bits, None).unwrap();
+                // Mix to the wide tuner's reference bin, then add independent
+                // noise to I and Q. Restore the strong signal after 32 seconds.
+                let energy = wave.iter().map(|x| x.norm_sqr()).sum::<f32>();
+                let rms = libm::sqrtf(energy / wave.len() as f32);
+                let amplitude = if frame < 80 { 1.65 * rms } else { 0. };
+                let mut samples = Vec::new();
+                for (i, v) in wave.iter().step_by(2).enumerate() {
+                    let phase = -core::f32::consts::TAU * (i % 24) as f32 * 5. / 24.;
+                    let x = *v * decdrm_embedded_core::Cplx::from_polar(1., phase);
+                    samples.extend([x.re + amplitude * noise(), x.im + amplitude * noise()]);
+                }
+                for block in samples.chunks(256) {
+                    decoder.push(block, |_, _, _, _| {});
+                }
+                if let Some(weak) = &decoder.weak && weak.info.digital.sdc != 0 {
+                    let status = decoder.status(false);
+                    assert_eq!(status.lock, Lock::Tracking);
+                    assert!(status.offset_hz.unwrap().abs() <= 3);
+                    assert_eq!(status.digital.msc, 0);
+                    assert_eq!(status.services[0].service_id, Some(fac.service.service_id));
+                    assert_eq!(decoder.services.digital.sdc, 0);
+                    combined = true;
+                }
+            }
+            if fixed_identity.is_none() {
+                assert!(decoder.weak.is_none());
+                assert_eq!(decoder.status(false).lock, Lock::Locked);
+                assert!(decoder.status(false).offset_hz.unwrap().abs() <= 3);
+                assert!(decoder.services.digital.sdc > 0);
+            } else {
+                assert_eq!(decoder.status(false).digital.fac, 0);
+            }
+            combined
+        }
+
+        #[test]
+        fn weak_a_combines_signalling_then_yields_to_direct_reception() {
+            assert!(exercise_weak_a(None));
+        }
+
+        #[test]
+        fn weak_a_rejects_repeated_frame_zero_with_valid_crcs() {
+            assert!(!exercise_weak_a(Some(0)));
+        }
+
+        #[test]
+        fn reference_offsets_use_the_dial_and_preserve_the_sign_below_one_khz() {
+            use super::super::frequency_offset_label;
+            let wide = Decoder::for_wide_hf();
+            assert_eq!(wide.status(false).offset_hz, None);
+            assert_eq!(frequency_offset_label(wide.dial_offset_hz(-5059.6)), "dF -0.060 kHz");
+            assert_eq!(frequency_offset_label(wide.dial_offset_hz(-5000.0)), "dF 0.000 kHz");
+            let narrow = Decoder::default();
+            assert_eq!(frequency_offset_label(narrow.dial_offset_hz(1.0)), "dF +0.001 kHz");
+            assert_eq!(frequency_offset_label(narrow.dial_offset_hz(-1023.2)), "dF -1.023 kHz");
         }
 
         #[test]
@@ -1287,6 +1467,15 @@ pub(crate) fn draw_playback_volume<D: embedded_graphics::prelude::DrawTarget<Col
     Ok(())
 }
 
+fn frequency_offset_label(hz: i32) -> String<24> {
+    use core::fmt::Write;
+    let mut label = String::new();
+    let sign = if hz < 0 { "-" } else if hz > 0 { "+" } else { "" };
+    let magnitude = hz.unsigned_abs();
+    let _ = write!(label, "dF {sign}{}.{:03} kHz", magnitude / 1000, magnitude % 1000);
+    label
+}
+
 pub fn draw<
     D: embedded_graphics::prelude::DrawTarget<Color = embedded_graphics::pixelcolor::Rgb565>,
 >(
@@ -1339,8 +1528,13 @@ pub fn draw<
         Screen::Drm => {
             let title = panel.active_decoder().map_or("DRM B", |kind| kind.name());
             Text::new(title, Point::new(x, heading_y), accent).draw(target)?;
+            if let Some(hz) = status.offset_hz {
+                let position = if portrait { Point::new(70, 139) } else { Point::new(205, 21) };
+                Text::new(&frequency_offset_label(hz), position, MonoTextStyle::new(&FONT_7X13, ACCENT))
+                    .draw(target)?;
+            }
             if panel.drm_sd_saved {
-                let position = if portrait { Point::new(8, 139) } else { Point::new(285, 21) };
+                let position = if portrait { Point::new(8, 139) } else { Point::new(307, 21) };
                 Text::new("SD SAVED", position, MonoTextStyle::new(&FONT_7X13, ACCENT)).draw(target)?;
             }
             let favorite = favorite_button_bounds(portrait);

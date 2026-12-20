@@ -1669,6 +1669,10 @@ pub fn receive_mode_e(
                 mode: 'E',
                 bandwidth_hz: 100_000,
                 carriers: (lock == Lock::Locked).then_some(CARRIER_COUNT),
+                offset_hz: (lock == Lock::Locked && confidence > 0.0).then(|| {
+                    let centihz = (MODE_E_TIMING.load(Ordering::Relaxed) >> 16) as i16;
+                    decoder.frequency_offset_hz(f32::from(centihz) / 100.0)
+                }),
                 snr_db: (lock == Lock::Locked && confidence > 0.0).then(|| {
                     ModeETiming::snr_for_confidence(confidence)
                 }),

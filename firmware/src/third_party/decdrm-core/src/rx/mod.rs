@@ -34,6 +34,7 @@ mod mscdec;
 pub mod ofdm;
 pub mod scatter;
 pub mod timesync;
+pub mod weak_a;
 
 pub use chain::{CHAN_ROWS, ChainVisuals, MscConfig, MscFrame, SdcBlock};
 pub use chanest::PdsAxis;
