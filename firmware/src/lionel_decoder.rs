@@ -162,6 +162,9 @@ pub enum DecoderKind {
     Dsc12577 = 36,
     Dsc16804 = 37,
     DrmA = 38,
+    Js8Fast = 39,
+    Js8Turbo = 40,
+    Js8Slow = 41,
 }
 
 // The settings journal stores the index in this list. Keep the order stable.
@@ -218,6 +221,9 @@ impl DecoderKind {
             31 => Some(Self::Spectrum),
             32..=37 => Some(DSC_CHANNELS[(code - 32) as usize]),
             38 => Some(Self::DrmA),
+            39 => Some(Self::Js8Fast),
+            40 => Some(Self::Js8Turbo),
+            41 => Some(Self::Js8Slow),
             _ => None,
         }
     }
@@ -250,6 +256,9 @@ impl DecoderKind {
             Self::DrmVhf => "DRM E",
             Self::Sitor => "SITOR-B",
             Self::Js8 => "JS8 NORMAL",
+            Self::Js8Fast => "JS8 FAST",
+            Self::Js8Turbo => "JS8 TURBO",
+            Self::Js8Slow => "JS8 SLOW",
             Self::FreeDv700d => "FREEDV 700D",
             Self::FreeDv1600 => "FREEDV 1600",
             Self::Dmr => "DMR",
@@ -340,6 +349,16 @@ impl DecoderKind {
         }
     }
 
+    pub fn next_js8(self) -> Option<Self> {
+        match self {
+            Self::Js8 => Some(Self::Js8Fast),
+            Self::Js8Fast => Some(Self::Js8Turbo),
+            Self::Js8Turbo => Some(Self::Js8Slow),
+            Self::Js8Slow => Some(Self::Js8),
+            _ => None,
+        }
+    }
+
     pub fn timed_history_words(self) -> usize {
         if self == Self::Ft2 { 2 * TIMED_HISTORY_WORDS } else { TIMED_HISTORY_WORDS }
     }
@@ -359,7 +378,7 @@ impl DecoderKind {
             Self::Ft8 => crate::lionel_ft8::Decoder::workspace_words(),
             Self::Ft2 => crate::lionel_ft8::Decoder::ft2_workspace_words(),
             Self::Ft4 => crate::lionel_ft8::Decoder::ft4_workspace_words(),
-            Self::Js8 => crate::lionel_ft8::Decoder::other_workspace_words(),
+            Self::Js8 | Self::Js8Fast | Self::Js8Turbo | Self::Js8Slow => crate::lionel_ft8::Decoder::other_workspace_words(),
             Self::Wspr => crate::lionel_wspr::Decoder::WORKSPACE_WORDS,
             Self::Fst4w => crate::lionel_fst4w::Decoder::WORKSPACE_WORDS,
             _ => return None,
@@ -377,6 +396,9 @@ impl DecoderKind {
     pub fn slot_period_us(self) -> Option<u64> {
         match self {
             Self::Ft8 | Self::Js8 => Some(15_000_000),
+            Self::Js8Fast => Some(10_000_000),
+            Self::Js8Turbo => Some(6_000_000),
+            Self::Js8Slow => Some(30_000_000),
             Self::Ft4 => Some(7_500_000),
             Self::Ft2 => Some(3_750_000),
             Self::Wspr | Self::Fst4w => Some(120_000_000),
@@ -422,7 +444,9 @@ pub fn nominal_start_in_capture_ms(kind: DecoderKind, phase_us: u32, prefix_samp
     let tx_delay = match kind {
         DecoderKind::Ft4 => 300,
         DecoderKind::Ft2 => 100,
-        DecoderKind::Ft8 | DecoderKind::Js8 => 500,
+        DecoderKind::Ft8 | DecoderKind::Js8 | DecoderKind::Js8Slow => 500,
+        DecoderKind::Js8Fast => 200,
+        DecoderKind::Js8Turbo => 100,
         DecoderKind::Wspr | DecoderKind::Fst4w => 1000,
         _ => unreachable!(),
     };
@@ -619,7 +643,7 @@ impl DecoderResult {
             DecoderKind::DrmVhf => "SEARCHING MODE E",
             DecoderKind::Mt63 => "SEARCHING MT63",
             DecoderKind::Sitor => "SEARCHING SITOR-B",
-            DecoderKind::Js8 => "WAITING FOR UTC SLOT",
+            DecoderKind::Js8 | DecoderKind::Js8Fast | DecoderKind::Js8Turbo | DecoderKind::Js8Slow => "WAITING FOR UTC SLOT",
             DecoderKind::FreeDv700d | DecoderKind::FreeDv1600 => "SEARCHING FREEDV",
             DecoderKind::AudioSpectrum | DecoderKind::Spectrum => "MEASURING",
             DecoderKind::Dmr => "SEARCHING DMR",

@@ -69,7 +69,10 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
 
 
     static const uint8_t js8_pattern[7] = {4, 2, 5, 6, 1, 3, 0};
-    const uint8_t *pattern = wf->protocol == FTX_PROTOCOL_JS8 ? js8_pattern : kFT8_Costas_pattern;
+    // JS8Call B, C and E each use three different synchronization words.
+    static const uint8_t modified[3][7] = {
+        {0, 6, 2, 3, 5, 4, 1}, {1, 5, 0, 2, 3, 6, 4}, {2, 5, 0, 6, 4, 1, 3}
+    };
     // Compute average score over sync symbols (m+k = 0-7, 36-43, 72-79)
     for (int m = 0; m < FT8_NUM_SYNC; ++m)
     {
@@ -94,7 +97,8 @@ static int ft8_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
             // ++num_average;
 
             // Check only the neighbors of the expected symbol frequency- and time-wise
-            int sm = pattern[k]; // Index of the expected bin
+            int sm = wf->protocol == FTX_PROTOCOL_JS8_MODIFIED ? modified[m][k] :
+                 wf->protocol == FTX_PROTOCOL_JS8 ? js8_pattern[k] : kFT8_Costas_pattern[k]; // Index of the expected bin
             if (sm > 0)
             {
                 // look at one frequency bin lower
@@ -283,17 +287,22 @@ bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t h
     int last_offset = wf->protocol == FTX_PROTOCOL_FT4 ? wf->max_blocks - 98 : 20;
     if (wf->protocol == FTX_PROTOCOL_FT8 && wf->max_blocks > FTX_FT8_BLOCKS)
         last_offset += wf->max_blocks - FTX_FT8_BLOCKS;
-    int offsets = last_offset + 10;
+    bool js8 = wf->protocol == FTX_PROTOCOL_JS8 || wf->protocol == FTX_PROTOCOL_JS8_MODIFIED;
+    // JS8 stores only complete 79-symbol frames, including a one second
+    // pre-roll (20 symbols in Turbo). Don't let partials fill the heap.
+    int first_offset = js8 ? 0 : -10;
+    if (js8) last_offset = wf->max_blocks - 78;
+    int offsets = last_offset - first_offset;
     int phase = slice / offsets;
     ftx_candidate_t candidate = {
-        .time_offset = slice % offsets - 10,
+        .time_offset = slice % offsets + first_offset,
         .time_sub = phase / wf->freq_osr,
         .freq_sub = phase % wf->freq_osr,
     };
     int tones = wf->protocol == FTX_PROTOCOL_FT4 ? 4 : 8;
     int (*score)(const ftx_waterfall_t*, const ftx_candidate_t*) = ft8_costas_score;
     if (wf->protocol == FTX_PROTOCOL_FT4) score = ft4_sync_score;
-    if (wf->protocol == FTX_PROTOCOL_JS8) score = ft8_sync_score;
+    if (js8) score = ft8_sync_score;
     enum { TILE = 64 };
     int16_t scores[TILE];
     int end = wf->num_bins - tones + 1;

@@ -47,12 +47,14 @@ pub(crate) fn mt63_labels(settings: &Settings) -> [&'static str; 6] {
 }
 
 pub(crate) const EXTRA_DECODER_LABELS: [&str; 6] = [
-    "SITOR-B", "JS8 NORMAL", if cfg!(feature = "freedv") { "FREEDV" } else { "" },
+    "SITOR-B", "JS8", if cfg!(feature = "freedv") { "FREEDV" } else { "" },
     "dPMR", "FT2", "MT63",
 ];
 
 pub(crate) fn decoder_page_button(kind: crate::lionel_decoder::DecoderKind, page: u8) -> &'static str {
-    if kind == crate::lionel_decoder::DecoderKind::Dmr {
+    if kind.next_js8().is_some() {
+        "SPEED"
+    } else if kind == crate::lionel_decoder::DecoderKind::Dmr {
         if page == 0 { "SLOT 1" } else { "SLOT 2" }
     } else {
         "MORE..."
@@ -1316,6 +1318,9 @@ impl Panel {
                                 | crate::lionel_decoder::DecoderKind::Mt63
                                 | crate::lionel_decoder::DecoderKind::Ft2
                                 | crate::lionel_decoder::DecoderKind::Js8
+                                | crate::lionel_decoder::DecoderKind::Js8Fast
+                                | crate::lionel_decoder::DecoderKind::Js8Turbo
+                                | crate::lionel_decoder::DecoderKind::Js8Slow
                                 | crate::lionel_decoder::DecoderKind::Dpmr
                                 | crate::lionel_decoder::DecoderKind::FreeDv700d
                                 | crate::lionel_decoder::DecoderKind::FreeDv1600
@@ -1550,6 +1555,14 @@ impl Panel {
                     self.decoder_text.clear();
                     let _ = self.decoder_text.push_str("SEARCHING DMR");
                     self.screen = Screen::Decoder;
+                }
+                Screen::Decoder if index == 5 && self.decoder.and_then(|k| k.next_js8()).is_some() => {
+                    self.decoder = self.decoder.and_then(|k| k.next_js8());
+                    self.decoder_page = 0;
+                    self.decoder_page_count = 1;
+                    self.decoder_text.clear();
+                    self.clear_received_messages();
+                    let _ = self.decoder_text.push_str("WAITING FOR UTC SLOT");
                 }
                 Screen::Decoder | Screen::RdsDetails if index == 5 && self.decoder_page_count > 1 => {
                     self.decoder_page = (self.decoder_page + 1) % self.decoder_page_count.max(1);
@@ -3285,7 +3298,7 @@ fn draw_content<D: DrawTarget<Color = Rgb565>>(
                     .draw(target)?;
                 Text::new(label, Point::new(490, 49), text).draw(target)?;
             }
-            if panel.decoder_page_count > 1 {
+            if panel.decoder_page_count > 1 || kind.next_js8().is_some() {
                 Rectangle::new(Point::new(470, 88), Size::new(168, 82))
                     .into_styled(button)
                     .draw(target)?;
@@ -4183,6 +4196,24 @@ mod tests {
         let next=panel.up(10,100,original).unwrap();
         assert_eq!(next.frequency, 7_074_000);
         assert_eq!(panel.screen, Screen::Home);
+    }
+
+    #[test]
+    fn js8_speed_cycles_without_leaving_the_decoder() {
+        use crate::lionel_decoder::DecoderKind::*;
+        for (orientation, x, y) in [(0,550,130), (1,139,86), (2,89,41), (3,500,85)] {
+            let mut panel = Panel { screen: Screen::Decoder, decoder: Some(Js8), orientation, ..Panel::default() };
+            for kind in [Js8Fast, Js8Turbo, Js8Slow, Js8] {
+                use crate::lionel_touch::{Contact, Point as TouchPoint, Tracker};
+                let mut tracker = Tracker::default();
+                tracker.update(&mut panel, Contact::Pressed(TouchPoint { x, y }), Settings::default());
+                tracker.update(&mut panel, Contact::Released, Settings::default());
+                assert_eq!(panel.decoder, Some(kind), "orientation {orientation}");
+                assert_eq!(panel.screen, Screen::Decoder);
+                assert!(!panel.decoder_presets().is_empty());
+                assert_eq!(kind, crate::lionel_decoder::DecoderKind::from_code(kind as u32).unwrap());
+            }
+        }
     }
 
     #[test]

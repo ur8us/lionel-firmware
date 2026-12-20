@@ -726,7 +726,8 @@ impl<'a> TimedSession<'a> {
             match kind {
                 DecoderKind::Wspr => TimedDecoder::Wspr(lionel_wspr::Decoder::new(state)?),
                 DecoderKind::Fst4w => TimedDecoder::Fst4w(lionel_fst4w::Decoder::new(state)?),
-                DecoderKind::Js8 => TimedDecoder::Js8(astra918_firmware::lionel_js8::Decoder::new(state)?),
+                DecoderKind::Js8 | DecoderKind::Js8Fast | DecoderKind::Js8Turbo | DecoderKind::Js8Slow =>
+                    TimedDecoder::Js8(astra918_firmware::lionel_js8::Decoder::with_speed(state, kind)?),
                 DecoderKind::Ft2 => TimedDecoder::Ft(lionel_ft8::Decoder::ft2(state)?),
                 _ => TimedDecoder::Ft(lionel_ft8::Decoder::new(state, kind == DecoderKind::Ft4)?),
             }

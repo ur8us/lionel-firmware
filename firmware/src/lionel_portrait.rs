@@ -600,7 +600,7 @@ pub fn draw<D: DrawTarget<Color = Rgb565>>(
                 Text::new(label, Point::new(12, 590), text).draw(target)?;
                 press_outline(target, panel, 3, Rectangle::new(Point::new(5, 548), Size::new(162, 72)))?;
             }
-            if panel.decoder_page_count > 1 {
+            if panel.decoder_page_count > 1 || kind.next_js8().is_some() {
                 Rectangle::new(Point::new(5, 460), Size::new(162, 72))
                     .into_styled(btn)
                     .draw(target)?;
