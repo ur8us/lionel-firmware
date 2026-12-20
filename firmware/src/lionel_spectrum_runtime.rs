@@ -14,6 +14,9 @@ use embassy_time::{Delay, Duration, Instant, with_timeout};
 pub static PLAN: AtomicU32 = AtomicU32::new(0);
 static WINDOW: Mutex<CriticalSectionRawMutex, Cell<Option<(u32, Window)>>> = Mutex::new(Cell::new(None));
 pub static TUNED: AtomicU32 = AtomicU32::new(0);
+// At 480 ksample/s the shared queue holds only 3.2 ms of I/Q. Wait for
+// this session's FFT and first display window before filling it.
+static RF_READY: AtomicU32 = AtomicU32::new(0);
 pub static HOP: Signal<CriticalSectionRawMutex, (u32, u32, u32)> = Signal::new();
 pub static HOP_RESULT: Signal<CriticalSectionRawMutex, (u32, u32, u32, bool)> = Signal::new();
 pub static ROW: Signal<CriticalSectionRawMutex, (u32, u32, Row)> = Signal::new();
@@ -56,6 +59,9 @@ impl Input {
         }
         if self.settling != 0 {
             self.settling = self.settling.saturating_sub(iq.len());
+            return;
+        }
+        if RF_READY.load(Ordering::Acquire) != generation {
             return;
         }
         const PAIRS: usize = BLOCK_SAMPLES / 2;
@@ -219,11 +225,14 @@ pub fn receive_audio(command: u32) {
 #[inline(never)]
 pub fn receive(command: u32) {
     let mut fft = Analyzer::new();
+    // Blocks left by the preceding decoder cannot belong to this session.
+    while command == DECODER_COMMAND.load(Ordering::Acquire) && DECODER_AUDIO.try_receive().is_ok() {}
     while command == DECODER_COMMAND.load(Ordering::Acquire) {
         let Some((plan, view)) = WINDOW.lock(Cell::get) else {
             cortex_m::asm::wfe();
             continue;
         };
+        RF_READY.store(command, Ordering::Release);
         let mut row = [UNMEASURED; astra918_firmware::lionel_spectrum::COLUMNS];
         for segment in 0..view.hops() {
             if !current(command, plan) {
