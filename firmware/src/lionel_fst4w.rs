@@ -353,7 +353,7 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
             sample.i = mid.i * FIR[63];
             sample.q = mid.q * FIR[63];
             for j in 0..63 {
-                let a = ring[(pos - 127 + j) % 128];
+                let a = ring[(pos + 1 + j) % 128];
                 let b = ring[(pos - 1 - j) % 128];
                 sample.i += (a.i + b.i) * FIR[j];
                 sample.q += (a.q + b.q) * FIR[j];
