@@ -7,7 +7,7 @@ mod fac;
 mod fft;
 mod msc;
 use fft::SymbolFft;
-pub use fac::{FrameDecoder, ModeEFac, ModeESdc};
+pub use fac::{FrameDecoder, ModeEFac, ModeESdc, SDC_CELLS};
 pub use msc::{ModeEMsc, MscMetrics};
 
 const N: usize = 270;

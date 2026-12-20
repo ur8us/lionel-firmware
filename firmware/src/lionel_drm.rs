@@ -280,7 +280,7 @@ pub mod receiver {
         #[cfg(feature = "drm-journaline")]
         journaline: Option<(ApplicationInfo, PacketDemux)>,
         #[cfg(feature = "drm-journaline")]
-        pages: BTreeMap<u16, NmlObject>,
+        pages: BTreeMap<u16, (Vec<u8>, NmlObject)>,
         #[cfg(feature = "drm-sd")]
         archive: Option<alloc::boxed::Box<Archive>>,
     }
@@ -499,19 +499,41 @@ pub mod receiver {
                         && group.with_crc
                         && group.segment.is_none()
                         && group.group_type == group_type::GENERAL_DATA
-                        && let Ok(object) = NmlObject::parse(&group.data, ext)
+                        && let [hi, lo, ..] = group.data.as_slice()
                     {
-                        if self.pages.len() >= 96 && !self.pages.contains_key(&object.object_id) {
-                            if let Some(old) = self
-                                .pages
-                                .keys()
-                                .copied()
-                                .find(|&k| k != 0 && k != self.page)
-                            {
-                                self.pages.remove(&old);
+                        // Compare the entire object. A station can rotate through
+                        // all eight revision numbers between successful receptions.
+                        let id = u16::from_be_bytes([*hi, *lo]);
+                        if !self.pages.get(&id).is_some_and(|(raw, _)| *raw == group.data) {
+                            let Ok(object) = NmlObject::parse(&group.data, ext) else { continue; };
+                            if self.pages.len() >= 96 && !self.pages.contains_key(&id) {
+                                if let Some(old) = self
+                                    .pages
+                                    .keys()
+                                    .copied()
+                                    .find(|&k| k != 0 && k != self.page)
+                                {
+                                    self.pages.remove(&old);
+                                }
+                            }
+    self.pages.insert(id, (group.data, object));
+                        }
+                        // Reuse the same decoded page for the SD writer. Keep
+                        // offering repeats so a busy card can catch up.
+                        #[cfg(feature = "drm-sd")]
+                        if let Some(archive) = self.archive.as_mut().filter(|a| a.ready && a.capture_has_headroom)
+                            && let Some((_, page)) = self.pages.get(&id)
+                        {
+                            let stamp = self.ensemble.time().and_then(Stamp::from_sdc);
+                            for service in self.ensemble.services().filter(|s| s.applications.contains(a)) {
+                                archive.journaline(Source {
+                                    short_id: service.short_id,
+                                    id: service.service_id(),
+                                    label: service.label.as_deref(),
+                                    stamp,
+                                }, page);
                             }
                         }
-                        self.pages.insert(object.object_id, object);
                     }
                 }
             }
@@ -532,6 +554,10 @@ pub mod receiver {
                         stamp,
                     };
                     for app in service.applications.iter().filter(|a| a.packet_mode) {
+                        #[cfg(feature = "drm-journaline")]
+                        if self.journaline.as_ref().is_some_and(|(active, _)| active == app) {
+                            continue;
+                        }
                         if let Some(Some(frame)) = logical.get(usize::from(app.stream_id)) {
                             archive.data(source, app, &frame.data);
                         }
@@ -605,7 +631,7 @@ pub mod receiver {
                 let _ = result.services.push(entry);
             }
             #[cfg(feature = "drm-journaline")]
-            if let Some(page) = self.pages.get(&self.page) {
+            if let Some((_, page)) = self.pages.get(&self.page) {
                 result.journaline_title = StringLabel::from_label(Some(&page.title));
                 match &page.body {
                     NmlBody::Menu(entries) => {

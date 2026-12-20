@@ -20,7 +20,8 @@ use alloc::collections::VecDeque;
 use linked_list_allocator::Heap;
 use decdrm_embedded_core::{Cplx, fec::BitMetric};
 use astra918_firmware::lionel_drm_mode_e::{
-    CARRIER_COUNT, FFT_BINS, Frontend as ModeEFrontend, MAX_INTEGER_OFFSET, Timing as ModeETiming,
+    CARRIER_COUNT, FFT_BINS, FrameDecoder, ModeEFac, SDC_CELLS, Frontend as ModeEFrontend,
+    MAX_INTEGER_OFFSET, Timing as ModeETiming,
     pack_symbol_bin, unpack_symbol_bin,
 };
 
@@ -47,9 +48,8 @@ pub(super) fn workspace_end(kind: Option<crate::DecoderKind>) -> usize {
         let mut storage = HEAP.0.borrow_ref_mut(cs);
         if storage.sram_end == 0 { return end; }
         let extra = if drm && crate::drm_capture() == Some(crate::DecoderKind::DrmVhf) {
-            // Mode E reads the completed cell bank in place in PSRAM. Lend
-            // some of the freed workspace to the audio codec for this session.
-            40 * 1024
+            // Divide Mode E SRAM between the codec and the reusable MSC payload.
+            22 * 1024
         } else {
             0
         };
@@ -120,7 +120,13 @@ unsafe impl GlobalAlloc for PsramHeap {
                 Some(crate::DecoderKind::DrmHf) => layout.size() > 10 * 1024,
                 // Keep the six delay banks and long fallback histories
                 // out of the scratch space for masks and decoded bits.
-                Some(crate::DecoderKind::DrmVhf) => layout.size() > 20 * 1024,
+                Some(crate::DecoderKind::DrmVhf) => {
+                    // SDC runs once per superframe. Keep the more frequently
+                    // used MSC payload and trellis data in receive SRAM.
+                    layout.size() > 20 * 1024
+                        || layout.size() == SDC_CELLS * size_of::<decdrm_embedded_core::fec::qam::EqCell>()
+                        || layout.size() == SDC_CELLS * 2 * size_of::<BitMetric>()
+                }
                 _ => false,
             };
             // The 24 ksps pilot search needs a 3072-point transform every
@@ -684,6 +690,9 @@ static MODE_E_SPILL: CaptureRing<MODE_E_SPILL_SLOTS> = CaptureRing::new();
 static MODE_E_FRONTEND: AtomicPtr<ModeEInput> = AtomicPtr::new(null_mut());
 static MODE_E_LEASE: AtomicBool = AtomicBool::new(false);
 static MODE_E_SAMPLES: AtomicU32 = AtomicU32::new(0);
+// One bit per MSC with widespread errors, most recent in the low bit.
+// Only core 1 writes this history. Core 0 samples it during audio startup.
+static MODE_E_REPAIRS: AtomicU32 = AtomicU32::new(0);
 static MODE_E_CONFIDENCE: AtomicU32 = AtomicU32::new(0);
 static MODE_E_TIMING: AtomicU32 = AtomicU32::new(0);
 static MODE_E_POWER: AtomicU32 = AtomicU32::new(0);
@@ -1174,6 +1183,10 @@ mod playback {
     // Stereo USAC on Mode E or wide A has variable decode times.
     const USAC_PREBUFFER: usize = 28_800;
     const USAC_TARGET: usize = 36_000;
+    // At 12 kHz start with 4.4 s instead of 2.4 s only on a repeatedly
+    // damaged DRM+ stream. No silence or synthetic frames are enqueued.
+    const WEAK_USAC_PREBUFFER: usize = 52_800;
+    const WEAK_USAC_TARGET: usize = 60_000;
     const MAX_MONO_FRAME: usize = 8192;
 
 
@@ -1293,7 +1306,7 @@ mod playback {
                 codec = None;
                 config_key = None;
                 let hf = crate::drm_capture() == Some(crate::DecoderKind::DrmHf);
-                let capacity = (if hf { HF_TARGET } else { USAC_TARGET }) + MAX_MONO_FRAME;
+                let capacity = (if hf { HF_TARGET } else { WEAK_USAC_TARGET }) + MAX_MONO_FRAME;
                 let replacement = match (active, selected) {
                     (old, Some(new)) if old.is_none_or(|old: Selection|
                         (old.generation ^ new.generation) & crate::DECODER_MASK != 0
@@ -1342,6 +1355,10 @@ mod playback {
                 (decoded, errors, decode_us, peak_us) = (0, 0, 0, 0);
                 report_at = now + Duration::from_secs(1);
             }
+            if Lookahead::assist() {
+                embassy_futures::yield_now().await;
+                continue;
+            }
             // The LCD and codec run on the same executor. Finish an active
             // transfer before a synchronous FDK call can delay its commands.
             if pending < target && LCD_TRANSFER.try_lock().is_ok()
@@ -1379,7 +1396,17 @@ mod playback {
                         if let Some(samples) = mono {
                             decoded += 1;
                             if selection().is_some_and(|current| current.same_program(selected)) {
-                                PCM.lock(|pcm| pcm.borrow_mut().samples.extend(samples.iter().copied()));
+                                PCM.lock(|pcm| {
+                                    let mut pcm = pcm.borrow_mut();
+                                    if !pcm.playing && pcm.prebuffer == USAC_PREBUFFER
+                                        && crate::drm_capture() == Some(crate::DecoderKind::DrmVhf)
+                                        && MODE_E_REPAIRS.load(Ordering::Relaxed).count_ones() >= 4
+                                    {
+                                        pcm.prebuffer = WEAK_USAC_PREBUFFER;
+                                        pcm.target = WEAK_USAC_TARGET;
+                                    }
+                                    pcm.samples.extend(samples.iter().copied());
+                                });
                             }
                         } else {
                             errors += 1;
@@ -1399,6 +1426,71 @@ mod playback {
 #[cfg(feature = "drm-hf-audio")]
 pub use playback::{audio_task, background_redraw_ready, fill_speaker, playback_active, speaker_ready};
 
+// Core 1 lends the symbol reader to core 0 only while decoding a detached
+// MSC bank. The audio task can then process a symbol between codec calls.
+// No per-symbol mailbox or separate copy of the channel history is needed.
+struct Lookahead<'a> {
+    decoder: &'a mut FrameDecoder,
+    bins: &'a mut [Cplx; FFT_BINS],
+    order: &'a mut u32,
+    epoch: u32,
+    held: &'a mut Option<ModeESymbolStamp>,
+    index: u32,
+    fac: Option<(u32, ModeEFac)>,
+}
+
+static LOOKAHEAD: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+impl Lookahead<'_> {
+    fn during(&mut self, decode: impl FnOnce()) {
+        // Only the single Mode E receiver publishes a loan. A non-null
+        // pointer is the sole token for access, including during teardown.
+        struct Join;
+        impl Drop for Join {
+            fn drop(&mut self) {
+                while LOOKAHEAD.swap(null_mut(), Ordering::Acquire).is_null() {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        fn require_send<T: Send>(_: &T) {}
+        require_send(self);
+        LOOKAHEAD.store(core::ptr::from_mut(self).cast(), Ordering::Release);
+        let _join = Join;
+        decode();
+    }
+
+    #[cfg(feature = "drm-hf-audio")]
+    fn assist() -> bool {
+        if LOOKAHEAD.load(Ordering::Relaxed).is_null() { return false; }
+        let ptr = LOOKAHEAD.swap(null_mut(), Ordering::Acquire);
+        if ptr.is_null() { return false; }
+        // SAFETY: during() keeps the loan and its referents alive and
+        // inaccessible to core 1 until Join reclaims this exact token.
+        // The helper neither suspends nor retains any references.
+        let worked = unsafe { (&mut *ptr.cast::<Lookahead<'_>>()).advance() };
+        LOOKAHEAD.store(ptr, Ordering::Release);
+        worked
+    }
+
+    #[cfg(feature = "drm-hf-audio")]
+    fn advance(&mut self) -> bool {
+        if self.held.is_some() || !self.decoder.can_prepare() { return false; }
+        let Some(symbol) = read_mode_e_symbol(self.bins) else { return false; };
+        if symbol.order != *self.order || symbol.epoch != self.epoch {
+            // Let the receiver reset services and audio before this symbol.
+            *self.held = Some(symbol);
+            return false;
+        }
+        *self.order = self.order.wrapping_add(1);
+        self.index = symbol.index as u32;
+        if let Some(frame) = self.decoder.prepare_symbol(self.bins) {
+            self.fac = Some((self.index, frame));
+        }
+        true
+    }
+}
+
 /// Recover DRM+ control and multiplex blocks on core 1.
 #[inline(never)]
 pub fn receive_mode_e(
@@ -1409,7 +1501,7 @@ pub fn receive_mode_e(
 ) {
     use astra918_firmware::{
         lionel_drm::{Lock, receiver::Services},
-        lionel_drm_mode_e::{CARRIER_COUNT, FrameDecoder, MscMetrics},
+        lionel_drm_mode_e::MscMetrics,
     };
     use embassy_time::{Duration, Instant};
 
@@ -1424,16 +1516,16 @@ pub fn receive_mode_e(
             &mut *ptr
         }
     });
-    if let Some(metrics) = metrics.as_deref_mut() {
-        metrics.set_refinement_guard(|| {
-            // 40 OFDM symbols arrive per 100 ms MSC block. Avoid building
-            // up a backlog when the first pass already used the interval.
-            let queued = MODE_E_SYMBOLS.pending() + MODE_E_SPILL.pending();
-            queued < 28
-        });
-    }
+    // A block spans 40 symbols (100 ms). Charge all symbol processing
+    // including any wait for core 0. Carry at most one retry across blocks.
+    MODE_E_REPAIRS.store(0, Ordering::Relaxed);
+    let mut credit = 0i32;
+    let mut block_us = 0u32;
     let _receive_sram = ReceiveSram::borrow(spare);
     let initial_drops = dropped.load(Ordering::Relaxed);
+    // The highest 16-QAM rate carries at most 2 * (1/2 + 3/4) bits per cell.
+    let mut payload = Vec::with_capacity(decdrm_embedded_core::fec::mlc::MODE_E_MSC_CELLS * 5 / 2);
+    let mut held = None;
     let mut decoder = FrameDecoder::default();
     let mut services = Services::for_firmware();
     let mut previous = Status::default();
@@ -1459,10 +1551,11 @@ pub fn receive_mode_e(
     while command == current.load(Ordering::Acquire) {
         let stage = services.stage();
         let started = Instant::now();
-        let symbol = read_mode_e_symbol(&mut bins);
+        let symbol = held.take().or_else(|| read_mode_e_symbol(&mut bins));
         if let Some(symbol) = symbol {
             if symbol.order != expected_order || symbol.epoch != epoch {
                 epoch = symbol.epoch;
+                MODE_E_REPAIRS.store(0, Ordering::Relaxed);
                 decoder.reset();
                 services.reset();
                 previous_clock = None;
@@ -1473,38 +1566,81 @@ pub fn receive_mode_e(
             expected_order = symbol.order.wrapping_add(1);
             last_index = symbol.index as u32;
 
-            if let Some(frame) =
-                decoder.push_symbol_with_metrics(&bins, metrics.as_deref_mut())
-            {
-                fac = fac.saturating_add(1);
-                services.update_mode_e_fac(frame);
-                last_fac = Some(last_index);
-            }
-            if let Some(block) = decoder.take_sdc() {
-                sdc = sdc.saturating_add(1);
-                services.update_sdc(&block.data);
-                if let Some(clock) = services.take_clock() {
-                    crate::offer_drm_clock(command, &mut previous_clock, clock, started.as_micros());
+            let mut accept_control = |services: &mut Services, decoder: &mut FrameDecoder,
+                                      update: Option<(u32, ModeEFac)>| {
+                if let Some((index, frame)) = update {
+                    fac = fac.saturating_add(1);
+                    services.update_mode_e_fac(frame);
+                    last_fac = Some(index);
                 }
-            }
-            if let Some(block) = decoder.take_msc() {
-                msc = msc.saturating_add(1);
-                let request = SELECT.load(Ordering::Relaxed);
-                if request != selected {
-                    selected = request;
-                    services.select(u8::try_from(selected).ok());
-                    AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
-                    AUDIO_GENERATION.store(0, Ordering::Release);
+                if let Some(block) = decoder.take_sdc() {
+                    sdc = sdc.saturating_add(1);
+                    services.update_sdc(&block.data);
+                    if let Some(clock) = services.take_clock() {
+                        crate::offer_drm_clock(command, &mut previous_clock, clock, started.as_micros());
+                    }
                 }
-                #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-                services.archive_ready(crate::lionel_sd::ready(), archive_capture_ready(), psram_buffer);
-                services.push_mode_e(&block, |id, params, data, crc| {
-                    queue_audio(command, current, request, id, &params.type9_bytes, data, crc);
+            };
+            let update = decoder.prepare_symbol(&bins).map(|frame| (last_index, frame));
+            accept_control(&mut services, &mut decoder, update);
+            let mut finished = false;
+            if let Some(mut ready) = decoder.take_ready() {
+                let recent = MODE_E_REPAIRS.load(Ordering::Relaxed);
+                MODE_E_REPAIRS.store(recent << 1, Ordering::Relaxed);
+                if let Some(metrics) = metrics.as_deref_mut() {
+                    metrics.set_refinement_guard(if credit < 0 {
+                        |widespread| {
+                            if widespread { MODE_E_REPAIRS.fetch_or(1, Ordering::Relaxed); }
+                            false
+                        }
+                    } else {
+                        |widespread| {
+                            if widespread { MODE_E_REPAIRS.fetch_or(1, Ordering::Relaxed); }
+                            let queued = MODE_E_SYMBOLS.pending() + MODE_E_SPILL.pending();
+                            queued < 16
+                        }
+                    });
+                }
+                let mut ahead = Lookahead {
+                    decoder: &mut decoder,
+                    bins: &mut bins,
+                    order: &mut expected_order,
+                    epoch,
+                    held: &mut held,
+                    index: last_index,
+                    fac: None,
+                };
+                ahead.during(|| {
+                    let block = ready.decode(metrics.as_deref_mut(), &mut payload);
+                    msc = msc.saturating_add(1);
+                    let request = SELECT.load(Ordering::Relaxed);
+                    if request != selected {
+                        selected = request;
+                        services.select(u8::try_from(selected).ok());
+                        AUDIO_EPOCH.fetch_add(1, Ordering::AcqRel);
+                        AUDIO_GENERATION.store(0, Ordering::Release);
+                    }
+                    #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+                    services.archive_ready(crate::lionel_sd::ready(), archive_capture_ready(), psram_buffer);
+                    services.push_mode_e(&block, |id, params, data, crc| {
+                        queue_audio(command, current, request, id, &params.type9_bytes, data, crc);
+                    });
+                    #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
+                    crate::lionel_sd::drain(&mut services, command);
+                    payload = block.frame.bits;
                 });
-                #[cfg(all(feature = "drm-sd", not(feature = "basic-receiver")))]
-                crate::lionel_sd::drain(&mut services, command);
+                last_index = ahead.index;
+                let update = ahead.fac;
+                decoder.complete(ready);
+                accept_control(&mut services, &mut decoder, update);
+                finished = true;
             }
             let elapsed = started.elapsed().as_micros() as u32;
+            block_us = block_us.saturating_add(elapsed);
+            if finished {
+                credit = (credit + 87_000 - block_us.min(200_000) as i32).clamp(-30_000, 30_000);
+                block_us = 0;
+            }
             decode_us += elapsed;
             peak_us = peak_us.max(elapsed);
         }

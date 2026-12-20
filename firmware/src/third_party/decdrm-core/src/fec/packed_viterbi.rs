@@ -121,7 +121,7 @@ union States {
     packed: [u32; PAIRS],
 }
 
-const HISTORY: usize = 128;
+const HISTORY: usize = 256;
 
 #[inline(always)]
 fn compact_pairs(mut bits: u32) -> u32 {

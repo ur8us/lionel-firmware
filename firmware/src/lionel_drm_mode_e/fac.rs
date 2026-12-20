@@ -8,7 +8,7 @@ use decdrm_embedded_core::{
 use super::msc::{self, ModeEMsc, MscMetrics};
 
 const CELLS: usize = 244;
-const SDC_CELLS: usize = 936;
+pub const SDC_CELLS: usize = 936;
 const FRAME_SYMBOLS: u8 = 40;
 const TIME: [(i32, i32); 21] = [
     (-80, 219), (-79, 475), (-77, 987), (-53, 652), (-52, 652), (-51, 140),
@@ -158,6 +158,8 @@ pub struct FrameDecoder {
     msc_cells: Option<msc::CellBanks>,
     multiplex: Option<msc::Decoder>,
     msc: Option<ModeEMsc>,
+    spare: alloc::vec::Vec<decdrm_embedded_core::fec::qam::PackedEqCell>,
+    ready: Option<msc::Ready>,
 }
 
 impl Default for FrameDecoder {
@@ -169,6 +171,8 @@ impl Default for FrameDecoder {
 impl FrameDecoder {
     fn new(decode_payload: bool) -> Self {
         Self {
+            spare: alloc::vec::Vec::new(),
+            ready: None,
             pilot_rotation: Cplx::new(0.0, 0.0),
             pilot_history: [[Cplx::new(0.0, 0.0); 14]; 4],
             time_refs: TIME.map(|(_, phase)| phasor(phase)),
@@ -350,6 +354,7 @@ impl FrameDecoder {
         self.frame = None;
         self.missed_fac = false;
         self.multiplex = None;
+        self.ready = None;
         self.msc = None;
     }
 
@@ -359,6 +364,22 @@ impl FrameDecoder {
 
     pub fn multiplex(&self) -> Option<&MultiplexDescription> {
         self.multiplex.as_ref().map(|msc| &msc.multiplex)
+    }
+
+    pub fn take_ready(&mut self) -> Option<msc::Ready> { self.ready.take() }
+
+    pub fn complete(&mut self, ready: msc::Ready) {
+        self.spare = ready.cells;
+        // A new SDC or sync loss during lookahead supersedes this decoder.
+        if let Some(mux) = self.multiplex.as_mut() && mux.decoder.is_none() {
+            mux.decoder = Some(ready.decoder);
+        }
+    }
+
+    pub fn can_prepare(&self) -> bool {
+        self.multiplex.as_ref().is_some_and(|mux| mux.decoder.is_none())
+            && self.msc_cells.as_ref().is_some_and(msc::CellBanks::can_advance)
+            && self.ready.is_none()
     }
 
     pub fn take_msc(&mut self) -> Option<ModeEMsc> { self.msc.take() }
@@ -399,12 +420,21 @@ impl FrameDecoder {
         self.push_symbol_with_metrics(bins, None)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_frame"))]
     pub fn push_symbol_with_metrics(
         &mut self,
         bins: &[Cplx; N],
-        mut metrics: Option<&mut MscMetrics>,
+        metrics: Option<&mut MscMetrics>,
     ) -> Option<ModeEFac> {
+        let fac = self.prepare_symbol(bins);
+        if let Some(mut pending) = self.take_ready() {
+            self.msc = Some(pending.decode(metrics, &mut alloc::vec::Vec::new()));
+            self.complete(pending);
+        }
+        fac
+    }
+
+    #[cfg_attr(target_arch = "arm", inline(never), unsafe(link_section = ".data.drm_e_compact"))]
+    pub fn prepare_symbol(&mut self, bins: &[Cplx; N]) -> Option<ModeEFac> {
         let mut symbol = self.symbol.unwrap_or(0);
         if self.symbol.is_none() || symbol <= 1 || symbol == FRAME_SYMBOLS - 1 {
             if let Some(offset) = self.sync(bins) {
@@ -484,9 +514,9 @@ impl FrameDecoder {
                     && let Some(msc_cells) = &mut self.msc_cells
                     && msc_cells.push(cell)
                     && let Some(msc) = &mut self.multiplex
-                    && let Some(result) = msc.decode_frame(msc_cells, metrics.as_deref_mut())
+                    && let Some(result) = msc.finish_block(msc_cells, &mut self.spare)
                 {
-                    self.msc = Some(result);
+                    self.ready = Some(result);
                 }
             }
         }
@@ -662,7 +692,7 @@ mod tests {
         use crate::lionel_drm_mode_e::Frontend;
         use alloc::{boxed::Box, vec::Vec};
 
-        fn replay(samples: &[u8], erase_fac: bool) -> (usize, Vec<Vec<u8>>) {
+        fn replay(samples: &[u8], erase_fac: bool, overlap: bool) -> (usize, Vec<Vec<u8>>) {
             let mut frontend = Frontend::default();
             let mut decoder = FrameDecoder::default();
             let mut metrics = Box::<MscMetrics>::new_uninit();
@@ -675,6 +705,15 @@ mod tests {
             let mut damaged = 0;
             let mut control_frames = 0;
             let mut payload = Vec::new();
+            let mut pending: Option<msc::Ready> = None;
+            let mut reused = Vec::new();
+            let mut prepared = 0;
+            let mut finish = |decoder: &mut FrameDecoder, mut bank: msc::Ready| {
+                let frame = bank.decode(Some(&mut metrics), &mut reused);
+                reused = frame.frame.bits;
+                payload.push(reused.clone());
+                decoder.complete(bank);
+            };
 
             for sample in samples.chunks_exact(4) {
                 let i = i16::from_le_bytes([sample[0], sample[1]]);
@@ -703,13 +742,17 @@ mod tests {
                 } else {
                     bins
                 };
-                if decoder.push_symbol_with_metrics(input, Some(&mut metrics)).is_some() {
-                    control_frames += 1;
+                if pending.is_some() && (!overlap || !decoder.can_prepare()) {
+                    finish(&mut decoder, pending.take().unwrap());
                 }
-                if let Some(block) = decoder.take_msc() {
-                    payload.push(block.frame.bits);
+                if pending.is_some() { prepared += 1; }
+                if decoder.prepare_symbol(input).is_some() { control_frames += 1; }
+                if let Some(next) = decoder.take_ready() {
+                    assert!(pending.replace(next).is_none());
                 }
             }
+            if let Some(last) = pending { finish(&mut decoder, last); }
+            assert_eq!(prepared > 0, overlap);
             if erase_fac {
                 assert_eq!(damaged, 22);
             }
@@ -718,8 +761,8 @@ mod tests {
 
         let path = std::env::var_os("LIONEL_MODE_E_PCM").unwrap();
         let samples = std::fs::read(path).unwrap();
-        let (good_control_frames, good_payload) = replay(&samples, false);
-        let (damaged_control_frames, damaged_payload) = replay(&samples, true);
+        let (good_control_frames, good_payload) = replay(&samples, false, false);
+        let (damaged_control_frames, damaged_payload) = replay(&samples, true, true);
         assert!(good_payload.len() > 20);
         assert_eq!(damaged_control_frames + 1, good_control_frames);
         assert_eq!(damaged_payload.len(), good_payload.len());

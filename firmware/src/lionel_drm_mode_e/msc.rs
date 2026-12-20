@@ -20,7 +20,7 @@ pub struct MscMetrics {
 }
 
 impl MscMetrics {
-    pub fn set_refinement_guard(&mut self, allow: fn() -> bool) {
+    pub fn set_refinement_guard(&mut self, allow: fn(bool) -> bool) {
         self.order.allow_refinement = Some(allow);
     }
 }
@@ -66,6 +66,11 @@ impl CellBanks {
         }
     }
 
+    // Leave the symbol that could complete a block for the MSC owner.
+    pub fn can_advance(&self) -> bool {
+        self.cell_index + (super::CARRIER_COUNT as usize) < CELLS
+    }
+
     pub fn start_superframe(&mut self) {
         self.position = 0;
         self.cell_index = 0;
@@ -109,7 +114,7 @@ pub(super) struct Decoder {
     pub multiplex: MultiplexDescription,
     pub bits_per_cell: u8,
     blocks: usize,
-    decoder: MlcDecoder,
+    pub decoder: Option<MlcDecoder>,
 }
 
 impl Decoder {
@@ -129,24 +134,44 @@ impl Decoder {
             multiplex,
             bits_per_cell,
             blocks: 0,
-            decoder,
+            decoder: Some(decoder),
         })
     }
 
-    #[inline(never)]
-    pub fn decode_frame(
+    pub fn finish_block(
         &mut self,
         interleaver: &mut CellBanks,
-        metrics: Option<&mut MscMetrics>,
-    ) -> Option<ModeEMsc> {
-        let (cells, peak) = interleaver.finish();
+        spare: &mut Vec<PackedEqCell>,
+    ) -> Option<Ready> {
+        let (_, peak) = interleaver.finish();
         self.blocks += 1;
-        // After a reset, wait until every cell in the completed bank has
-        // been overwritten before making its data visible to the service.
-        if self.blocks < DEPTH {
-            return None;
-        }
-        let mut bits = Vec::new();
+        if self.blocks < DEPTH { return None; }
+        // The next symbol can write into this bank immediately. Swap in
+        // a spare so demapping never races those writes or copies a bank.
+        let decoder = self.decoder.take()?;
+        spare.resize(CELLS, PackedEqCell::default());
+        let cells = core::mem::replace(
+            &mut interleaver.banks[interleaver.base],
+            core::mem::take(spare),
+        );
+        Some(Ready { cells, peak, second_half: (self.blocks - DEPTH) % 2 != 0, decoder })
+    }
+}
+
+/// A completed MSC bank and its independently owned soft decoder.
+pub struct Ready {
+    pub(super) cells: Vec<PackedEqCell>,
+    pub(super) decoder: MlcDecoder,
+    peak: f32,
+    second_half: bool,
+}
+
+impl Ready {
+    #[inline(never)]
+    pub fn decode(&mut self, metrics: Option<&mut MscMetrics>, buffer: &mut Vec<u8>) -> ModeEMsc {
+        let cells = &self.cells;
+        let peak = self.peak;
+        let mut bits = core::mem::take(buffer);
         let decoded = metrics.is_some_and(|metrics| {
             self.decoder.decode_mode_e_bank(
                 cells,
@@ -171,8 +196,8 @@ impl Decoder {
                 .copied()
                 .unwrap_or_default()
         };
-        Some(ModeEMsc {
-            second_half: (self.blocks - DEPTH) % 2 != 0,
+        ModeEMsc {
+            second_half: self.second_half,
             frame: MscFrame {
                 vspp: Vec::new(),
                 bits,
@@ -180,7 +205,7 @@ impl Decoder {
                 path_metric: score,
                 complete: true,
             },
-        })
+        }
     }
 }
 
