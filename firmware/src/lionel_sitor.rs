@@ -79,6 +79,49 @@ impl TonePair {
     }
 }
 
+// Signed confidence per bit. A fade is an erasure, not a missing bit.
+#[derive(Clone, Copy, Default)]
+struct Word([i8; 7]);
+
+impl Word {
+    fn hard(self) -> u8 {
+        self.0
+            .iter()
+            .enumerate()
+            .fold(0, |v, (i, &x)| v | (u8::from(x > 0) << i))
+    }
+
+    fn valid(self) -> bool {
+        !self.0.contains(&0) && self.hard().count_ones() == 4
+    }
+
+    fn resolve(self, earlier: Self) -> Option<u8> {
+        // Preserve the single intact copy when the other fails the 4-of-7 test.
+        let (a, b) = (self.hard(), earlier.hard());
+        match (self.valid(), earlier.valid() && b != REP) {
+            (true, false) => return Some(a),
+            (false, true) => return Some(b),
+            (true, true) if a == b => return Some(a),
+            _ => {}
+        }
+        if b == REP || earlier.0 == [0; 7] {
+            return None;
+        }
+        // Independent, complementary damage can leave both words invalid.
+        // Require strong evidence on every bit. Never guess a tied bit just
+        // to make the character satisfy the weight constraint.
+        let mut code = 0u8;
+        for i in 0..7 {
+            let vote = i16::from(self.0[i]) + i16::from(earlier.0[i]);
+            if vote.abs() < 24 {
+                return None;
+            }
+            code |= u8::from(vote > 0) << i;
+        }
+        (code.count_ones() == 4).then_some(code)
+    }
+}
+
 #[derive(Default)]
 pub struct Decoder {
     tones: TonePair,
@@ -87,10 +130,14 @@ pub struct Decoder {
     dry: usize,
     bit_history: u64,
     polarity: Option<bool>,
-    word: u8,
+    bit_valid: u64,
+    energy: f32,
+    vote: f32,
+    weight: f32,
+    word: Word,
     bits: u8,
     primary: bool,
-    history: [u8; 5],
+    history: [Word; 5],
     cursor: usize,
     figures: bool,
     errors: u8,
@@ -104,6 +151,10 @@ impl Decoder {
     fn unlock(&mut self) {
         self.polarity = None;
         self.bit_history = 0;
+        self.bit_valid = 0;
+        self.vote = 0.0;
+        self.weight = 0.0;
+        self.header = 0;
         self.level = None;
     }
 
@@ -134,60 +185,70 @@ impl Decoder {
                 self.level = Some(high);
             }
         }
+        self.energy += (power - self.energy) * (1.0 / 480.0);
         self.phase = (self.phase + 1) % BIT_SAMPLES;
-        self.phase == BIT_SAMPLES / 2 && power >= 1e-4 && self.bit(signal >= 0.0)
+        // Average across the centre of each bit. Keep the clock running
+        // through a short fade so the repeated word stays five symbols away.
+        if (40..=80).contains(&self.phase) {
+            self.vote += signal;
+            self.weight += power;
+        }
+        if self.phase != 80 {
+            return false;
+        }
+        let confidence = (127.0 * self.vote
+            / self.weight.max(41.0 * (0.25 * self.energy).max(1e-4)))
+        .clamp(-127.0, 127.0) as i8;
+        self.vote = 0.0;
+        self.weight = 0.0;
+        self.bit(confidence)
     }
 
-    fn bit(&mut self, bit: bool) -> bool {
+    fn bit(&mut self, bit: i8) -> bool {
         let Some(inverted) = self.polarity else {
-            self.bit_history = (self.bit_history >> 1) | (u64::from(bit) << 41);
-            if self.bit_history != PREAMBLE && self.bit_history != PREAMBLE ^ MASK {
+            self.bit_history = (self.bit_history >> 1) | (u64::from(bit > 0) << 41);
+            self.bit_valid = (self.bit_valid >> 1) | (u64::from(bit.abs() >= 20) << 41);
+            let mismatch = self.bit_history ^ PREAMBLE;
+            let inverted = mismatch.count_ones() > 21;
+            let wrong = if inverted { mismatch ^ MASK } else { mismatch };
+            if (wrong | (MASK ^ self.bit_valid)).count_ones() > 2 {
                 return false;
             }
-            self.polarity = Some(self.bit_history != PREAMBLE);
+            self.polarity = Some(inverted);
             self.primary = false;
-            self.word = 0;
+            self.word = Word::default();
             self.bits = 0;
-            self.history.fill(0);
+            self.history.fill(Word::default());
             self.cursor = 0;
             self.figures = false;
             self.errors = 0;
             return true;
         };
-        self.word |= u8::from(bit ^ inverted) << self.bits;
+        self.word.0[self.bits as usize] = if inverted { -bit } else { bit };
         self.bits += 1;
         if self.bits != 7 {
             return false;
         }
-        let code = self.word;
+        let word = core::mem::take(&mut self.word);
         let repeat = self.history[self.cursor];
-        self.history[self.cursor] = code;
+        self.history[self.cursor] = word;
         self.cursor = (self.cursor + 1) % self.history.len();
-        self.word = 0;
         self.bits = 0;
         self.primary = !self.primary;
-        if self.primary || code == ALPHA {
+        if self.primary || word.hard() == ALPHA && word.valid() {
             return false;
         }
 
-        let code = match (
-            code.count_ones() == 4,
-            repeat.count_ones() == 4 && repeat != REP,
-        ) {
-            (true, false) => code,
-            (true, true) if code == repeat => code,
-            (false, true) => {
-                self.recovered = self.recovered.saturating_add(1);
-                repeat
+        let Some(code) = word.resolve(repeat) else {
+            self.errors += 1;
+            if self.errors >= 6 {
+                self.unlock();
             }
-            _ => {
-                self.errors += 1;
-                if self.errors >= 6 {
-                    self.unlock();
-                }
-                return true;
-            }
+            return true;
         };
+        if !word.valid() || code != word.hard() {
+            self.recovered = self.recovered.saturating_add(1);
+        }
         self.errors = self.errors.saturating_sub(1);
         let symbol = match code {
             0x5a => {
@@ -257,6 +318,83 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn soft(code: u8) -> Word {
+        Word(core::array::from_fn(|i| {
+            if code & (1 << i) != 0 { 110 } else { -110 }
+        }))
+    }
+
+    #[test]
+    fn combines_complementary_errors_but_rejects_an_ambiguous_pair() {
+        for c in LETTERS {
+            let mut first = soft(c);
+            let mut second = soft(c);
+            first.0[1] = -first.0[1] / 5;
+            second.0[4] = -second.0[4] / 5;
+            assert!(!first.valid() && !second.valid());
+            assert_eq!(second.resolve(first), Some(c));
+        }
+        assert_eq!(soft(LETTERS[0]).resolve(soft(LETTERS[1])), None);
+        assert_eq!(Word::default().resolve(Word::default()), None);
+    }
+
+    #[test]
+    fn damaged_phasing_in_both_polarities_and_erased_character() {
+        for sign in [1, -1] {
+            let mut d = Decoder::default();
+            for w in [REP ^ 2, ALPHA, REP, ALPHA ^ 4, REP, ALPHA] {
+                for b in soft(w).0 {
+                    d.bit(sign * b);
+                }
+            }
+            assert_eq!(d.polarity, Some(sign < 0));
+            for w in [0x63, ALPHA, 0x1d, ALPHA, REP, 0, REP, 0x1d] {
+                for b in if w == 0 { [0; 7] } else { soft(w).0 } {
+                    d.bit(sign * b);
+                }
+            }
+            assert!(d.page(0).ends_with("ZC"));
+            assert_eq!(d.recovered, 1);
+        }
+    }
+
+    #[test]
+    fn short_audio_fade_keeps_repeat_alignment() {
+        for polarity in [false, true] {
+            let mut d = Decoder::default();
+            let mut phase = 0.0;
+            let data = [0x63, 0x1d, 0x63, 0x1d, 0x47, 0x59, 0x59, 0x59, 0x59];
+            let words = (0..5)
+                .map(|_| [REP, ALPHA])
+                .chain((0..data.len() + 2).map(|i: usize| {
+                    [
+                        data.get(i).copied().unwrap_or(REP),
+                        i.checked_sub(2).map_or(ALPHA, |k| data[k]),
+                    ]
+                }));
+            for (i, w) in words.flatten().enumerate() {
+                for j in 0..7 {
+                    let hz = if (w & (1 << j) != 0) ^ polarity {
+                        1585.0
+                    } else {
+                        1415.0
+                    };
+                    for _ in 0..120 {
+                        phase = (phase + core::f32::consts::TAU * hz / 12000.0)
+                            % core::f32::consts::TAU;
+                        d.push(if i == 19 {
+                            0
+                        } else {
+                            (libm::sinf(phase) * 7000.) as i16
+                        });
+                    }
+                }
+            }
+            assert!(d.page(0).ends_with("ZCZCANNNN"), "{}", d.page(0));
+            assert_eq!(d.messages, 1);
+        }
+    }
 
     #[test]
     fn streaming_navtex_recovers_a_damaged_primary_and_counts_end_marker() {
