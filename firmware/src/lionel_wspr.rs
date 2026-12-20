@@ -7,6 +7,11 @@ const SYMBOLS: usize = 162;
 pub(crate) const FFT: usize = 512;
 const SYMBOL_SAMPLES: usize = FFT / 2;
 const HOP: usize = SYMBOL_SAMPLES / 4;
+// FST4W stores blocks of narrowband complex samples instead of FFT magnitudes.
+const BLOCK_BYTES: usize = HOP * 2 + size_of::<f32>();
+pub(crate) const fn iq_bytes(rows: usize) -> usize {
+    (rows + SYMBOL_SAMPLES / HOP - 1) * BLOCK_BYTES
+}
 pub(crate) const RATE: f32 = 375.0;
 // Both 375 Hz spectrograms use this hop and the same decimation FIR.
 pub(crate) fn row_start_ms(row: usize) -> i16 {
@@ -159,20 +164,20 @@ const LOWPASS: [f32; 129] = [
 ];
 
 #[derive(Clone, Copy, Default)]
-struct Iq {
-    i: f32,
-    q: f32,
+pub(crate) struct Iq {
+    pub(crate) i: f32,
+    pub(crate) q: f32,
 }
 
 impl Iq {
-    fn angle(angle: f32) -> Self {
+    pub(crate) fn angle(angle: f32) -> Self {
         Self {
             i: libm::cosf(angle),
             q: libm::sinf(angle),
         }
     }
 
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         Self {
             i: self.i * rhs.i - self.q * rhs.q,
             q: self.i * rhs.q + self.q * rhs.i,
@@ -231,7 +236,7 @@ impl<
             assert!(MIX_PERIOD > 0);
             assert!(
                 (CELLS == ROWS * BINS && POWER_GROUPS == 0)
-                    || (BINS % 2 == 1 && CELLS == ROWS * BINS.div_ceil(2) && POWER_GROUPS == BINS.div_ceil(8))
+                    || (CELLS == iq_bytes(ROWS) && POWER_GROUPS == BINS.div_ceil(8))
             );
         };
         // SAFETY: The exclusive buffer has the size and alignment of Workspace.
@@ -278,7 +283,7 @@ impl<
             i: sample * mixed.i,
             q: sample * mixed.q,
         };
-        self.workspace.filter[pos] = if CELLS == ROWS * BINS {
+        self.workspace.filter[pos] = if POWER_GROUPS == 0 {
             input
         } else {
             // Double zero at ±1 kHz before decimation. A loud station in the
@@ -313,14 +318,52 @@ impl<
         }
         self.workspace.symbol[self.decimated % SYMBOL_SAMPLES] = out;
         self.decimated += 1;
-        if self.decimated >= SYMBOL_SAMPLES && self.decimated % HOP == 0 {
-            self.record_spectrum();
+        if self.decimated % HOP == 0 {
+            if POWER_GROUPS != 0 {
+                self.store_iq();
+            }
+            if self.decimated >= SYMBOL_SAMPLES {
+                if POWER_GROUPS == 0 {
+                    self.record_spectrum();
+                }
+                self.rows += 1;
+            }
         }
         self.rows == ROWS
     }
 
-    fn record_spectrum(&mut self) {
-        let head = self.decimated % SYMBOL_SAMPLES;
+    // One scale per block preserves phase and keeps both FST4W windows in
+    // the same SRAM allocation as the WSPR decoder, even during fading.
+    fn store_iq(&mut self) {
+        let start = self.decimated - HOP;
+        let samples = &self.workspace.symbol[start % SYMBOL_SAMPLES..][..HOP];
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |p, z| p.max(z.i.abs()).max(z.q.abs()));
+        let gain = 127.0 / peak.max(1e-12);
+        let block = &mut self.workspace.spectrum[start / HOP * BLOCK_BYTES..][..BLOCK_BYTES];
+        block[..4].copy_from_slice(&(1.0 / gain).to_le_bytes());
+        for (pair, z) in block[4..].chunks_exact_mut(2).zip(samples) {
+            pair[0] = libm::roundf(z.i * gain) as i8 as u8;
+            pair[1] = libm::roundf(z.q * gain) as i8 as u8;
+        }
+    }
+
+    fn unpack_iq(data: &[u8]) -> impl Iterator<Item = Iq> + '_ {
+        data.chunks_exact(BLOCK_BYTES).flat_map(|block| {
+            let gain = f32::from_le_bytes(block[..4].try_into().unwrap());
+            block[4..].chunks_exact(2).map(move |pair| Iq {
+                i: f32::from(pair[0] as i8) * gain,
+                q: f32::from(pair[1] as i8) * gain,
+            })
+        })
+    }
+
+    pub(crate) fn samples(&self) -> impl Iterator<Item = Iq> + '_ {
+        Self::unpack_iq(&self.workspace.spectrum)
+    }
+
+    fn transform(&mut self, head: usize) {
         self.workspace.transform.fill(Iq::default());
         for i in 0..SYMBOL_SAMPLES {
             self.workspace.transform[i.reverse_bits() >> (usize::BITS - FFT.ilog2())] =
@@ -344,24 +387,30 @@ impl<
                 }
             }
         }
+    }
 
+    fn powers(data: &[Iq; FFT]) -> impl Fn(usize) -> f32 + '_ {
         // A strong station can mask weaker ones through rectangular
         // window sidelobes. Fade in a Hann taper as the dominant FFT
         // bin grows from 1/4 to 5/12 of total power. Two bins here
-        // correspond to one unpadded bin. FST4W keeps its original FFT.
-        let data = &self.workspace.transform;
+        // correspond to one unpadded bin.
+
         let power = |z: Iq| z.i * z.i + z.q * z.q;
         let mut peak = 0.0f32;
         let mut sum = 0.0;
-        if POWER_GROUPS == 0 {
-            for &z in data {
-                let v = power(z);
-                sum += v;
-                peak = peak.max(v);
-            }
+        for &z in data {
+            let v = power(z);
+            sum += v;
+            peak = peak.max(v);
         }
-        let taper = ((peak / sum.max(1e-12) - 0.25) * 6.0).clamp(0.0, 1.0) * 0.5;
-        let powers = |bin: usize| {
+        // FST4W starts tapering earlier to protect weak sync bursts.
+        let (threshold, slope) = if POWER_GROUPS == 0 {
+            (0.25, 6.0)
+        } else {
+            (0.18, 5.0)
+        };
+        let taper = ((peak / sum.max(1e-12) - threshold) * slope).clamp(0.0, 1.0) * 0.5;
+        move |bin: usize| {
             let k = (FFT + bin - BINS / 2) % FFT;
             let mut z = data[k];
             if taper > 0.0 {
@@ -370,44 +419,17 @@ impl<
                 z.i -= taper * (a.i + b.i);
                 z.q -= taper * (a.q + b.q);
             }
-            power(z).max(1e-12)
-        };
-        let stride = CELLS / ROWS;
-        let row = &mut self.workspace.spectrum[self.rows * stride..][..stride];
-        if stride == BINS {
-            for (bin, cell) in row.iter_mut().enumerate() {
-                *cell = (160.0 + 20.0 * libm::log10f(powers(bin))).clamp(0.0, 255.0) as u8;
-            }
-        } else {
-            // The four tones use only within-row contrasts. Follow the row
-            // noise floor and keep the peak in range. The unused high nibble
-            // of the last byte carries the scale without a second allocation.
-            let mut levels = [0u8; BINS];
-            let mut sum = 0u32;
-            let mut peak = 0u8;
-            for (bin, power) in (0..BINS).map(powers).enumerate() {
-                self.workspace.power_by_group[bin / 8] += power;
-                let level = (160.0 + 20.0 * libm::log10f(power)).clamp(0.0, 255.0) as u8;
-                levels[bin] = level;
-                sum += u32::from(level);
-                peak = peak.max(level);
-            }
-            // One level represents 0.5 dB. Nine dB below the logarithmic mean
-            // retains weak-tone contrast without spending codes on deep nulls.
-            let floor = (sum / BINS as u32).saturating_sub(18) as u8;
-            let scale = peak.saturating_sub(floor).div_ceil(15).clamp(1, 15);
-            for (bin, level) in levels.into_iter().enumerate() {
-                let value = u16::from(level.saturating_sub(floor)) + u16::from(scale / 2);
-                let code = (value / u16::from(scale)).min(15) as u8;
-                if bin & 1 == 0 {
-                    row[bin / 2] = code;
-                } else {
-                    row[bin / 2] |= code << 4;
-                }
-            }
-            row[stride - 1] |= scale << 4;
+            power(z)
         }
-        self.rows += 1;
+    }
+
+    fn record_spectrum(&mut self) {
+        self.transform(self.decimated % SYMBOL_SAMPLES);
+        let powers = Self::powers(&self.workspace.transform);
+        let row = &mut self.workspace.spectrum[self.rows * BINS..][..BINS];
+        for (bin, cell) in row.iter_mut().enumerate() {
+            *cell = (160.0 + 20.0 * libm::log10f(powers(bin).max(1e-12))).clamp(0.0, 255.0) as u8;
+        }
     }
 
     pub(crate) fn level(&self, row: usize, bin: usize) -> i32 {
@@ -416,13 +438,37 @@ impl<
         i32::from(self.workspace.spectrum[row * BINS + bin])
     }
 
-    pub(crate) fn four_tone_levels(&self, row: usize, base: usize) -> [i32; 4] {
-        debug_assert!(row < self.rows && base + 6 < BINS);
-        let packed = &self.workspace.spectrum[row * BINS.div_ceil(2)..];
-        let scale = i32::from(packed[BINS / 2] >> 4);
-        core::array::from_fn(|tone| {
-            let bin = base + 2 * tone;
-            i32::from((packed[bin / 2] >> (4 * (bin & 1))) & 15) * scale
+    // Only the five sync bursts need a spectrum. Bound each bin's
+    // contribution so a short carrier cannot dominate all 40 sync symbols.
+    pub(crate) fn sync_levels(&mut self, row: usize) -> [i16; BINS] {
+        let start = row * BLOCK_BYTES;
+        let samples = Self::unpack_iq(&self.workspace.spectrum[start..]);
+        for (z, v) in self.workspace.symbol.iter_mut().zip(samples) {
+            *z = v;
+        }
+        self.transform(0);
+        let powers = Self::powers(&self.workspace.transform);
+        let mut amplitudes = [0.0; BINS];
+        let mut sum = 0.0;
+        for (bin, amplitude) in amplitudes.iter_mut().enumerate() {
+            let power = powers(bin);
+            self.workspace.power_by_group[bin / 8] += power;
+            *amplitude = libm::sqrtf(power);
+            sum += *amplitude;
+        }
+        // Local normalization prevents a single strong WSPR station
+        // from filling every candidate position in a quiet window.
+        let floor = 0.1 * sum / BINS as f32 + 1e-12;
+        let mut local: f32 = amplitudes[..16].iter().sum();
+        core::array::from_fn(|bin| {
+            if bin > 16 {
+                local -= amplitudes[bin - 17];
+            }
+            if bin + 16 < BINS {
+                local += amplitudes[bin + 16];
+            }
+            let count = (bin + 17).min(BINS) - bin.saturating_sub(16);
+            (48.0 * amplitudes[bin] / (floor + local / count as f32)).clamp(0.0, 255.0) as i16
         })
     }
 
@@ -461,7 +507,9 @@ impl<'a> Decoder<'a> {
     pub fn start_after_silence(&mut self, samples: u32) -> bool {
         let input = samples as usize;
         let decimated = input / 32;
-        let rows = decimated.checked_sub(SYMBOL_SAMPLES).map_or(0, |n| n / HOP + 1);
+        let rows = decimated
+            .checked_sub(SYMBOL_SAMPLES)
+            .map_or(0, |n| n / HOP + 1);
         self.spectrum.reset();
         if rows >= ROWS {
             return false;
@@ -1028,7 +1076,9 @@ mod tests {
         assert!(Decoder::new(&mut memory[..1]).is_none());
         let mut decoder = Decoder::new(&mut memory).unwrap();
         for (amplitude, missing) in [(900.0, 0), (900.0, 31_019), (145.0, 0), (0.0, 0)] {
-            assert!(!decoder.start_after_silence(((SYMBOL_SAMPLES + (ROWS - 1) * HOP) * 32) as u32));
+            assert!(
+                !decoder.start_after_silence(((SYMBOL_SAMPLES + (ROWS - 1) * HOP) * 32) as u32)
+            );
             assert!(decoder.start_after_silence(missing));
             let mut phase = 0.0f64;
             let mut rng = 1u32;
@@ -1054,10 +1104,15 @@ mod tests {
             if amplitude != 0.0 {
                 assert!(
                     messages.iter().any(|m| {
-                        m.text == "K1ABC FN42 33DBM" && m.audio_hz.abs_diff(1477) <= 1
+                        m.text == "K1ABC FN42 33DBM"
+                            && m.audio_hz.abs_diff(1477) <= 1
                             && m.start_ms.unwrap().abs_diff(1893) <= 171
                             && m.snr_db.is_some_and(|snr| {
-                                if amplitude < 200.0 { snr < -20 } else { (-17..=-7).contains(&snr) }
+                                if amplitude < 200.0 {
+                                    snr < -20
+                                } else {
+                                    (-17..=-7).contains(&snr)
+                                }
                             })
                     }),
                     "{messages:?}"

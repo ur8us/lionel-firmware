@@ -83,9 +83,8 @@ WSPR uses USB and a valid UTC clock. Tune the dial so the WSPR signals fall near
 
 | Decoder | 630 m · 17:30 UTC | 630 m · 18:28 UTC | 160 m · 18:28 UTC | Total (15 slots) |
 | --- | ---: | ---: | ---: | ---: |
-| Previous Lionel | 4 | 9 | 5 | 18 |
-| **Updated Lionel on RP2350** | **7** | **14** | **5** | **26** |
-| Updated Lionel on PC | 7 | 14 | 5 | 26 |
+| **Lionel on RP2350** | **7** | **14** | **5** | **26** |
+| Lionel on PC | 7 | 14 | 5 | 26 |
 | JTDX 2.2.159 Deep | 7 | 14 | 5 | 26 |
 | WSJT-X 3.0.2 Deep | 6 | 14 | 5 | 25 |
 | SDRoxide | 6 | 13 | 5 | 24 |
@@ -96,6 +95,15 @@ WSPR uses USB and a valid UTC clock. Tune the dial so the WSPR signals fall near
 Original Lionel Rust receiver (MIT). It uses the FST4W sync words, CRC and LDPC parity-check data from the WSJT-X protocol implementation (GPL-3.0-or-later, parity data at `967c85a`). The streaming spectral search and error-correction implementation run on core 1. [Receiver and WSJT-X test vector](firmware/src/lionel_fst4w.rs) · [Parity-check source](https://github.com/WSJTX/wsjtx/blob/967c85a6119110788b0df3782cf796485b2cee14/lib/fst4/ldpc_240_74_parity.f90)
 
 FST4W-120 uses USB, a valid UTC clock, and 120-second slots. Its 2190 m and 630 m USB dial presets are 136.000 kHz and 474.200 kHz. Core 1 searches the 400–600 Hz and 1,400–1,600 Hz audio windows during the same slot. At the 474.200 kHz USB dial setting their centers are 474.700 and 475.700 kHz. The two searches share about 206 KiB of reusable decoder memory plus a 24,000-byte audio history. Both windows work in internal SRAM.
+
+#### FST4W-120 messages decoded from synthetic signals
+
+| Decoder | Single station (48) | Synthetic signals over Twente recordings (15) | Four simultaneous stations (40) | Total (103) |
+| --- | ---: | ---: | ---: | ---: |
+| **Lionel on RP2350** | **44** | **14** | **40** | **98 (95.1%)** |
+| Lionel on PC | 44 | 14 | 40 | 98 (95.1%) |
+| WSJT-X 2.7 Deep | 45 | 14 | 40 | 99 (96.1%) |
+| WSJT-X 3.0.2 Deep | 45 | 14 | 40 | 99 (96.1%) |
 
 ### JS8 Normal
 

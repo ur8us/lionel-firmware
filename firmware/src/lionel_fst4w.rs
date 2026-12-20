@@ -1,11 +1,12 @@
-//! FST4W-120 receiver. A 12 kHz stream feeds 500 Hz and 1,500 Hz search windows;
-//! decoding starts after the slot without retaining the original audio.
+//! FST4W-120 receiver. A 12 kHz stream feeds 500 Hz and 1,500 Hz search windows.
+//! Block-scaled 375 Hz I/Q preserves phase until the last sync burst.
+//! Both windows share one incremental search and require no PSRAM.
 
-use core::{fmt::Write, mem::MaybeUninit};
+use core::{f32::consts::TAU, fmt::Write, mem::MaybeUninit};
 
 use crate::{
     lionel_ft8::Message,
-    lionel_wspr::{FFT, RATE, Spectrogram},
+    lionel_wspr::{FFT, Iq, RATE, Spectrogram, iq_bytes},
 };
 
 #[path = "third_party/wsjtx/fst4w_checks.rs"]
@@ -20,7 +21,7 @@ const CODE_BITS: usize = 240;
 const PAYLOAD_BITS: usize = 50;
 
 type Spectrum<'a, const PERIOD: usize> =
-    Spectrogram<'a, ROWS, BINS, { ROWS * BINS.div_ceil(2) }, PERIOD, { BINS.div_ceil(8) }>;
+    Spectrogram<'a, ROWS, BINS, { iq_bytes(ROWS) }, PERIOD, { BINS.div_ceil(8) }>;
 
 struct Window<'a, const PERIOD: usize> {
     spectrum: Spectrum<'a, PERIOD>,
@@ -158,123 +159,506 @@ impl<const PERIOD: usize> Window<'_, PERIOD> {
             .tone_power((bin + 0.5).clamp(0.0, (BINS - 7) as f32) as usize)
     }
 
-    fn levels(&self, start: usize, base: usize, symbol: usize) -> [i32; 4] {
-        let row = start + symbol_row(symbol);
-        self.spectrum.four_tone_levels(row, base)
-    }
-
-    fn sync_score(&self, row: usize, bin: usize) -> i32 {
-        let mut score = 0;
+    // All eight symbols of each sync word have the same rounding offset
+    // in symbol_row(). For a given start modulo four hops, an FFT can
+    // therefore contribute to as many as eight different start times.
+    #[inline(never)]
+    fn acquire(&mut self, search: &mut Search, residue: usize) {
+        const LAST_ROW: usize = ROWS - 1 - symbol_row(FRAME_SYMBOLS - 1);
+        let starts = (LAST_ROW - residue) / 4 + 1;
+        let mut scores = [[0i16; BINS - 6]; LAST_ROW / 4 + 1];
         for block in 0..5 {
-            for (index, &tone) in SYNC[block % 2].iter().enumerate() {
-                let levels = self.levels(row, bin, block * 38 + index);
-                score += 4 * levels[tone] - levels.iter().sum::<i32>();
+            for n in 0..starts + 7 {
+                let row = residue + symbol_row(block * 38) + n * 4;
+                let levels = self.spectrum.sync_levels(row);
+                for t in n.saturating_sub(7)..starts.min(n + 1) {
+                    let offset = SYNC[block % 2][n - t] * 2;
+                    for (b, score) in scores[t].iter_mut().enumerate() {
+                        // At most 40 * 3 * 255 = 30,600 in either direction.
+                        *score += 4 * levels[b + offset]
+                            - levels[b]
+                            - levels[b + 2]
+                            - levels[b + 4]
+                            - levels[b + 6];
+                    }
+                }
             }
         }
-        score
+        for bin in 0..BINS - 6 {
+            let t = (0..starts).max_by_key(|&t| scores[t][bin]).unwrap();
+            let peak = Candidate {
+                bin,
+                row: residue + 4 * t,
+                score: i32::from(scores[t][bin]),
+            };
+            let pos = search
+                .best
+                .partition_point(|other| other.score >= peak.score);
+            if pos == search.best.len() {
+                continue;
+            }
+            let end = search
+                .best
+                .iter()
+                .position(|other| other.bin == bin && other.score > 0)
+                .unwrap_or(search.best.len() - 1);
+            if pos <= end {
+                search.best[pos..=end].rotate_right(1);
+                search.best[pos] = peak;
+            }
+        }
     }
 
     fn search_step<const N: usize>(
-        &self,
+        &mut self,
         search: &mut Search,
         messages: &mut heapless::Vec<Message, N>,
     ) -> bool {
-        const LAST_ROW: usize = ROWS - 1 - symbol_row(FRAME_SYMBOLS - 1);
-        const BIN_COUNT: usize = BINS - 6;
         if !self.spectrum.complete() || messages.len() >= 16 || messages.is_full() {
             return true;
         }
-
-        if search.cursor < BIN_COUNT {
-            let end = (search.cursor + 8).min(BIN_COUNT);
-            for bin in search.cursor..end {
-                let peak = (0..=LAST_ROW)
-                    .map(|row| Candidate {
-                        bin,
-                        row,
-                        score: self.sync_score(row, bin),
-                    })
-                    .max_by_key(|candidate| candidate.score)
-                    .unwrap();
-                let pos = search
-                    .best
-                    .partition_point(|other| other.score >= peak.score);
-                if pos < search.best.len() {
-                    search.best[pos..].rotate_right(1);
-                    search.best[pos] = peak;
-                }
-            }
-            search.cursor = end;
+        let step = search.cursor;
+        search.cursor += 1;
+        if step < 4 {
+            self.acquire(search, step);
             return false;
         }
-
-        let i = search.cursor - BIN_COUNT;
+        let i = step - 4;
         let Some(&candidate) = search.best.get(i) else {
             return true;
         };
-        if candidate.score < 300 {
+        if candidate.score == 0 {
             return true;
         }
-        search.cursor += 1;
-        if search.best[..i]
-            .iter()
-            .any(|other| other.bin.abs_diff(candidate.bin) <= 1)
-        {
+        if search.best[..i].iter().any(|other| {
+            other.bin.abs_diff(candidate.bin) <= 1 && other.row.abs_diff(candidate.row) <= 3
+        }) {
             return false;
         }
-        // A neighboring sync row or frequency bin can produce more reliable code bits.
-        for (bin_delta, row_delta) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let bin = candidate.bin.saturating_add_signed(bin_delta).min(BINS - 7);
-            let row = candidate.row.saturating_add_signed(row_delta).min(LAST_ROW);
-            if let Some(message) =
-                self.decode_candidate(row, bin, i < 4 && bin_delta == 0 && row_delta == 0)
-            {
-                if !messages.iter().any(|other| {
-                    other.audio_hz.abs_diff(message.audio_hz) <= 3 && other.text == message.text
-                }) {
-                    let _ = messages.push(message);
-                }
-                break;
-            }
+        if let Some(message) = self.decode_candidate(candidate)
+            && !messages.iter().any(|other| {
+                other.audio_hz.abs_diff(message.audio_hz) <= 3 && other.text == message.text
+            })
+        {
+            let _ = messages.push(message);
         }
         false
     }
 
-    fn decode_candidate(&self, row: usize, bin: usize, refine: bool) -> Option<Message> {
-        let mut metrics = [0i16; CODE_BITS];
-        for (index, pair) in metrics.chunks_exact_mut(2).enumerate() {
-            let symbol = index + 8 * (index / 30 + 1);
-            let [a, b, c, d] = self.levels(row, bin, symbol);
-            pair[0] = (a.max(b) - c.max(d)) as i16;
-            pair[1] = (a.max(d) - b.max(c)) as i16;
-        }
-        let payload = decode_bits(metrics).or_else(|| {
-            if !refine || row == 0 || row + symbol_row(FRAME_SYMBOLS - 1) + 1 >= ROWS {
-                return None;
-            }
-            // The adjacent quarter-symbol windows overlap the same transmission.
-            // One bounded retry combines their energy and both tones for each bit.
-            for (index, pair) in metrics.chunks_exact_mut(2).enumerate() {
-                let symbol = index + 8 * (index / 30 + 1);
-                let before = self.levels(row - 1, bin, symbol);
-                let center = self.levels(row, bin, symbol);
-                let after = self.levels(row + 1, bin, symbol);
-                let [a, b, c, d] =
-                    core::array::from_fn(|j| 5 * center[j] + 2 * (before[j] + after[j]));
-                pair[0] = ((2 * (a.max(b) - c.max(d)) + a + b - c - d) / 9) as i16;
-                pair[1] = ((2 * (a.max(d) - b.max(c)) + a + d - b - c) / 9) as i16;
-            }
-            decode_bits(metrics)
-        })?;
-        let audio_hz =
-            12_000.0 / PERIOD as f32 + (bin as f32 - (BINS / 2) as f32) * RATE / FFT as f32;
+    #[inline(never)]
+    fn decode_candidate(&self, candidate: Candidate) -> Option<Message> {
+        let mut tones = [[Iq::default(); 4]; FRAME_SYMBOLS];
+        let (start, frequency) = self.demodulate(candidate, &mut tones);
+        let (payload, snr) = recover(&tones)?;
         Some(Message {
             text: unpack(payload)?,
-            audio_hz: (audio_hz + 0.5) as u16,
-            start_ms: Some(crate::lionel_wspr::row_start_ms(row)),
-            snr_db: None,
+            audio_hz: (frequency + 0.5) as u16,
+            // FIR and image-rejection delay minus the decimator sampling offset.
+            start_ms: Some(((start as i32 * 1025 - 103) / 12) as i16),
+            snr_db: Some(snr),
         })
     }
+
+    // Release the 8-samples/symbol buffer before the LDPC step so the
+    // two large stack frames never overlap on the receiver's second core.
+    #[inline(never)]
+    fn demodulate(&self, candidate: Candidate, tones: &mut Tones) -> (usize, f32) {
+        // Mix to the midpoint of the four tones. A symbol spans 256.25
+        // narrowband samples. Round absolute boundaries for 8 samples per
+        // symbol so that the last sync burst is still in phase.
+        let base = (candidate.bin as f32 - (BINS / 2) as f32) * RATE / FFT as f32;
+        let step = Iq::angle(-TAU * (base + 1.5 * BAUD) / RATE);
+        let mut phase = Iq { i: 1.0, q: 0.0 };
+        let mut raw = self.spectrum.samples();
+        let mut data = [Iq::default(); SAMPLES];
+        // A 127-tap symmetric Blackman-windowed sinc (5.7 Hz cutoff
+        // at 375 Hz) rejects strong stations that would fold into the
+        // four tones when we downsample. Evaluate only retained samples.
+        const FIR: [f32; 64] = [
+            6.0845941e-19,
+            -1.3421301e-05,
+            -6.8243399e-05,
+            -1.8646276e-04,
+            -3.9004938e-04,
+            -7.0058496e-04,
+            -1.1388075e-03,
+            -1.7240451e-03,
+            -2.4735257e-03,
+            -3.4015560e-03,
+            -4.5185697e-03,
+            -5.8300504e-03,
+            -7.3353477e-03,
+            -9.0264074e-03,
+            -1.0886449e-02,
+            -1.2888633e-02,
+            -1.4994756e-02,
+            -1.7154041e-02,
+            -1.9302058e-02,
+            -2.1359862e-02,
+            -2.3233371e-02,
+            -2.4813081e-02,
+            -2.5974141e-02,
+            -2.6576840e-02,
+            -2.6467564e-02,
+            -2.5480222e-02,
+            -2.3438175e-02,
+            -2.0156661e-02,
+            -1.5445709e-02,
+            -9.1134988e-03,
+            -9.7013826e-04,
+            9.1682155e-03,
+            2.1474963e-02,
+            3.6108487e-02,
+            5.3207493e-02,
+            7.2886382e-02,
+            9.5230767e-02,
+            1.2029325e-01,
+            1.4808961e-01,
+            1.7859545e-01,
+            2.1174350e-01,
+            2.4742162e-01,
+            2.8547163e-01,
+            3.2568897e-01,
+            3.6782334e-01,
+            4.1158026e-01,
+            4.5662365e-01,
+            5.0257933e-01,
+            5.4903943e-01,
+            5.9556773e-01,
+            6.4170565e-01,
+            6.8697905e-01,
+            7.3090545e-01,
+            7.7300168e-01,
+            8.1279185e-01,
+            8.4981528e-01,
+            8.8363442e-01,
+            9.1384247e-01,
+            9.4007059e-01,
+            9.6199451e-01,
+            9.7934039e-01,
+            9.9188985e-01,
+            9.9948394e-01,
+            1.0020261e+00,
+        ];
+        let mut ring = [Iq::default(); 128];
+        let mut pos = 0;
+        for (i, sample) in data.iter_mut().enumerate() {
+            let end = (i * 1025 + 16) / 32 + 16 + 64;
+            while pos < end {
+                ring[pos % 128] = raw.next().unwrap_or_default().mul(phase);
+                phase = phase.mul(step);
+                pos += 1;
+            }
+            let mid = ring[(pos - 64) % 128];
+            sample.i = mid.i * FIR[63];
+            sample.q = mid.q * FIR[63];
+            for j in 0..63 {
+                let a = ring[(pos - 127 + j) % 128];
+                let b = ring[(pos - 1 - j) % 128];
+                sample.i += (a.i + b.i) * FIR[j];
+                sample.q += (a.q + b.q) * FIR[j];
+            }
+        }
+        let filters = core::array::from_fn(|k| {
+            core::array::from_fn(|j| Iq::angle(-TAU * (k as f32 - 1.5) * (j as f32 + 0.5) / 8.0))
+        });
+        let (start, delta) = refine(&data, candidate.row * 2, &filters);
+        let frame = &mut data[start..][..FRAME_SYMBOLS * 8];
+        let step = Iq::angle(-TAU * delta / (8.0 * BAUD));
+        let mut phase = Iq { i: 1.0, q: 0.0 };
+        for sample in frame.iter_mut() {
+            *sample = sample.mul(phase);
+            phase = phase.mul(step);
+        }
+        for (i, symbol) in tones.iter_mut().enumerate() {
+            *symbol = core::array::from_fn(|k| correlate(frame, i, &filters[k]));
+        }
+        (start, 12_000.0 / PERIOD as f32 + base + delta)
+    }
+}
+
+const BAUD: f32 = 12_000.0 / 8200.0;
+const SAMPLES: usize = (ROWS + 3) * 2048 / 1025;
+type Tones = [[Iq; 4]; FRAME_SYMBOLS];
+
+fn energy(z: Iq) -> f32 {
+    z.i * z.i + z.q * z.q
+}
+
+fn correlate(frame: &[Iq], sym: usize, filter: &[Iq; 8]) -> Iq {
+    let mut total = Iq::default();
+    for (&sample, &tap) in frame[sym * 8..].iter().zip(filter) {
+        let v = sample.mul(tap);
+        total.i += v.i;
+        total.q += v.q;
+    }
+    // With the mixer at tone 1.5, every tone advances half a cycle
+    // modulo one cycle per symbol. Undo that common phase reversal.
+    if sym % 2 != 0 {
+        total.i = -total.i;
+        total.q = -total.q;
+    }
+    total
+}
+
+#[inline(never)]
+fn refine(data: &[Iq; SAMPLES], center: usize, filters: &[[Iq; 8]; 4]) -> (usize, f32) {
+    // Coherently combine each sync word. Separate magnitudes allow the
+    // phase and signal strength to vary between widely separated bursts.
+    let mut best = (0.0, center, 0.0);
+    for start in center.saturating_sub(3)..=(center + 3).min(SAMPLES - FRAME_SYMBOLS * 8) {
+        let mut sync = [[Iq::default(); 8]; 5];
+        for (b, word) in sync.iter_mut().enumerate() {
+            for (j, z) in word.iter_mut().enumerate() {
+                *z = correlate(&data[start..], 38 * b + j, &filters[SYNC[b % 2][j]]);
+            }
+        }
+        for k in -12..=12 {
+            let step = Iq::angle(-TAU * k as f32 / 32.0);
+            let mut score = 0.0;
+            for word in &sync {
+                let mut z = Iq::default();
+                for &v in word {
+                    z = z.mul(step);
+                    z.i += v.i;
+                    z.q += v.q;
+                }
+                score += libm::sqrtf(energy(z));
+            }
+            if score > best.0 {
+                best = (score, start, -k as f32 * BAUD / 32.0);
+            }
+        }
+    }
+    (best.1, best.2)
+}
+
+fn data_symbol(n: usize) -> usize {
+    n + 8 * (n / 30 + 1)
+}
+
+#[inline(never)]
+fn recover(tones: &Tones) -> Option<(u64, i8)> {
+    let mut signal = 0.0;
+    let mut noise = 0.0;
+    let mut hits = 0;
+    for block in 0..5 {
+        for (j, &k) in SYNC[block % 2].iter().enumerate() {
+            let p = tones[block * 38 + j].map(energy);
+            signal += p[k];
+            noise += p.iter().sum::<f32>() - p[k];
+            hits += usize::from(p.iter().all(|&x| x <= p[k]));
+        }
+    }
+    if hits < 14 || signal <= 0.0 {
+        return None;
+    }
+    // Average off-tone energy per sync symbol is the noise in one
+    // matched-filter bin. Express the estimate in a 2500 Hz bandwidth.
+    let ratio = (3.0 * signal / noise.max(1e-20) - 1.0).max(0.01);
+    let snr = libm::roundf(10.0 * libm::log10f(ratio * BAUD / 2500.0)) as i8;
+    let scale = 48.0 / libm::sqrtf((signal + noise) / 160.0);
+    let mut metrics = [0i16; CODE_BITS];
+    for (n, pair) in metrics.chunks_exact_mut(2).enumerate() {
+        let [a, b, c, d] = tones[data_symbol(n)].map(|z| libm::sqrtf(energy(z)));
+        pair[0] = ((a.max(b) - c.max(d)) * scale) as i16;
+        pair[1] = ((a.max(d) - b.max(c)) * scale) as i16;
+    }
+    if let Some(v) = decode_bits(metrics) {
+        return Some((v, snr));
+    }
+    // Every possible tone advances the same phase at the next symbol
+    // boundary. Treat the sum of the four matched outputs as a noisy
+    // pilot on data symbols and give known sync tones four times the
+    // weight. Use a fine grid since 0.01 Hz is a full turn in this slot.
+    let mut best = 0.0;
+    let mut reference = Iq::default();
+    let mut step = Iq::default();
+    let mut pilots = [Iq::default(); FRAME_SYMBOLS];
+    for (i, pilot) in pilots.iter_mut().enumerate() {
+        if i % 38 < 8 {
+            let z = tones[i][SYNC[i / 38 % 2][i % 38]];
+            *pilot = Iq {
+                i: z.i * 4.0,
+                q: z.q * 4.0,
+            };
+        } else {
+            for z in tones[i] {
+                pilot.i += z.i;
+                pilot.q += z.q;
+            }
+        }
+    }
+    // 1/8 cycle spacing across 160 symbols. The fine search covers
+    // approximately +/- 0.064 Hz after the eight-symbol acquisition.
+    for k in -56..=56 {
+        let turn = Iq::angle(TAU * k as f32 / (FRAME_SYMBOLS as f32 * 8.0));
+        let mut phase = Iq { i: 1.0, q: 0.0 };
+        let mut total = Iq::default();
+        for pilot in &pilots {
+            let v = pilot.mul(phase);
+            total.i += v.i;
+            total.q += v.q;
+            phase = phase.mul(turn);
+        }
+        let score = energy(total);
+        if score > best {
+            best = score;
+            step = turn;
+            reference = total;
+        }
+    }
+    // Only spend a soft LDPC pass on a distinct coherent peak.
+    if best > 12.0 * pilots.iter().map(|z| energy(*z)).sum::<f32>() {
+        let gain = 2.0 * 16.0 * libm::sqrtf(ratio.max(1.0) / (noise / 120.0).max(1e-20))
+            / libm::sqrtf(best);
+        let mut soft = [[0i16; 4]; 120];
+        let mut phase = Iq {
+            i: reference.i * gain,
+            q: -reference.q * gain,
+        };
+        for (i, symbol) in tones.iter().enumerate() {
+            if i % 38 >= 8 {
+                let j = i - 8 * (i / 38 + 1);
+                soft[j] = symbol.map(|z| z.mul(phase).i.clamp(-240.0, 240.0) as i16);
+            }
+            phase = phase.mul(step);
+        }
+        if let Some(v) = soft_decode(soft) {
+            return Some((v, snr));
+        }
+    }
+    // If phase wandered over the frame, try local nine-symbol windows.
+    decode_bits(phase_metrics(tones, 4, scale)).map(|v| (v, snr))
+}
+
+// Test a small set of possible carrier phases over sliding symbol windows.
+// For each phase, maximize over the unknown surrounding data, constraining
+// sync symbols to their known tones. Retain the best score for either
+// value of each Gray-coded bit. No sequence tree or extra audio buffer.
+#[inline(never)]
+fn phase_metrics(tones: &Tones, radius: usize, scale: f32) -> [i16; CODE_BITS] {
+    let mut scores = [[f32::NEG_INFINITY; 4]; CODE_BITS / 2];
+    for p in 0..12 {
+        let phase = Iq::angle(TAU * p as f32 / 12.0);
+        let proj = |z: Iq| z.i * phase.i + z.q * phase.q;
+        let mut sum = [0.0; FRAME_SYMBOLS + 1];
+        for (i, y) in tones.iter().enumerate() {
+            let v = if i % 38 < 8 {
+                proj(y[SYNC[i / 38 % 2][i % 38]])
+            } else {
+                y.map(proj).into_iter().fold(f32::NEG_INFINITY, f32::max)
+            };
+            sum[i + 1] = sum[i] + v;
+        }
+        for (n, best) in scores.iter_mut().enumerate() {
+            let i = data_symbol(n);
+            let rest = sum[(i + radius + 1).min(FRAME_SYMBOLS)]
+                - sum[i.saturating_sub(radius)]
+                - (sum[i + 1] - sum[i]);
+            for (v, &z) in best.iter_mut().zip(&tones[i]) {
+                *v = v.max(rest + proj(z));
+            }
+        }
+    }
+    let mut metrics = [0i16; CODE_BITS];
+    for (pair, [a, b, c, d]) in metrics.chunks_exact_mut(2).zip(scores) {
+        pair[0] = ((a.max(b) - c.max(d)) * scale) as i16;
+        pair[1] = ((a.max(d) - b.max(c)) * scale) as i16;
+    }
+    metrics
+}
+fn logadd(a: i16, b: i16) -> i16 {
+    // log(exp(a) + exp(b)), in units of 1/16 nat.
+    const C: [i16; 33] = [
+        11, 10, 9, 8, 8, 7, 6, 6, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
+        0, 0, 0,
+    ];
+    a.max(b) + C[((a.abs_diff(b) as usize + 1) / 2).min(32)]
+}
+fn combine(a: i16, b: i16) -> i16 {
+    logadd(a + b, 0) - logadd(a, b)
+}
+
+#[inline(never)]
+fn soft_decode(soft: [[i16; 4]; 120]) -> Option<u64> {
+    // Layered sum-product. Every third iteration, pass just the
+    // extrinsic bit information back to the four-tone demapper.
+    // Tone order in each symbol is 00, 01, 11, 10. Only a codeword
+    // passing every parity check and the original CRC can be published.
+    let mut belief = [0i16; CODE_BITS];
+    let mut prior = [0i16; CODE_BITS];
+    let mut check_msgs = [[0i16; 5]; 166];
+    for iter in 0..45 {
+        if iter % 3 == 0 {
+            for (j, &[a, b, c, d]) in soft.iter().enumerate() {
+                let x = 2 * j;
+                let y = x + 1;
+                let lx = (belief[x] - prior[x]).clamp(-160, 160);
+                let ly = (belief[y] - prior[y]).clamp(-160, 160);
+                let px = logadd(a + ly, b) - logadd(d + ly, c);
+                let py = logadd(a + lx, d) - logadd(b + lx, c);
+                belief[x] += px - prior[x];
+                belief[y] += py - prior[y];
+                prior[x] = px;
+                prior[y] = py;
+            }
+        }
+        let mut bad = 0;
+        for (row, msgs) in CHECKS.iter().zip(&mut check_msgs) {
+            let mut inb = [0i16; 5];
+            let mut prefix = [0i16; 5];
+            let mut n = 0;
+            let mut parity = false;
+            for (k, &bit) in row.iter().enumerate() {
+                if bit == 0 {
+                    break;
+                }
+                let x = belief[bit as usize - 1];
+                parity ^= x < 0;
+                inb[k] = (x - msgs[k]).clamp(-256, 256);
+                prefix[k] = if k == 0 {
+                    inb[k]
+                } else {
+                    combine(prefix[k - 1], inb[k])
+                };
+                n += 1;
+            }
+            bad += usize::from(parity);
+            let mut tail = 0;
+            for k in (0..n).rev() {
+                let idx = row[k] as usize - 1;
+                let out = if k == 0 {
+                    tail
+                } else if k == n - 1 {
+                    prefix[k - 1]
+                } else {
+                    combine(prefix[k - 1], tail)
+                };
+                tail = if k == n - 1 {
+                    inb[k]
+                } else {
+                    combine(tail, inb[k])
+                };
+                belief[idx] += out - msgs[k];
+                msgs[k] = out;
+            }
+        }
+        if bad < 12 {
+            let bits = belief.map(|x| x < 0);
+            if CHECKS.iter().all(|row| {
+                !row.iter()
+                    .take_while(|&&v| v != 0)
+                    .fold(false, |a, &v| a ^ bits[v as usize - 1])
+            }) {
+                return verified_payload(&bits);
+            }
+        }
+        if iter >= 12 && bad > 50 {
+            break;
+        }
+    }
+    None
 }
 
 fn verified_payload(bits: &[bool; CODE_BITS]) -> Option<u64> {
@@ -416,7 +800,15 @@ mod tests {
     fn reference_and_empty_slots() {
         let mut memory = std::vec![MaybeUninit::uninit(); Decoder::WORKSPACE_WORDS];
         let mut decoder = Decoder::new(&mut memory).unwrap();
-        for (base, amplitude) in [(1542.4, 420.0), (508.2, 420.0), (1542.4, 0.0)] {
+        // At this noise level 90 counts is about -29 dB in 2.5 kHz.
+        // Both weak cases require the phase-preserving decoder.
+        for (base, amplitude) in [
+            (1542.4, 420.0),
+            (508.2, 420.0),
+            (1542.4, 90.0),
+            (508.2, 90.0),
+            (1542.4, 0.0),
+        ] {
             decoder.reset();
             let mut phase = 0.0f64;
             let mut rng = 7u32;
@@ -441,6 +833,11 @@ mod tests {
                 assert!(messages.is_empty());
             } else {
                 assert_eq!(messages.len(), 1, "{messages:?}");
+                let expected = if amplitude < 100.0 { -29 } else { -16 };
+                assert!(
+                    messages[0].snr_db.unwrap().abs_diff(expected) <= 3,
+                    "{messages:?}"
+                );
                 assert!(
                     messages
                         .iter()
