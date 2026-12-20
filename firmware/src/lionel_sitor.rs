@@ -180,7 +180,12 @@ impl Decoder {
                 } else {
                     let error =
                         (self.phase + BIT_SAMPLES / 2).rem_euclid(BIT_SAMPLES) - BIT_SAMPLES / 2;
-                    self.phase = (self.phase - (error / 3).clamp(-10, 10)).rem_euclid(BIT_SAMPLES);
+                    // Once locked, correct only near a bit boundary. An
+                    // in-bit noise edge must never jump past the slice at 80.
+                    if self.polarity.is_none() || error.abs() <= BIT_SAMPLES / 4 {
+                        self.phase =
+                            (self.phase - (error / 3).clamp(-10, 10)).rem_euclid(BIT_SAMPLES);
+                    }
                 }
                 self.level = Some(high);
             }
@@ -189,6 +194,10 @@ impl Decoder {
         self.phase = (self.phase + 1) % BIT_SAMPLES;
         // Average across the centre of each bit. Keep the clock running
         // through a short fade so the repeated word stays five symbols away.
+        if self.phase == 40 {
+            self.vote = 0.0;
+            self.weight = 0.0;
+        }
         if (40..=80).contains(&self.phase) {
             self.vote += signal;
             self.weight += power;
@@ -199,8 +208,6 @@ impl Decoder {
         let confidence = (127.0 * self.vote
             / self.weight.max(41.0 * (0.25 * self.energy).max(1e-4)))
         .clamp(-127.0, 127.0) as i8;
-        self.vote = 0.0;
-        self.weight = 0.0;
         self.bit(confidence)
     }
 
@@ -357,6 +364,23 @@ mod tests {
             assert!(d.page(0).ends_with("ZC"));
             assert_eq!(d.recovered, 1);
         }
+    }
+
+    #[test]
+    fn in_bit_interference_cannot_skip_a_decision() {
+        let mut d = Decoder {
+            phase: 75,
+            level: Some(false),
+            polarity: Some(false),
+            ..Decoder::default()
+        };
+        // Force a late crossing in the correlation output, five samples
+        // before slicing. It is too far from the expected bit boundary.
+        d.tones.sum[2] = 1.;
+        for _ in 0..5 {
+            d.push(0);
+        }
+        assert_eq!(d.bits, 1);
     }
 
     #[test]
