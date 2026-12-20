@@ -1,7 +1,8 @@
-//! Receive and format JS8 Normal frames with the shared FT8 acquisition path.
+//! Receive and format JS8 frames with the shared FT8 acquisition path.
 use core::{fmt::Write, mem::MaybeUninit};
 use heapless::String;
 
+use crate::lionel_decoder::DecoderKind;
 use crate::lionel_ft8::{self, Message};
 
 #[path = "third_party/js8call/tables.rs"]
@@ -14,6 +15,8 @@ const ALPHABET: &[u8; 39] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ /@";
 const WIRE: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+";
 
 pub struct Decoder<'a> {
+    slots_per_day: u64,
+    tolerance_hz: u16,
     monitor: lionel_ft8::Decoder<'a>,
     assemblies: heapless::Vec<Assembly, 8>,
 }
@@ -26,8 +29,15 @@ struct Assembly {
 
 impl<'a> Decoder<'a> {
     pub fn new(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
+        Self::with_speed(memory, DecoderKind::Js8)
+    }
+
+    pub fn with_speed(memory: &'a mut [MaybeUninit<u64>], kind: DecoderKind) -> Option<Self> {
         Some(Self {
-            monitor: lionel_ft8::Decoder::js8(memory)?,
+            slots_per_day: 86_400_000_000 / kind.slot_period_us()?,
+            // The same turbo frame can be recovered in adjacent 10 Hz bins.
+            tolerance_hz: if kind == DecoderKind::Js8Turbo { 12 } else { 6 },
+            monitor: lionel_ft8::Decoder::js8(memory, kind)?,
             assemblies: heapless::Vec::new(),
         })
     }
@@ -41,9 +51,15 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn messages(&mut self, slot: u64, mut active: impl FnMut() -> bool) -> heapless::Vec<Message, 16> {
-        self.monitor.prepare();
+        // Yield between sync offsets so core 1 can drain the audio queue
+        // during acquisition, even on a PSRAM-backed grid.
+        while !self.monitor.js8_prepare_slice() {
+            if !active() {
+                return heapless::Vec::new();
+            }
+        }
         self.assemblies
-            .retain(|entry| (entry.slot + 1) % 5760 == slot);
+            .retain(|entry| (entry.slot + 1) % self.slots_per_day == slot);
         let mut result = heapless::Vec::<Message, 16>::new();
         let mut seen = heapless::Vec::<(u16, [bool; 75]), 16>::new();
         let mut metrics = [0i16; 174];
@@ -56,7 +72,7 @@ impl<'a> Decoder<'a> {
             };
             if seen
                 .iter()
-                .any(|(hz, bits)| hz.abs_diff(audio_hz) <= 6 && *bits == frame)
+                .any(|(hz, bits)| hz.abs_diff(audio_hz) <= self.tolerance_hz && *bits == frame)
             {
                 continue;
             }
@@ -105,7 +121,7 @@ impl<'a> Decoder<'a> {
             .assemblies
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.audio_hz.abs_diff(audio_hz) <= 8)
+            .filter(|(_, entry)| entry.audio_hz.abs_diff(audio_hz) <= self.tolerance_hz.max(8))
             .min_by_key(|(_, entry)| entry.audio_hz.abs_diff(audio_hz))
             .map(|(index, _)| index);
         if first {
@@ -355,7 +371,7 @@ mod tests {
     use super::*;
 
     fn replay(tones: &[u8; 79], expected: &str) {
-        let mut memory = std::vec![MaybeUninit::uninit(); 26_000];
+        let mut memory = std::vec![MaybeUninit::uninit(); lionel_ft8::Decoder::other_workspace_words()];
         let mut rx = Decoder::new(&mut memory).unwrap();
         let mut phase = 0.0f64;
         let mut state = 3u32;
@@ -395,7 +411,7 @@ mod tests {
 
     #[test]
     fn combines_text_in_adjacent_slots_without_crossing_a_gap() {
-        let mut memory = std::vec![MaybeUninit::uninit(); 26_000];
+        let mut memory = std::vec![MaybeUninit::uninit(); lionel_ft8::Decoder::other_workspace_words()];
         let mut decoder = Decoder::new(&mut memory).unwrap();
         assert!(decoder.assemble(1500, 0, true, false, "HELLO ").is_none());
         assert!(decoder.assemble(1506, 1, false, false, "VIA ").is_none());
@@ -419,5 +435,42 @@ mod tests {
             b"4256130542317501156442245536562074734256130604237777777777777777777306504256130",
             "E T",
         );
+    }
+    #[test]
+    fn modified_sync_words_and_speed_specific_clocks() {
+        let tones = b"0623541321336535311151245071612040141502364416317177345703224517057367522506413";
+        for (kind, symbol, delay) in [
+            (DecoderKind::Js8Fast, 1200, 200),
+            (DecoderKind::Js8Turbo, 600, 100),
+            (DecoderKind::Js8Slow, 3840, 500),
+        ] {
+            let mut memory = std::vec![MaybeUninit::uninit(); kind.timed_state_words().unwrap()];
+            let mut rx = Decoder::with_speed(&mut memory, kind).unwrap();
+            let start = 12 * (1000 + delay);
+            let mut phase = 0.0f64;
+            let mut state = 342u32;
+            let mut filled = false;
+            for n in 0usize..(1 + 86_400 / rx.slots_per_day) as usize * 12000 {
+                let signal = n.checked_sub(start).and_then(|i| tones.get(i / symbol))
+                    .map_or(0.0, |tone| {
+                        phase += core::f64::consts::TAU * (1468.43 / 12000. + f64::from(tone - b'0') / symbol as f64);
+                        phase %= core::f64::consts::TAU;
+                        libm::sin(phase) * 1450.
+                    });
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = f64::from((state >> 16) as i32 - 32768) * 0.13;
+                if rx.push((signal + noise) as i16) {
+                    filled = true;
+                    break;
+                }
+            }
+            assert!(filled, "{kind:?}");
+            let messages = rx.messages(0, || true);
+            assert_eq!(messages.len(), 1, "{kind:?} {messages:?}");
+            let msg = &messages[0];
+            assert_eq!(msg.text, "HELLO VIA JS8", "{kind:?}");
+            assert!(msg.audio_hz.abs_diff(1468) <= 6, "{kind:?} {msg:?}");
+            assert!(msg.start_ms.unwrap().abs_diff((start/12) as i16) <= (symbol/24) as u16);
+        }
     }
 }

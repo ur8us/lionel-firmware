@@ -19,6 +19,9 @@
 #define FT2_CANDIDATES 32
 #define FT8_WATERFALL_BYTES (FT8_BLOCKS * NBINS * 4)
 #define FT8_LATE_WATERFALL_BYTES (FT8_LATE_BLOCKS * NBINS * 4)
+// All JS8 speeds use the same arena. The largest grid is Normal.
+#define JS8_GRID_BYTES (93 * 432 * 4)
+enum { JS8_NORMAL = 2, JS8_FAST = 5, JS8_TURBO = 6, JS8_SLOW = 7 };
 #define OTHER_WATERFALL_BYTES (MAX_BLOCKS * 144 * 4)
 #define FTX_SYNC_PEAKS 192
 #define DECODE_CANDIDATES 64
@@ -76,7 +79,8 @@ typedef struct {
     unsigned retry_candidate;
     uint32_t deferred_retries;
     unsigned deep_pass;
-    bool ft4, js8, prepared, capture_deep, bounded_residual, late_auxiliary;
+    uint8_t js8;
+    bool ft4, prepared, capture_deep, bounded_residual, late_auxiliary;
     int unpacked, suppressed, rebuilt;
     unsigned deep_messages, assisted_messages, call_index, call_targets;
     ft8_call_history_t calls;
@@ -126,9 +130,11 @@ size_t lionel_ft_hot_bytes(int mode)
     return sizeof(lionel_ft8_t) + FT8_WATERFALL_BYTES / 4;
 }
 
+_Static_assert(sizeof(lionel_ft8_t) + JS8_GRID_BYTES + 24000 <= 234 * 1024,
+               "JS8 and history must fit in the shared arena without PSRAM");
 size_t lionel_ftx_other_workspace_bytes(void)
 {
-    return sizeof(lionel_ft8_t) + OTHER_WATERFALL_BYTES;
+    return sizeof(lionel_ft8_t) + JS8_GRID_BYTES;
 }
 
 _Static_assert(sizeof(lionel_ft8_t) + MAX_BLOCKS * 580 + OTHER_WATERFALL_BYTES + 24000 <= 234 * 1024,
@@ -147,20 +153,27 @@ size_t lionel_ft2_workspace_bytes(void)
 void lionel_ft8_reset(lionel_ft8_t *decoder)
 {
     decoder->bounded_residual = false;
-    int frequency_osr = decoder->js8 ? 1 : 2;
+    int frequency_osr = decoder->js8 == JS8_SLOW ? 1 : 2;
     const int time_osr = 2;
-    int bins = decoder->ft4 ? decoder->symbol_samples / 4 : decoder->js8 ? 432 : NBINS;
+    int bins = decoder->ft4 ? decoder->symbol_samples / 4 : NBINS;
     // FT2 includes the receiver's one-second pre-roll plus up to
     // 3.5 seconds of the slot, in the same workspace used by FT4.
     int blocks = decoder->symbol_samples == 288 ? FT2_BLOCKS : decoder->ft4 ? MAX_BLOCKS :
-                 decoder->js8 ? 93 : decoder->late_auxiliary ? FT8_LATE_BLOCKS : FT8_BLOCKS;
+                 decoder->late_auxiliary ? FT8_LATE_BLOCKS : FT8_BLOCKS;
+    // 0..2700 Hz, two hop phases per symbol. Capture includes pre-roll.
+    if (decoder->js8) {
+        bins = decoder->symbol_samples * 9 / 20;
+        blocks = decoder->js8 == JS8_SLOW ? 90 : decoder->js8 == JS8_TURBO ? 121 :
+                 decoder->js8 == JS8_FAST ? 98 : 93;
+    }
     decoder->wf = (ftx_waterfall_t){
         .max_blocks = blocks,
         .num_blocks = 0, .num_bins = bins,
         .time_osr = time_osr, .freq_osr = frequency_osr, .mag = decoder->waterfall,
         .block_stride = bins * time_osr * frequency_osr,
         .amplitude = decoder->amplitude, .pcm_nibbles = decoder->pcm_nibbles,
-        .protocol = decoder->ft4 ? FTX_PROTOCOL_FT4 : decoder->js8 ? FTX_PROTOCOL_JS8 : FTX_PROTOCOL_FT8,
+        .protocol = decoder->ft4 ? FTX_PROTOCOL_FT4 : decoder->js8 == JS8_NORMAL ? FTX_PROTOCOL_JS8 :
+                    decoder->js8 ? FTX_PROTOCOL_JS8_MODIFIED : FTX_PROTOCOL_FT8,
     };
     if (decoder->wf.protocol == FTX_PROTOCOL_FT8)
         memset(decoder->capture.ft8.pcm_scale, 0, sizeof(decoder->capture.ft8.pcm_scale));
@@ -198,7 +211,7 @@ static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t 
     decoder->residual_pcm = NULL;
     decoder->pcm_nibbles = grid && mode == 0 && !auxiliary ? decoder->storage : NULL;
     decoder->ft4 = mode == 1 || mode == 3;
-    decoder->js8 = mode == 2;
+    decoder->js8 = (mode == JS8_NORMAL || (mode >= JS8_FAST && mode <= JS8_SLOW)) ? mode : 0;
     decoder->four_audio = NULL;
     decoder->four_scales = NULL;
     decoder->late_auxiliary = false;
@@ -214,8 +227,10 @@ static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t 
         decoder->samples = decoder->capture.four.samples;
         decoder->window = decoder->capture.four.weights;
     }
-    decoder->symbol_samples = mode == 3 ? 288 : decoder->ft4 ? 576 : decoder->js8 ? NFFT : NFFT / 2;
-    decoder->fft_size = decoder->ft4 ? 2 * decoder->symbol_samples : NFFT;
+    decoder->symbol_samples = mode == 3 ? 288 : decoder->ft4 ? 576 :
+                              mode == JS8_FAST ? 600 : mode == JS8_TURBO ? 300 :
+                              mode == JS8_SLOW ? NFFT : NFFT / 2;
+    decoder->fft_size = mode == JS8_SLOW ? NFFT : 2 * decoder->symbol_samples;
     size_t fft_bytes = sizeof(decoder->workspace.bytes);
     decoder->fft = kiss_fftr_alloc(decoder->fft_size, 0, decoder->workspace.bytes, &fft_bytes);
     if (!decoder->fft) {
@@ -229,7 +244,7 @@ static lionel_ft8_t *init_decoder(void *memory, size_t bytes, int mode, uint8_t 
     }
     for (int i = 0; i <= decoder->symbol_samples / 2; i++) {
         float s = sinf(3.14159265358979323846f * i / decoder->symbol_samples);
-        decoder->window[i] = (decoder->js8 ? s * s * 2.0f : (0.8f + 0.4f * s * s) * 4.0f) / (32768.f * decoder->symbol_samples);
+        decoder->window[i] = (0.8f + 0.4f * s * s) * (decoder->js8 ? 1.0f : 4.0f) / (32768.f * decoder->symbol_samples);
     }
     lionel_ft8_reset(decoder);
     return decoder;
@@ -350,7 +365,7 @@ int lionel_ft8_push(lionel_ft8_t *decoder, int16_t sample)
         return 1;
     }
     int symbol = decoder->symbol_samples;
-    if (!decoder->js8 && !decoder->ft4 && !ft8_decimate(decoder, &sample)) return 0;
+    if (!decoder->ft4 && !ft8_decimate(decoder, &sample)) return 0;
     decoder->samples[decoder->used++] = sample;
     if (decoder->used == symbol) {
         unsigned hop = decoder->wf.time_osr*decoder->blocks + decoder->phase;
@@ -393,7 +408,7 @@ void lionel_ft8_set_capture_depth(lionel_ft8_t *decoder, bool deep)
 int lionel_ft8_start_after_silence(lionel_ft8_t *decoder, uint32_t samples)
 {
     lionel_ft8_reset(decoder);
-    if (!decoder->js8 && !decoder->ft4) {
+    if (!decoder->ft4) {
         decoder->input_phase = samples & 1;
         samples /= 2;
     }
@@ -448,7 +463,7 @@ static bool prepare_slice(lionel_ft8_t *decoder)
     enum { LATE_PEAKS = 64, LATE_CANDIDATES = 10, FIRST_LATE_SYMBOL = 13 };
     bool refine_peaks = !decoder->js8;
     bool separate_late = decoder->late_auxiliary && decoder->bounded_residual && decoder->deep_pass == 1;
-    int capacity = refine_peaks ? FTX_SYNC_PEAKS : 30;
+    int capacity = refine_peaks ? FTX_SYNC_PEAKS : 40;
     int slice = decoder->search_slice++;
     if (slice == 0) decoder->late_candidates = 0;
     ftx_candidate_t *peaks = decoder->candidates;
@@ -463,7 +478,7 @@ static bool prepare_slice(lionel_ft8_t *decoder)
             peaks += LATE_PEAKS;
         }
     }
-    if (!ftx_search_slice(&decoder->wf, capacity, peaks, refine_peaks ? 4 : 10,
+    if (!ftx_search_slice(&decoder->wf, capacity, peaks, refine_peaks ? 4 : 6,
                           slice, count, NULL)) return false;
     ftx_candidate_t *ordinary = decoder->candidates + (separate_late ? LATE_PEAKS : 0);
     ftx_sort_peaks(ordinary, decoder->candidates_count);
@@ -488,6 +503,11 @@ static bool prepare_slice(lionel_ft8_t *decoder)
     decoder->deferred_retries = 0;
     decoder->prepared = true;
     return true;
+}
+
+bool lionel_js8_prepare_slice(lionel_ft8_t *decoder)
+{
+    return decoder->prepared || prepare_slice(decoder);
 }
 
 int lionel_ft8_prepare(lionel_ft8_t *decoder)
@@ -562,7 +582,7 @@ static int candidate_start_ms(const lionel_ft8_t *decoder, const ftx_candidate_t
 {
     int phases = decoder->wf.time_osr;
     int half_symbols = phases * candidate->time_offset + candidate->time_sub;
-    int rate = decoder->js8 || decoder->ft4 ? 12000 : 6000;
+    int rate = decoder->ft4 ? 12000 : 6000;
     return half_symbols * decoder->symbol_samples * 1000 / (phases * rate);
 }
 
@@ -920,7 +940,7 @@ int lionel_ft8_next(lionel_ft8_t *decoder, char out[FTX_MAX_MESSAGE_LENGTH], int
     return result;
 }
 
-// JS8 Normal shares the FT8 Costas sequence and tone spacing. Its data
+// JS8 submodes have their own sync words and tone spacing. Their data
 // tones carry binary indices, with a different LDPC code and CRC.
 int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz, int *start_ms)
 {
@@ -932,7 +952,8 @@ int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz, int *
         for (int symbol = 0; symbol < 58; ++symbol) {
             int row = candidate->time_offset + symbol + (symbol < 29 ? 7 : 14);
             const uint8_t *levels = decoder->waterfall + row * decoder->wf.block_stride
-                + candidate->time_sub * decoder->wf.num_bins + candidate->freq_offset;
+                + (candidate->time_sub * decoder->wf.freq_osr + candidate->freq_sub) * decoder->wf.num_bins
+                + candidate->freq_offset;
             for (int bit = 0; bit < 3; ++bit) {
                 int strongest[2] = {0, 0};
                 for (int tone = 0; tone < 8; ++tone) {
@@ -943,7 +964,8 @@ int lionel_js8_candidate(lionel_ft8_t *decoder, int16_t out[174], int *hz, int *
             }
         }
         *start_ms = candidate_start_ms(decoder, candidate);
-        *hz = (int)(candidate->freq_offset * 6.25f + 0.5f);
+        int bin = candidate->freq_offset * decoder->wf.freq_osr + candidate->freq_sub;
+        *hz = (bin * 6000 + decoder->fft_size / 2) / decoder->fft_size;
         return 1;
     }
     return 0;

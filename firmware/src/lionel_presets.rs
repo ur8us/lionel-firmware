@@ -138,7 +138,7 @@ pub fn for_decoder(kind: DecoderKind) -> &'static [Preset] {
         DecoderKind::Fst4w => &FST4W,
         DecoderKind::Mt63 => MT63,
         DecoderKind::Sitor => SITOR,
-        DecoderKind::Js8 => JS8,
+        DecoderKind::Js8 | DecoderKind::Js8Fast | DecoderKind::Js8Turbo | DecoderKind::Js8Slow => JS8,
         _ => &[],
     }
 }

@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn lionel_ft8_install_tail(grid: *mut u8, grid_bytes: usize, tail: *const u8, tail_bytes: usize);
     fn lionel_ft8_start_after_silence(decoder: *mut c_void, samples: u32) -> i32;
     fn lionel_ft8_prepare(decoder: *mut c_void) -> i32;
+    fn lionel_js8_prepare_slice(decoder: *mut c_void) -> bool;
     fn lionel_js8_candidate(decoder: *mut c_void, metrics: *mut i16, hz: *mut i32, start_ms: *mut i32) -> i32;
     fn lionel_ft8_slot(decoder: *mut c_void, slot: u32, tuning: u32);
     fn lionel_ft8_assisted_messages(decoder: *const c_void) -> u32;
@@ -132,8 +133,15 @@ impl<'a> Decoder<'a> {
         Self::with_mode(memory, 3)
     }
 
-    pub(crate) fn js8(memory: &'a mut [MaybeUninit<u64>]) -> Option<Self> {
-        Self::with_mode(memory, 2)
+    pub(crate) fn js8(memory: &'a mut [MaybeUninit<u64>], kind: crate::lionel_decoder::DecoderKind) -> Option<Self> {
+        use crate::lionel_decoder::DecoderKind;
+        Self::with_mode(memory, match kind {
+            DecoderKind::Js8 => 2,
+            DecoderKind::Js8Fast => 5,
+            DecoderKind::Js8Turbo => 6,
+            DecoderKind::Js8Slow => 7,
+            _ => return None,
+        })
     }
 
     fn with_mode(memory: &'a mut [MaybeUninit<u64>], mode: i32) -> Option<Self> {
@@ -228,6 +236,10 @@ impl<'a> Decoder<'a> {
 
     pub fn prepare(&mut self) -> u32 {
         unsafe { lionel_ft8_prepare(self.state.as_ptr()).max(0) as u32 }
+    }
+
+    pub(crate) fn js8_prepare_slice(&mut self) -> bool {
+        unsafe { lionel_js8_prepare_slice(self.state.as_ptr()) }
     }
 
     pub(crate) fn next_js8_candidate(&mut self, metrics: &mut [i16; 174]) -> Option<(u16, i16)> {

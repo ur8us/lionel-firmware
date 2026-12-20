@@ -53,7 +53,8 @@ typedef enum
 {
     FTX_PROTOCOL_FT4,
     FTX_PROTOCOL_JS8,
-    FTX_PROTOCOL_FT8
+    FTX_PROTOCOL_FT8,
+    FTX_PROTOCOL_JS8_MODIFIED
 } ftx_protocol_t;
 
 /// Costas 7x7 tone pattern for synchronization
