@@ -1052,13 +1052,24 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut last_efr_time: Option<lionel_dcf77::DateTime> = None;
     let mut rtty_changed = false;
     let mut last_page = u32::MAX;
+    // Reserve FT4 history first. Counting an external ring against SRAM as
+    // well can push the frequently scanned waterfall into slower PSRAM.
+    #[cfg(feature = "drm-hf")]
+    let ft4_history = if kind == DecoderKind::Ft4 {
+        lionel_drm_runtime::allocate_timed_workspace(
+            astra918_firmware::lionel_decoder::FT4_EXTENDED_HISTORY * size_of::<i16>() / size_of::<u64>())
+    } else {
+        None
+    };
+    #[cfg(feature = "drm-hf")]
+    let local_history_words = if ft4_history.is_some() { 0 } else { kind.timed_history_words() };
     #[cfg(feature = "drm-hf")]
     let mut external = kind.timed_state_words()
-        .filter(|&words| words + kind.timed_history_words() > workspace.len())
+        .filter(|&words| words + local_history_words > workspace.len())
         .and_then(|words| {
             let allocate = lionel_drm_runtime::allocate_timed_workspace;
             if let Some(mode) = kind.ft_mode()
-                && workspace.len() >= kind.timed_history_words() + lionel_ft8::Decoder::hot_words(mode) {
+                && workspace.len() >= local_history_words + lionel_ft8::Decoder::hot_words(mode) {
                 let grid_words = lionel_ft8::Decoder::grid_words(mode);
                 allocate(grid_words).or_else(|| {
                     // A fragmented PSRAM heap may still fit the spectrogram alone.
@@ -1078,8 +1089,7 @@ fn decode_selection(workspace: &mut [MaybeUninit<u64>], command: u32, kind: Deco
     let mut extended_history = match kind {
         DecoderKind::Ft8 => lionel_drm_runtime::allocate_timed_workspace(FT8_EXTRA_HISTORY / size_of::<u64>())
             .or_else(|| lionel_drm_runtime::allocate_timed_workspace(FT8_EXTENDED_HISTORY / size_of::<u64>())),
-        DecoderKind::Ft4 => lionel_drm_runtime::allocate_timed_workspace(
-            astra918_firmware::lionel_decoder::FT4_EXTENDED_HISTORY * size_of::<i16>() / size_of::<u64>()),
+        DecoderKind::Ft4 => ft4_history,
         _ => None,
     };
     #[cfg(feature = "drm-hf")]

@@ -73,18 +73,16 @@ The table is sorted by the PC total column.
 
 ![FT8 decodes vs. processing time](images/ft8-decodes-vs-processing-time.svg)
 
-#### FT4 comparison — 143 slots
+#### FT4 comparison — 155 slots
 
-| Decoder | Local | Twente | Contest | Synthetic | Total | Mean time | Maximum |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| ft8_lib | 3 | 127 | 7 | 95 | 232 | 10 ms | 18 ms |
-| OnAir-SDR | 2 | 141 | 13 | 107 | 263 | 60 ms | 161 ms |
-| Original Lionel PC | 6 | 161 | 13 | 118 | 298 | 8 ms | 9 ms |
-| Original Lionel RP2350 | 6 | 161 | 13 | 118 | 298 | 313 ms | 331 ms |
-| WSJT-X Deep | 8 | 183 | 16 | 173 | 380 | 152 ms | 1,007 ms |
-| JTDX Deep SWL | 7 | 194 | 16 | 164 | 381 | 723 ms | 1,847 ms |
-| **Improved Lionel PC** | **12** | **205** | **16** | **174** | **407** | 30 ms | 53 ms |
-| **Improved Lionel RP2350** | **12** | **205** | **16** | **174** | **407** | **1,246 ms** | **2,161 ms** |
+| Decoder | Local (31 slots) | Twente (79 slots) | Contest (1 slot) | Synthetic (32 slots) | 20 weak stations (4 slots) | 30 weak stations (4 slots) | 40 weak stations (4 slots) | Total | Mean time | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ft8_lib | 3 | 127 | 7 | 95 | 37 | 33 | 41 | 343 | 11 ms | 19 ms |
+| OnAir-SDR | 2 | 141 | 13 | 107 | 36 | 28 | 35 | 362 | 62 ms | 161 ms |
+| WSJT-X Deep | 8 | 183 | 16 | 173 | 65 | 86 | 108 | 639 | 161 ms | 1,007 ms |
+| JTDX Deep SWL | 7 | 194 | 16 | 164 | 66 | 87 | 105 | 639 | 761 ms | 1,847 ms |
+| **Lionel PC** | **12** | **205** | **16** | **174** | **64** | **99** | **122** | **692** | 36 ms | 149 ms |
+| **Lionel RP2350** | **12** | **205** | **16** | **174** | **64** | **99** | **124** | **694** | **1,435 ms** | **3,783 ms** |
 
 ### WSPR
 
