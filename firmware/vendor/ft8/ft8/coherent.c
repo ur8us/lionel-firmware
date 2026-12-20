@@ -220,11 +220,24 @@ static ft8_phasor_t ft8_tone(const ft8_baseband_t *bb, int len, int pos, int ton
 }
 
 // Sum each seven-tone Costas block coherently, allowing a different phase
-// in each block. Test 16 ms timing offsets and 0.195 Hz carrier offsets.
-static bool ft8_fine_sync(const ft8_baseband_t *bb, int len, int coarse, int *best_pos, int *best_f)
+// in each block. Search at 16 ms spacing, then check the two adjacent 8 ms
+// positions around the coarse winner. Keep the same 0.195 Hz carrier grid.
+static bool ft8_fine_sync(const ft8_baseband_t *bb, int len, int coarse, bool full_precision,
+                          int *best_pos, int *best_f)
 {
     float best = 0;
-    for (int t = coarse - 8; t <= coarse + 8; t += 2) {
+    enum { COARSE_STEPS = 9 };
+    int center = coarse;
+    for (int i = 0; i < COARSE_STEPS + 2; ++i) {
+        if (i == COARSE_STEPS) {
+            if (best == 0) return false;
+            center = *best_pos;
+            // Four-bit audio can produce a slightly higher peak from
+            // quantization alone. Require a clear gain before moving off
+            // the coarse grid. Both neighbors compete against this cutoff.
+            if (!full_precision) best *= 1.03f;
+        }
+        int t = i < COARSE_STEPS ? coarse - 8 + 2 * i : center + (i == COARSE_STEPS ? -1 : 1);
         ft8_phasor_t v[3][7];
         for (int g = 0; g < 3; g++)
             for (int k = 0; k < 7; k++)
@@ -419,7 +432,7 @@ bool ft8_prepare_coherent(const ftx_waterfall_t *wf, const ftx_candidate_t *c, c
 
     int len = FT8_BASEBAND_SPS * wf->num_blocks, pos = 0, f = 0;
     ft8_baseband(wf, c, scale, bb);
-    if (!ft8_fine_sync(bb, len, 20 * c->time_offset + 10 * c->time_sub, &pos, &f))
+    if (!ft8_fine_sync(bb, len, 20 * c->time_offset + 10 * c->time_sub, wf->residual != NULL, &pos, &f))
         return false;
     // Remove the residual carrier before correlating the eight tones.
     float phase_step = -6.28318530718f * f / (32 * 20);
@@ -437,14 +450,15 @@ bool ft8_prepare_coherent(const ftx_waterfall_t *wf, const ftx_candidate_t *c, c
         for (int j = 0; j < 8; j++)
             tones[k][j] = ft8_tone(bb, len, pos + 20 * block, kFT8_Gray_map[j]);
     }
-    // Equalize persistent tones, then normalize symbol energy so a brief
-    // burst of interference cannot dominate the error-correction metrics.
+    // Equalize persistent tones. After equalization each tone has roughly
+    // unit mean amplitude. Regularize by one unit of power per tone so a
+    // fade has less influence, while limiting strong interference bursts.
     float floors[8] = {0};
     for (int k = 0; k < 58; k++)
         for (int j = 0; j < 8; j++)
             floors[j] += sqrtf(ft8_energy(tones[k][j]));
     for (int k = 0; k < 58; k++) {
-        float power = 1;
+        float power = 8.f;
         for (int j = 0; j < 8; j++) {
             float gain = 58.f / (1.f + floors[j]);
             tones[k][j].re *= gain;

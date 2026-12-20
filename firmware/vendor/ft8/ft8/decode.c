@@ -639,7 +639,10 @@ static bool ft8_try_drift(const ftx_waterfall_t *wf, const ftx_candidate_t *peak
 bool ft8_decode_soft(const ftx_waterfall_t *wf, float llr[FTX_LDPC_N], ftx_message_t *message,
                      ftx_decode_status_t *status)
 {
-    return ftx_normalize_logl(llr) && ftx_try_ldpc(wf, llr, 16, true, message, status);
+    // The full-resolution FT8 residual shares core 0 with audio and USB.
+    // Move on to the next tone/phase estimate sooner on this worker.
+    int iterations = wf->residual ? 10 : 16;
+    return ftx_normalize_logl(llr) && ftx_try_ldpc(wf, llr, iterations, true, message, status);
 }
 
 bool ft8_decode_whitened(const ftx_waterfall_t *wf, const ftx_candidate_t *c, ftx_message_t *msg,
@@ -849,17 +852,19 @@ static float call_vote(const float *llr, uint32_t call, float scale)
     return vote * scale;
 }
 
-static void rank_prior(ft8_prior_t best[3], uint32_t to, uint32_t from, uint16_t exchange, float rank)
+enum { FT8_CALL_PRIORS = 2 };
+
+static void rank_prior(ft8_prior_t best[FT8_CALL_PRIORS], uint32_t to, uint32_t from, uint16_t exchange, float rank)
 {
-    if (rank <= best[2].rank)
+    if (rank <= 0.45f || rank <= best[FT8_CALL_PRIORS - 1].rank)
         return;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < FT8_CALL_PRIORS; ++i) {
         if (best[i].to == to && best[i].from == from && best[i].rank >= rank)
             return;
         if (rank > best[i].rank) {
             // Remove an older copy before inserting this hypothesis.
             int end = i;
-            while (end < 2 && !(best[end].to == to && best[end].from == from))
+            while (end < FT8_CALL_PRIORS - 1 && !(best[end].to == to && best[end].from == from))
                 ++end;
             for (int j = end; j > i; --j)
                 best[j] = best[j - 1];
@@ -897,7 +902,7 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
     for (int i = 0; i < 2; ++i)
         scale[i] = 1.f / (0.001f + scale[i]);
     int hz = (2 * c->freq_offset + c->freq_sub) * 25 / 8;
-    ft8_prior_t best[3] = {0};
+    ft8_prior_t best[FT8_CALL_PRIORS] = {0};
     for (unsigned i = 0; i < h->count; ++i) {
         const ft8_exchange_t *e = &h->recent[i];
         unsigned age = (5760 + h->slot - e->slot) % 5760;
@@ -917,7 +922,7 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
         if (from != 4 && b > (bonus ? 0.18f : 0.38f))
             rank_prior(best, 0, from, 0, b + bonus);
     }
-    for (int k = 0; k < 3 && best[k].rank > 0; ++k) {
+    for (int k = 0; k < FT8_CALL_PRIORS && best[k].rank > 0; ++k) {
         const ft8_prior_t p = best[k];
         float soft[FTX_LDPC_N];
         memcpy(soft, raw, sizeof(soft));
@@ -934,6 +939,10 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
                 // After an acknowledged report, try the shared RRR/RR73/73
                 // prefix; decode the actual ending from the channel.
                 if (attempt >= 2) {
+                    // Only try exact exchanges for a strongly supported top
+                    // pair. Weak hypotheses otherwise consume four more LDPC
+                    // searches apiece before the next station gets a turn.
+                    if (k != 0 || p.rank < 0.70f) break;
                     const uint16_t replies[] = {p.exchange, 32403, 32404, 32402};
                     apply_field(soft + 58, 16, replies[attempt - 2]);
                 } else if (p.exchange & 0x8000 || (p.exchange >= 32402 && p.exchange <= 32404))
@@ -941,7 +950,7 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
                 else
                     apply_field(soft + 59, 8, 32435 >> 7);
             }
-            if (!ftx_try_ldpc(wf, soft, 14, attempt == 0 && k == 0 && p.rank > 0.55f, msg, status))
+            if (!ftx_try_ldpc(wf, soft, 10, attempt == 0 && k == 0 && p.rank > 0.55f, msg, status))
                 continue;
             if ((p.to && payload_field(msg->payload, 0, 29) != p.to) ||
                 (p.from && payload_field(msg->payload, 29, 29) != p.from) ||

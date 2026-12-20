@@ -747,9 +747,14 @@ mod tests {
         let mut memory = vec![MaybeUninit::uninit(); Decoder::workspace_words()];
         let mut hot = vec![MaybeUninit::uninit(); Decoder::hot_words(FtMode::Ft8)];
         let mut grid = vec![MaybeUninit::uninit(); Decoder::grid_words(FtMode::Ft8)];
-        // The two noise realizations require two- and three-symbol metrics
-        // respectively. Both use a carrier between the coarse FFT cells.
-        for (seed, amplitude) in [(5u32, 33.0), (2, 33.0)] {
+        // Keep the original fractional-bin cases and two weaker signals
+        // at different offsets from the 16 ms timing grid.
+        for (seed, amplitude, start) in [
+            (5u32, 33.0, 18_813),
+            (2, 33.0, 18_813),
+            (19, 32.0, 18_323),
+            (66, 32.0, 19_122),
+        ] {
             for (deep, split) in [(false, false), (true, false), (true, true)] {
                 let mut decoder = if split {
                     Decoder::split(FtMode::Ft8, &mut hot, &mut grid)
@@ -762,7 +767,7 @@ mod tests {
                 for n in 0..192_000usize {
                     rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let noise = ((rng >> 16) as i32 - 32768) as f64 * (650.0 / 32768.0);
-                    let tone = n.checked_sub(18_813).and_then(|i| tones.get(i / 1920));
+                    let tone = n.checked_sub(start).and_then(|i| tones.get(i / 1920));
                     let signal = tone.map_or(0.0, |tone| {
                         phase += core::f64::consts::TAU / 12_000.0 * (1260.7 + 6.25 * f64::from(tone - b'0'));
                         amplitude * phase.cos()
