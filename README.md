@@ -79,6 +79,18 @@ Original Lionel Rust receiver (MIT). It implements the WSPR sync vector, deinter
 
 WSPR uses USB and a valid UTC clock. Tune the dial so the WSPR signals fall near 1,500 Hz in the audio passband. It analyzes two-minute WSPR slots and displays callsign, locator and transmitted power where present. Unresolved hashed calls are displayed as the hexadecimal hash. FT4 and WSPR borrow the same workspace as FT8.
 
+#### WSPR messages decoded from 10-minute Twente recordings on 20 December 2026
+
+| Decoder | 630 m · 17:30 UTC | 630 m · 18:28 UTC | 160 m · 18:28 UTC | Total (15 slots) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous Lionel | 4 | 9 | 5 | 18 |
+| **Updated Lionel on RP2350** | **7** | **14** | **5** | **26** |
+| Updated Lionel on PC | 7 | 14 | 5 | 26 |
+| JTDX 2.2.159 Deep | 7 | 14 | 5 | 26 |
+| WSJT-X 3.0.2 Deep | 6 | 14 | 5 | 25 |
+| SDRoxide | 6 | 13 | 5 | 24 |
+| OnAir-SDR | 5 | 11 | 5 | 21 |
+
 ### FST4W-120
 
 Original Lionel Rust receiver (MIT). It uses the FST4W sync words, CRC and LDPC parity-check data from the WSJT-X protocol implementation (GPL-3.0-or-later, parity data at `967c85a`). The streaming spectral search and error-correction implementation run on core 1. [Receiver and WSJT-X test vector](firmware/src/lionel_fst4w.rs) · [Parity-check source](https://github.com/WSJTX/wsjtx/blob/967c85a6119110788b0df3782cf796485b2cee14/lib/fst4/ldpc_240_74_parity.f90)

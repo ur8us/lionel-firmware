@@ -345,9 +345,32 @@ impl<
             }
         }
 
+        // A strong station can mask weaker ones through rectangular
+        // window sidelobes. Fade in a Hann taper as the dominant FFT
+        // bin grows from 1/4 to 5/12 of total power. Two bins here
+        // correspond to one unpadded bin. FST4W keeps its original FFT.
+        let data = &self.workspace.transform;
+        let power = |z: Iq| z.i * z.i + z.q * z.q;
+        let mut peak = 0.0f32;
+        let mut sum = 0.0;
+        if POWER_GROUPS == 0 {
+            for &z in data {
+                let v = power(z);
+                sum += v;
+                peak = peak.max(v);
+            }
+        }
+        let taper = ((peak / sum.max(1e-12) - 0.25) * 6.0).clamp(0.0, 1.0) * 0.5;
         let powers = |bin: usize| {
-            let z = self.workspace.transform[(FFT + bin - BINS / 2) % FFT];
-            (z.i * z.i + z.q * z.q).max(1e-12)
+            let k = (FFT + bin - BINS / 2) % FFT;
+            let mut z = data[k];
+            if taper > 0.0 {
+                let a = data[(k + FFT - 2) % FFT];
+                let b = data[(k + 2) % FFT];
+                z.i -= taper * (a.i + b.i);
+                z.q -= taper * (a.q + b.q);
+            }
+            power(z).max(1e-12)
         };
         let stride = CELLS / ROWS;
         let row = &mut self.workspace.spectrum[self.rows * stride..][..stride];
@@ -456,21 +479,21 @@ impl<'a> Decoder<'a> {
         self.spectrum.push(sample)
     }
 
-    /// Higher sync score means received energy favors the fixed sync bits.
-    fn sync_score(&self, row: usize, bin: usize) -> i32 {
+    // Cache one sync contrast per time step. Neighboring starts reuse
+    // nearly all the same rows, especially costly from external memory.
+    fn contrasts(&self, bin: usize) -> [i16; ROWS] {
+        core::array::from_fn(|r| {
+            let at = |i| self.spectrum.level(r, bin + i);
+            (at(0).max(at(4)) - at(2).max(at(6))) as i16
+        })
+    }
+
+    fn sync_score(contrast: &[i16; ROWS], row: usize) -> i32 {
         SYNC.iter()
             .enumerate()
-            .map(|(symbol, &bit)| {
-                let row = row + 4 * symbol;
-                let correct = bin + 2 * usize::from(bit);
-                let other = bin + 2 * usize::from(1 - bit);
-                self.spectrum
-                    .level(row, correct)
-                    .max(self.spectrum.level(row, correct + 4))
-                    - self
-                        .spectrum
-                        .level(row, other)
-                        .max(self.spectrum.level(row, other + 4))
+            .map(|(i, &sync)| {
+                let x = i32::from(contrast[row + 4 * i]);
+                if sync == 0 { x } else { -x }
             })
             .sum()
     }
@@ -486,21 +509,26 @@ impl<'a> Decoder<'a> {
             if !active() {
                 return messages;
             }
+            let contrast = self.contrasts(bin);
             *candidate = (0..=last_row)
                 .map(|row| Candidate {
                     bin,
                     row,
-                    sync: self.sync_score(row, bin),
+                    sync: Self::sync_score(&contrast, row),
                 })
                 .max_by_key(|candidate| candidate.sync)
                 .unwrap();
         }
         candidates.sort_unstable_by_key(|c| core::cmp::Reverse(c.sync));
 
-        let mut attempts = 0;
+        // Bound the end-of-slot burst and service incoming audio between
+        // trials. One row is 171 ms and half a bin is 0.366 Hz.
+        let mut trials = 0;
+        const MIN_SYNC: i32 = 400;
+        const MAX_TRIALS: usize = 64;
         for i in 0..candidates.len() {
             let c = candidates[i];
-            if !active() || attempts == 24 || c.sync < (SYMBOLS as i32) * 2 {
+            if trials == MAX_TRIALS || !active() || c.sync < MIN_SYNC {
                 break;
             }
             if candidates[..i]
@@ -509,8 +537,55 @@ impl<'a> Decoder<'a> {
             {
                 continue;
             }
-            attempts += 1;
-            if let Some(message) = self.decode_candidate(c) {
+            let contrast = self.contrasts(c.bin);
+            let mut runner_up = 0.0f32;
+            let mut best: Option<(Message, f32)> = None;
+            'timing: for dr in [0, 1, -1] {
+                let Some(row) = c.row.checked_add_signed(dr) else {
+                    continue;
+                };
+                if row > last_row || Self::sync_score(&contrast, row) < MIN_SYNC {
+                    continue;
+                }
+                let c = Candidate { row, ..c };
+                for shift in [0, -1, 1] {
+                    if trials == MAX_TRIALS {
+                        break 'timing;
+                    }
+                    if !active() {
+                        return messages;
+                    }
+                    if c.bin
+                        .checked_add_signed(shift)
+                        .is_none_or(|b| b + 6 >= BINS)
+                    {
+                        continue;
+                    }
+                    trials += 1;
+                    if let Some((message, evidence)) = self.decode_candidate(c, shift) {
+                        if let Some((previous, score)) = &best {
+                            if previous.text != message.text {
+                                runner_up = runner_up.max(score.min(evidence));
+                            }
+                            if evidence <= *score {
+                                continue;
+                            }
+                        }
+                        best = Some((message, evidence));
+                        // A weak first match can be a different valid codeword.
+                        // Compare nearby alignments unless the signal is clear.
+                        if evidence >= 150.0 {
+                            break 'timing;
+                        }
+                    }
+                }
+            }
+            if let Some((message, evidence)) = best {
+                // Inconsistent valid payloads at the same peak are common
+                // near the noise floor. Discard ambiguous decodes.
+                if evidence < 84.0 || evidence - runner_up < 20.0 {
+                    continue;
+                }
                 let already_seen = messages.iter().any(|previous: &Message| {
                     previous.audio_hz.abs_diff(message.audio_hz) <= 3
                         && previous.text == message.text
@@ -523,67 +598,62 @@ impl<'a> Decoder<'a> {
         messages
     }
 
-    fn decode_candidate(&self, candidate: Candidate) -> Option<Message> {
-        let mut metrics = [0i32; SYMBOLS];
-        let mut coded_index = 0;
-        for index in 0..=u8::MAX {
-            let symbol = usize::from(index.reverse_bits());
-            if symbol < SYMBOLS {
-                let bin = candidate.bin + 2 * usize::from(SYNC[symbol]);
-                let row = candidate.row + symbol * 4;
-                metrics[coded_index] =
-                    self.spectrum.level(row, bin + 4) - self.spectrum.level(row, bin);
-                coded_index += 1;
+    fn decode_candidate(&self, candidate: Candidate, shift: isize) -> Option<(Message, f32)> {
+        let mut tones = [[0.0; 4]; SYMBOLS];
+        for (symbol, row) in tones.iter_mut().enumerate() {
+            for (tone, power) in row.iter_mut().enumerate() {
+                let bin = candidate.bin + 2 * tone;
+                let at = |b| AMPLITUDE[self.spectrum.level(candidate.row + 4 * symbol, b) as usize];
+                *power = if shift == 0 {
+                    at(bin)
+                } else {
+                    0.5 * (at(bin) + at(bin.checked_add_signed(shift)?))
+                };
             }
         }
-
-        let payload = recover_payload(&metrics)?;
+        let (payload, evidence) = recover(&tones)?;
         let text = unpack(payload)?;
-        let audio_hz =
-            1500.0 + (candidate.bin as f32 - (BINS / 2) as f32 + 3.0) * RATE / FFT as f32;
-        Some(Message {
-            audio_hz: (audio_hz + 0.5) as u16,
-            start_ms: Some(row_start_ms(candidate.row)),
-            snr_db: self.estimate_snr(candidate, payload),
-            text,
-        })
+        let audio_hz = 1500.0
+            + (candidate.bin as f32 + shift as f32 * 0.5 - (BINS / 2) as f32 + 3.0) * RATE
+                / FFT as f32;
+        Some((
+            Message {
+                audio_hz: (audio_hz + 0.5) as u16,
+                start_ms: Some(row_start_ms(candidate.row)),
+                snr_db: self.estimate_snr(candidate, payload),
+                text,
+            },
+            evidence,
+        ))
     }
 
     fn estimate_snr(&self, candidate: Candidate, payload: u64) -> Option<i8> {
         // Re-encode the decoded payload to recover the transmitted tone per
-        // symbol. The off-channel bins estimate local noise power.
-        let neighbors = [candidate.bin.checked_sub(10), candidate.bin.checked_sub(6),
-            Some(candidate.bin + 12), Some(candidate.bin + 16)];
+        // symbol. Use the other data tone as a noise bound if a
+        // neighboring station contaminates the off-channel reference.
+        let mut on = 0.0;
+        let mut alternate = 0.0;
+        let mut off = 0.0;
+        let neighbors = [
+            candidate.bin.checked_sub(10),
+            candidate.bin.checked_sub(6),
+            Some(candidate.bin + 12),
+            Some(candidate.bin + 16),
+        ];
         let bins = || neighbors.into_iter().flatten().filter(|&bin| bin < BINS);
-        let count = bins().count() as f32;
-        let mut air_order = (0..=u8::MAX).map(|i| usize::from(i.reverse_bits())).filter(|&i| i < SYMBOLS);
-        let mut register = 0u32;
-        let mut on = 0.0f32;
-        let mut off = 0.0f32;
-        for bit in 0..SYMBOLS / 2 {
-            register <<= 1;
-            if bit < 50 {
-                register |= (payload >> (49 - bit)) as u32 & 1;
-            }
-            for polynomial in POLY {
-                let symbol = air_order.next()?;
-                // A quarter of the symbols covers the whole receive window.
-                if symbol % 4 != 0 {
-                    continue;
-                }
-                let coded = (polynomial & register).count_ones() as usize & 1;
-                let row = candidate.row + symbol * 4;
-                let tone = candidate.bin + 2 * usize::from(SYNC[symbol]) + 4 * coded;
-                let peak = self.spectrum.level(row, tone);
-                let power = |bin| libm::powf(10.0, 0.05 * self.spectrum.level(row, bin) as f32);
-                let noise: f32 = bins().map(power).sum();
-                if peak != 0 || noise > count {
-                    on += libm::powf(10.0, 0.05 * peak as f32);
-                    off += noise / count;
-                }
-            }
+        for (&symbol, &col) in AIR_ORDER.iter().zip(&GENERATOR) {
+            let coded = (col & payload).count_ones() as usize & 1;
+            let row = candidate.row + symbol * 4;
+            let tone = candidate.bin + 2 * usize::from(SYNC[symbol]) + 4 * coded;
+            let power = |bin| {
+                let v = AMPLITUDE[self.spectrum.level(row, bin) as usize];
+                v * v
+            };
+            on += power(tone);
+            off += bins().map(power).sum::<f32>();
+            alternate += power(candidate.bin + 2 * usize::from(SYNC[symbol]) + 4 * (1 - coded));
         }
-
+        let off = (off / bins().count() as f32).min(alternate);
         if off == 0.0 {
             return None;
         }
@@ -593,61 +663,210 @@ impl<'a> Decoder<'a> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Path {
-    bits: u64,
-    register: u32,
-    score: i32,
-}
+// The stored spectrum uses half-dB steps. Undo the logarithm before
+// comparing tones: an arbitrarily deep null is not strong evidence.
+const AMPLITUDE: [f32; 256] = {
+    let mut a = [1.0; 256];
+    let mut i = 1;
+    while i < 256 {
+        a[i] = a[i - 1] * 1.0592537;
+        i += 1;
+    }
+    a
+};
 
-fn recover_payload(metrics: &[i32; SYMBOLS]) -> Option<u64> {
-    const BEAM: usize = 64;
-    let mut paths = [Path::default(); BEAM * 2];
-    let mut count = 1;
-    for (bit, metric) in metrics.chunks_exact(2).enumerate() {
-        let choices = if bit < 50 { 2 } else { 1 };
-        for j in (0..count).rev() {
-            let p = paths[j];
-            for value in 0..choices {
-                let register = (p.register << 1) | value as u32;
-                let score = POLY
-                    .iter()
-                    .zip(metric)
-                    .map(|(mask, value)| {
-                        if (mask & register).count_ones() & 1 == 0 {
-                            -*value
-                        } else {
-                            *value
-                        }
-                    })
-                    .sum::<i32>();
-                paths[j * choices + value] = Path {
-                    bits: if bit < 50 {
-                        (p.bits << 1) | value as u64
-                    } else {
-                        p.bits
-                    },
-                    register,
-                    score: p.score + score,
-                };
+const AIR_ORDER: [usize; SYMBOLS] = {
+    let mut order = [0; SYMBOLS];
+    let mut n = 0;
+    let mut i = 0u8;
+    while n < SYMBOLS {
+        let j = i.reverse_bits() as usize;
+        if j < SYMBOLS {
+            order[n] = j;
+            n += 1;
+        }
+        i = i.wrapping_add(1);
+    }
+    order
+};
+
+// Each coded bit is the parity of a subset of the 50 message bits.
+// The last 31 shifts feed zeros into the encoder.
+const GENERATOR: [u64; SYMBOLS] = {
+    let mut cols = [0; SYMBOLS];
+    let mut i = 0;
+    while i < SYMBOLS {
+        let p = POLY[i % 2] as u64;
+        cols[i] = if i < 100 {
+            (p << (49 - i / 2)) & ((1 << 50) - 1)
+        } else {
+            p >> (i / 2 - 49)
+        };
+        i += 1;
+    }
+    cols
+};
+
+// Ordered statistics decoding. Choose a reliable, independent set of
+// received bits and solve for the payload and the effect of each flip.
+#[inline(never)]
+fn ordered(diffs: &[f32; SYMBOLS], scale: f32, budget: u32) -> Option<u64> {
+    let mut order: [usize; SYMBOLS] = core::array::from_fn(|i| i);
+    order.sort_unstable_by_key(|&i| core::cmp::Reverse(diffs[i].abs().to_bits()));
+    let mut basis = [0u64; 50];
+    let mut inverse = [0u64; 50];
+    let mut selected = 0u64;
+    let mut n = 0;
+    for &i in &order {
+        let mut v = GENERATOR[i];
+        let mut flips = 1u64 << n;
+        while v != 0 {
+            let j = v.trailing_zeros() as usize;
+            if basis[j] == 0 {
+                basis[j] = v;
+                inverse[j] = flips;
+                if diffs[i] > 0.0 {
+                    selected |= 1u64 << n;
+                }
+                n += 1;
+                break;
+            }
+            v ^= basis[j];
+            flips ^= inverse[j];
+        }
+        if n == 50 {
+            break;
+        }
+    }
+    // Back substitution yields a bit mask of the decisions influencing
+    // each payload bit. Transpose these masks to toggle one decision.
+    let mut delta = [0u64; 50];
+    let mut base = 0;
+    for j in (0..50).rev() {
+        let mut v = basis[j] & (basis[j] - 1);
+        while v != 0 {
+            inverse[j] ^= inverse[v.trailing_zeros() as usize];
+            v &= v - 1;
+        }
+        base |= (u64::from((inverse[j] & selected).count_ones() & 1)) << j;
+        let mut v = inverse[j];
+        while v != 0 {
+            delta[v.trailing_zeros() as usize] |= 1u64 << j;
+            v &= v - 1;
+        }
+    }
+
+    // Score XOR masks in groups of eight. Strongest bits come first, so
+    // uncompetitive hypotheses can usually be rejected after a few bytes.
+    const N: usize = SYMBOLS.div_ceil(8);
+    let mut cost = [[0u16; 256]; N];
+    let mut residual = [0u8; N];
+    let mut masks = [[0u8; N]; 50];
+    for (k, &i) in order.iter().enumerate() {
+        let b = k / 8;
+        let bit = 1 << (k % 8);
+        let weight = (diffs[i].abs() * scale * 64.0 + 0.5) as u16;
+        for v in 0..bit {
+            cost[b][v + bit] = cost[b][v] + weight;
+        }
+        let col = GENERATOR[i];
+        residual[b] |=
+            ((((col & base).count_ones() & 1) != 0) != (diffs[i] > 0.0)) as u8 * bit as u8;
+        for (m, &d) in masks.iter_mut().zip(&delta) {
+            m[b] |= ((col & d).count_ones() & 1) as u8 * bit as u8;
+        }
+    }
+    let mut best = budget;
+    let mut payload = base;
+    let mut score = |a: &[u8; N], b: &[u8; N], value: u64| {
+        let mut sum = 0u32;
+        for k in 0..N {
+            sum += u32::from(cost[k][(a[k] ^ b[k]) as usize]);
+            if sum >= best {
+                return;
             }
         }
-        let expanded = count * choices;
-        if expanded > BEAM {
-            paths[..expanded].select_nth_unstable_by_key(BEAM, |p| core::cmp::Reverse(p.score));
+        best = sum;
+        payload = value;
+    };
+    // Try up to three flips. With enough evidence for a deeper
+    // search, also try four among the 34 least certain basis bits.
+    score(&residual, &[0; N], base);
+    for a in 0..50 {
+        score(&residual, &masks[a], base ^ delta[a]);
+        let one = core::array::from_fn(|k| residual[k] ^ masks[a][k]);
+        for b in 0..a {
+            score(&one, &masks[b], base ^ delta[a] ^ delta[b]);
+            let two = core::array::from_fn(|k| one[k] ^ masks[b][k]);
+            for c in 0..b {
+                score(&two, &masks[c], base ^ delta[a] ^ delta[b] ^ delta[c]);
+                // Skip the expensive fourth order when the best possible
+                // tone match has less than ~37 bits of headroom.
+                if c > 16 && budget > 900 {
+                    let three = core::array::from_fn(|k| two[k] ^ masks[c][k]);
+                    for d in 16..c {
+                        score(
+                            &three,
+                            &masks[d],
+                            base ^ delta[a] ^ delta[b] ^ delta[c] ^ delta[d],
+                        );
+                    }
+                }
+            }
         }
-        count = expanded.min(BEAM);
     }
-    let best = paths[..count].iter().max_by_key(|p| p.score)?;
-    let ideal: i32 = metrics.iter().map(|metric| metric.abs()).sum();
-    // WSPR has no CRC. Require the best terminated path to explain the tone
-    // contrasts and to stand above the runner-up before reporting a spot.
-    let second = paths[..count]
-        .iter()
-        .filter(|p| p.bits != best.bits)
-        .map(|p| p.score)
-        .max()?;
-    (ideal > 0 && best.score * 4 > ideal * 3 && best.score - second >= 12).then_some(best.bits)
+    (best < budget).then_some(payload)
+}
+
+fn recover(tones: &[[f32; 4]; SYMBOLS]) -> Option<(u64, f32)> {
+    let mut diffs = [0.0; SYMBOLS];
+    let mut energy = 0.0;
+    for (i, &symbol) in AIR_ORDER.iter().enumerate() {
+        let sync = usize::from(SYNC[symbol]);
+        let diff = tones[symbol][sync + 2] - tones[symbol][sync];
+        energy += diff * diff;
+        diffs[i] = diff;
+    }
+    if energy == 0.0 {
+        return None;
+    }
+    let scale = libm::sqrtf(SYMBOLS as f32 / energy);
+    // WSPR has no CRC. Compare the preferred sync-compatible tone
+    // with all four tones, including the pair excluded by the sync bit.
+    // The softmax score here is an upper bound in bits. Each departure
+    // from a hard decision costs 2 * |diff| * scale / ln(2) bits.
+    const MIN_EVIDENCE: f32 = 80.0;
+    let mut evidence = 0.0;
+    for (t, &sync) in tones.iter().zip(&SYNC) {
+        let j = usize::from(sync);
+        let peak = t[j].max(t[j + 2]);
+        let mut sum = 0.0;
+        for &v in t {
+            sum += libm::expf((v - peak) * (2.0 * scale));
+        }
+        evidence += 2.0 - libm::log2f(sum);
+    }
+    if evidence < MIN_EVIDENCE {
+        return None;
+    }
+    // Allow half a quantization step per symbol, then check exactly.
+    let cost_per_bit = 32.0 * core::f32::consts::LN_2;
+    let budget = ((evidence - MIN_EVIDENCE) * cost_per_bit) as u32 + SYMBOLS as u32 / 2 + 1;
+    let payload = ordered(&diffs, scale, budget)?;
+
+    // A strong station displaced by two tones can mimic sync. Require
+    // both data values to be supported independently, even during fading.
+    let mut sums = [0.0; 2];
+    let mut weights = [0.0; 2];
+    for (&col, &diff) in GENERATOR.iter().zip(&diffs) {
+        let bit = (col & payload).count_ones() as usize & 1;
+        let support = if bit == 0 { -diff } else { diff };
+        sums[bit] += support;
+        weights[bit] += diff.abs();
+        evidence += support.min(0.0) * (2.0 * scale * core::f32::consts::LOG2_E);
+    }
+    (evidence >= MIN_EVIDENCE && (0..2).all(|i| sums[i] > 0.43 * weights[i]))
+        .then_some((payload, evidence))
 }
 
 const ALPHABET: &[u8; 37] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ ";
@@ -782,11 +1001,33 @@ mod tests {
     ];
 
     #[test]
+    fn correct_three_unreliable_decisions_and_reject_one_sided_sync() {
+        let mut tones = [[1.0; 4]; SYMBOLS];
+        for (t, &symbol) in tones.iter_mut().zip(&REFERENCE) {
+            t[symbol as usize] = 4.0;
+        }
+        // Three independent hard decisions are all wrong, and also
+        // stronger than every other observation.
+        for bit in [0, 2, 4] {
+            let i = AIR_ORDER[bit];
+            tones[i][REFERENCE[i] as usize ^ 2] = 8.0;
+        }
+        let (payload, _) = recover(&tones).unwrap();
+        assert_eq!(unpack(payload).unwrap(), "K1ABC FN42 33DBM");
+        assert!(recover(&[[1.0; 4]; SYMBOLS]).is_none());
+        for (t, &sync) in tones.iter_mut().zip(&SYNC) {
+            *t = [1.0; 4];
+            t[sync as usize] = 4.0;
+        }
+        assert!(recover(&tones).is_none());
+    }
+
+    #[test]
     fn streaming_reference_slot_and_noise_only() {
         let mut memory = std::vec![MaybeUninit::uninit(); Decoder::WORKSPACE_WORDS];
         assert!(Decoder::new(&mut memory[..1]).is_none());
         let mut decoder = Decoder::new(&mut memory).unwrap();
-        for (amplitude, missing) in [(900.0, 0), (900.0, 31_019), (0.0, 0)] {
+        for (amplitude, missing) in [(900.0, 0), (900.0, 31_019), (145.0, 0), (0.0, 0)] {
             assert!(!decoder.start_after_silence(((SYMBOL_SAMPLES + (ROWS - 1) * HOP) * 32) as u32));
             assert!(decoder.start_after_silence(missing));
             let mut phase = 0.0f64;
@@ -807,15 +1048,17 @@ mod tests {
                     break;
                 }
             }
+            assert!(decoder.decode(|| false).is_empty());
             let messages = decoder.decode(|| true);
-            if amplitude == 0.0 {
-                assert!(messages.is_empty());
-            } else {
+            assert_eq!(messages.len(), usize::from(amplitude > 0.0), "{messages:?}");
+            if amplitude != 0.0 {
                 assert!(
                     messages.iter().any(|m| {
                         m.text == "K1ABC FN42 33DBM" && m.audio_hz.abs_diff(1477) <= 1
                             && m.start_ms.unwrap().abs_diff(1893) <= 171
-                            && m.snr_db.is_some_and(|snr| (-17..=-7).contains(&snr))
+                            && m.snr_db.is_some_and(|snr| {
+                                if amplitude < 200.0 { snr < -20 } else { (-17..=-7).contains(&snr) }
+                            })
                     }),
                     "{messages:?}"
                 );
