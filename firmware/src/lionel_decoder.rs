@@ -12,9 +12,10 @@ pub const FT8_EXTENDED_HISTORY: usize = 13 * TIMED_HISTORY_SAMPLES;
 pub const FT8_EXTRA_HISTORY: usize = 16 * TIMED_HISTORY_SAMPLES;
 pub const FT8_SRAM_HISTORY: usize = 54_000;
 
-// Keep the incoming slot, including its pre-roll, while FT4 cancels
-// decoded stations. The SRAM-only ring holds just the pre-roll.
-pub const FT4_EXTENDED_HISTORY: usize = 6 * TIMED_HISTORY_SAMPLES;
+// Buffer the pre-roll and up to six seconds of the next slot while FT4
+// cancels stations. The deadline leaves about 420 ms
+// per 7.5 s cycle for collecting audio. SRAM alone keeps the pre-roll.
+pub const FT4_EXTENDED_HISTORY: usize = 7 * TIMED_HISTORY_SAMPLES;
 
 pub fn ft4_handover_us(samples: usize) -> u32 {
     let extra = samples.min(FT4_EXTENDED_HISTORY).saturating_sub(TIMED_HISTORY_SAMPLES);
@@ -673,7 +674,7 @@ mod tests {
     #[test]
     fn ft4_cutoff_preserves_preroll_with_and_without_psram() {
         let start = 100_000_000;
-        for (samples, grace) in [(12_000, 0), (72_000, 5_000_000)] {
+        for (samples, grace) in [(12_000, 0), (72_000, 5_000_000), (84_000, 6_000_000), (96_000, 6_000_000)] {
             assert_eq!(ft4_handover_us(samples), grace);
             for (shift, phase) in [(0, 6_224_000), (0, 7_499_000), (7_500_000, 300_000)] {
                 let capture = start + shift + u64::from(phase);

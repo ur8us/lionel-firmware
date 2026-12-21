@@ -36,5 +36,5 @@ void ft4_subtract(int8_t *pcm, const uint16_t *scale, int blocks, const ftx_cand
                   const uint8_t *word, ft8_baseband_t *bb);
 bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const int8_t *audio,
                      const uint16_t *scales, int symbol, ft8_baseband_t *bb, ftx_message_t *msg,
-                     ftx_decode_status_t *status, const ft8_call_history_t *calls, bool *assisted);
+                     ftx_decode_status_t *status, const ft8_call_history_t *calls, bool crowded, bool *assisted);
 #endif

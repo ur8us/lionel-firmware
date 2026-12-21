@@ -25,6 +25,17 @@ static phasor_t tone_at(const ft8_baseband_t *bb, int pos, int tone)
     return (phasor_t){r, i};
 }
 
+// A 16-sample tone spans an integer number of cycles. Advance the
+// projection by one sample for the timing sweep (at most 16 shifts).
+static inline phasor_t slide_tone(phasor_t v, const ft8_baseband_t *p, int tone)
+{
+    int step = tone - 1;
+    float a = cosine[step & 15], b = cosine[(step + 12) & 15];
+    float r = v.r + (p[15].re - p[-1].re);
+    float i = v.i + (p[15].im - p[-1].im);
+    return (phasor_t){r * a - i * b, r * b + i * a};
+}
+
 // Q15 oscillator. At most 72 signed 8-bit samples contribute to a sum,
 // so even a full-scale carrier cannot overflow a 32-bit accumulator.
 typedef struct
@@ -33,13 +44,24 @@ typedef struct
     float ca, sa;
 } mixer_t;
 
+#if defined(__ARM_FEATURE_DSP) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define FT4_PACKED_MIXER 1
+#endif
+
 static void mixer_init(mixer_t *m, int bin, int hop)
 {
     float angle = -6.28318530718f * (.5f * bin + 1) / 576;
     for (int j = 0; j < hop; ++j)
     {
-        m->re[j] = (int16_t)(32767.f * cosf(j * angle));
-        m->im[j] = (int16_t)(32767.f * sinf(j * angle));
+        int k = j;
+#ifdef FT4_PACKED_MIXER
+        // SXTB16 extracts bytes 0,2 and 1,3. Arrange the oscillator
+        // once per candidate in that order for both 36- and 72-sample hops.
+        if ((j & 3) == 1) ++k;
+        if ((j & 3) == 2) --k;
+#endif
+        m->re[k] = (int16_t)(32767.f * cosf(j * angle));
+        m->im[k] = (int16_t)(32767.f * sinf(j * angle));
     }
     m->ca = cosf(hop * angle);
     m->sa = sinf(hop * angle);
@@ -68,20 +90,27 @@ static void mix_four(const ftx_candidate_t *c, const int8_t *pcm, const uint16_t
         int32_t r = 0, i = 0;
         if (pos >= 0 && pos + hop <= length)
         {
+#ifdef FT4_PACKED_MIXER
+            for (int j = 0; j < hop; j += 4)
+            {
+                uint32_t samples, even, odd, a[2], b[2];
+                memcpy(&samples, pcm + pos + j, sizeof(samples));
+                memcpy(a, m.re + j, sizeof(a));
+                memcpy(b, m.im + j, sizeof(b));
+                __asm__("sxtb16 %0,%1" : "=r"(even) : "r"(samples));
+                __asm__("sxtb16 %0,%1,ror #8" : "=r"(odd) : "r"(samples));
+                __asm__("smlad %0,%1,%2,%0" : "+r"(r) : "r"(even), "r"(a[0]));
+                __asm__("smlad %0,%1,%2,%0" : "+r"(i) : "r"(even), "r"(b[0]));
+                __asm__("smlad %0,%1,%2,%0" : "+r"(r) : "r"(odd), "r"(a[1]));
+                __asm__("smlad %0,%1,%2,%0" : "+r"(i) : "r"(odd), "r"(b[1]));
+            }
+#else
             for (int j = 0; j < hop; j += 2)
             {
-#if defined(__ARM_FEATURE_DSP) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-                uint32_t samples = (uint16_t)(int16_t)pcm[pos + j] | ((uint32_t)pcm[pos + j + 1] << 16);
-                uint32_t a, b;
-                memcpy(&a, m.re + j, sizeof(a));
-                memcpy(&b, m.im + j, sizeof(b));
-                __asm__("smlad %0,%1,%2,%0" : "+r"(r) : "r"(samples), "r"(a));
-                __asm__("smlad %0,%1,%2,%0" : "+r"(i) : "r"(samples), "r"(b));
-#else
                 r += pcm[pos + j] * m.re[j] + pcm[pos + j + 1] * m.re[j + 1];
                 i += pcm[pos + j] * m.im[j] + pcm[pos + j + 1] * m.im[j + 1];
-#endif
             }
+#endif
             float gain = boost * scale[pos / 288] / (127.f * 32767 * hop);
             bb[n] = (ft8_baseband_t){(r * x - i * y) * gain, (i * x + r * y) * gain};
         }
@@ -184,7 +213,7 @@ static bool fit_signal(const int8_t *pcm, const uint16_t *scale, int blocks, con
         tones[5 + n + 4 * (n / 29)] = kFT4_Gray_map[(word[n / 4] >> (6 - 2 * (n % 4))) & 3];
 
     downmix(peak, pcm, scale, 576, blocks * 576, bb);
-    phasor_t fitted[104], trial[104] = {0};
+    phasor_t fitted[104], trial[104];
     int delay = 16;
     float best = 0;
     for (int t = 9; t <= 23; ++t)
@@ -192,17 +221,22 @@ static bool fit_signal(const int8_t *pcm, const uint16_t *scale, int blocks, con
         float score = 0;
         for (int k = 1; k <= 103; ++k)
         {
-            trial[k] = tone_at(bb, t + 16 * k, tones[k]);
+            int pos = t + 16 * k;
+            trial[k] = t == 9 ? tone_at(bb, pos, tones[k])
+                              : slide_tone(trial[k], bb + pos, tones[k]);
             score += sqrtf(energy(trial[k]));
         }
         if (score > best)
         {
             delay = t;
             best = score;
-            memcpy(fitted, trial, sizeof(fitted));
         }
     }
     if (best == 0) return false;
+    // Recompute the winning projection directly so roundoff from the
+    // sliding search does not propagate through successive cancellations.
+    for (int k = 1; k <= 103; ++k)
+        fitted[k] = tone_at(bb, delay + 16 * k, tones[k]);
     float slope = phase_slope(fitted, 1, 0);
     slope = phase_slope(fitted, 4, slope);
     slope = phase_slope(fitted, 12, slope);
@@ -370,25 +404,42 @@ bool ft4_acquire(ftx_candidate_t *c, const int8_t *pcm, const uint16_t *scale, f
     mix_four(c, pcm, scale, 150 * 576, bb, 0, 1200, 72);
     float best = 0;
     int pos = 0, df = 0;
+    phasor_t sync[4][4];
     for (int t = 84; t <= 368; ++t)
     {
         float power[4] = {0};
         for (int g = 0; g < 4; ++g)
         {
-            phasor_t v[4];
+            phasor_t *v = sync[g];
             for (int j = 0; j < 4; ++j)
             {
                 int tone = kFT4_Costas_pattern[g][j];
                 const ft8_baseband_t *p = bb + t + (1 + g * 33 + j) * 8;
-                float r = 0, i = 0;
-                for (int k = 0; k < 8; ++k)
+                // Slide the eight-sample DFT one sample. The outgoing
+                // and incoming samples have identical phase modulo 2*pi.
+                // Restart every 32 steps to bound accumulated roundoff.
+                int step = 1 - tone;
+                if ((t - 84) % 32 == 0)
                 {
-                    int ph = ((2 * k + 1) * (1 - tone)) & 15;
-                    float a = cosine[ph], b = cosine[(ph + 12) & 15];
-                    r += a * p[k].re - b * p[k].im;
-                    i += b * p[k].re + a * p[k].im;
+                    float r = 0, i = 0;
+                    for (int k = 0; k < 8; ++k)
+                    {
+                        int ph = ((2 * k + 1) * step) & 15;
+                        float a = cosine[ph], b = cosine[(ph + 12) & 15];
+                        r += a * p[k].re - b * p[k].im;
+                        i += b * p[k].re + a * p[k].im;
+                    }
+                    v[j] = (phasor_t){r, i};
                 }
-                v[j] = (phasor_t){r, i};
+                else
+                {
+                    float dr = p[7].re - p[-1].re, di = p[7].im - p[-1].im;
+                    float a = cosine[(-2 * step) & 15], b = cosine[(12 - 2 * step) & 15];
+                    float x = cosine[(-step) & 15], y = cosine[(12 - step) & 15];
+                    float r = v[j].r, i = v[j].i;
+                    v[j] = (phasor_t){a * r - b * i + x * dr - y * di,
+                                      b * r + a * i + y * dr + x * di};
+                }
             }
             float a = v[0].r + v[2].r, b = v[0].i + v[2].i;
             float u = v[1].r + v[3].r, w = v[1].i + v[3].i;
@@ -479,7 +530,7 @@ static void coherent_metrics(phasor_t tones[87][4], phasor_t pilot[105], float s
 // samples per symbol in both cases so the timing and phase searches are shared.
 bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const int8_t *audio,
                      const uint16_t *scales, int symbol, ft8_baseband_t *bb, ftx_message_t *msg,
-                     ftx_decode_status_t *status, const ft8_call_history_t *calls, bool *assisted)
+                     ftx_decode_status_t *status, const ft8_call_history_t *calls, bool crowded, bool *assisted)
 {
     enum
     {
@@ -490,12 +541,17 @@ bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const 
     bool ft4 = symbol == 576;
     int delay = 16, df = 0, drift = 0;
     float best = 0;
+    phasor_t sync[4][4];
     for (int t = 8; t <= 24; t += ft4 ? 1 : 2)
     {
-        phasor_t sync[4][4];
         for (int g = 0; g < 4; ++g)
             for (int j = 0; j < 4; ++j)
-                sync[g][j] = tone_at(bb, t + 16 * (1 + 33 * g + j), kFT4_Costas_pattern[g][j]);
+            {
+                int pos = t + 16 * (1 + 33 * g + j);
+                int tone = kFT4_Costas_pattern[g][j];
+                sync[g][j] = ft4 && t > 8 ? slide_tone(sync[g][j], bb + pos, tone)
+                                          : tone_at(bb, pos, tone);
+            }
         float power[4][15];
         for (int f = -7; f <= 7; ++f)
         {
@@ -571,23 +627,32 @@ bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const 
     }
     float sync_power = 0, sync_total = 1;
     phasor_t tones[87][4], pilot[105] = {{0}};
-    for (int k = 1; k <= 103; ++k)
+    // Test the 16 sync symbols before calculating 348 data-tone
+    // correlations. A crowded residual contains many unrelated peaks.
+    for (int group = 0; group < 4; ++group)
     {
-        int relative = k - 1, group = relative / 33, j = relative % 33;
-        if (j < 4)
+        for (int j = 0; j < 4; ++j)
         {
-            phasor_t p = tone_at(bb, delay + 16 * k, kFT4_Costas_pattern[group][j]);
+            int k = 1 + 33 * group + j;
+            int tone = kFT4_Costas_pattern[group][j];
+            phasor_t p = tone_at(bb, delay + 16 * k, tone);
             if (ft4)
             {
                 sync_power += energy(p);
                 for (int m = 0; m < 4; ++m)
-                    sync_total += energy(tone_at(bb, delay + 16 * k, m));
+                    sync_total += energy(m == tone ? p : tone_at(bb, delay + 16 * k, m));
             }
             float gain = 1.6f / sqrtf(1 + energy(p));
             pilot[k] = (phasor_t){p.r * gain, p.i * gain};
-            continue;
         }
-        int data = group * 29 + j - 4;
+    }
+    // Only spend extra FEC attempts on marginal sync in sparse slots.
+    // History includes calls from this slot that cannot predict replies yet.
+    float minimum = calls->count && !crowded ? .30f : .38f;
+    if (ft4 && sync_power < minimum * sync_total) return false;
+    for (int data = 0; data < 87; ++data)
+    {
+        int k = data + 5 + 4 * (data / 29);
         float total = 1;
         for (int tone = 0; tone < 4; ++tone)
         {
@@ -608,11 +673,6 @@ bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const 
         gain = 1.f / sqrtf(.015f + energy(sum));
         pilot[k] = (phasor_t){sum.r * gain, sum.i * gain};
     }
-    // A flat four-bin noise floor contributes about one quarter of
-    // sync energy to the predicted tones. Permit weaker evidence when
-    // recent exchanges can constrain the payload independently.
-    if (ft4 && sync_power < .38f * sync_total && (!calls->count || sync_power < .30f * sync_total))
-        return false;
     for (int pass = 0; pass < (ft4 ? 4 : 2); ++pass)
     {
         float soft[FTX_LDPC_N];
@@ -644,7 +704,7 @@ bool ft4_fine_decode(const ftx_waterfall_t *wf, const ftx_candidate_t *c, const 
         *assisted = false;
         if (!ft8_decode_soft(wf, soft, msg, status))
         {
-            if (!ft4 || pass != 2 || !ft8_call_soft(calls, wf, c, soft, msg, status)) continue;
+            if (!ft4 || pass != 2 || !ft8_call_soft(calls, wf, c, soft, msg, status, crowded)) continue;
             *assisted = true;
         }
         // Test the carrier phase of the decoded data tones over adjacent

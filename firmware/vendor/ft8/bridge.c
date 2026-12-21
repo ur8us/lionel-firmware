@@ -486,6 +486,10 @@ static bool prepare_slice(lionel_ft8_t *decoder)
         int kept = 0;
         int limit = decoder->symbol_samples == 288 ? FT2_CANDIDATES : DECODE_CANDIDATES;
         if (decoder->deep_pass) limit = DEEP_CANDIDATES;
+        // Once the last strong interferers are removed, the remaining
+        // stations can rank below the usual 40 residual peaks.
+        if (decoder->symbol_samples == 576 && decoder->deep_pass == 3 && decoder->decoded_count >= 8)
+            limit = 48;
         if (separate_late) {
             // Reserve a few retries for signals that need the extended window.
             ftx_sort_peaks(decoder->candidates, decoder->late_candidates);
@@ -497,7 +501,10 @@ static bool prepare_slice(lionel_ft8_t *decoder)
                                                         decoder->candidates_count, limit);
     }
     if (decoder->symbol_samples == 576 && decoder->four_audio && decoder->wf.num_blocks == MAX_BLOCKS) {
-        decoder->late_candidates = ft4_bands(&decoder->wf, decoder->candidates + decoder->candidates_count, 16);
+        // The last residual passes mostly contain noise. Prioritize
+        // full-band acquisition on the original and first residual grids.
+        int bands = decoder->deep_pass >= 2 && decoder->decoded_count >= 8 ? 12 : 16;
+        decoder->late_candidates = ft4_bands(&decoder->wf, decoder->candidates + decoder->candidates_count, bands);
         decoder->candidates_count += decoder->late_candidates;
     }
     decoder->deferred_retries = 0;
@@ -586,6 +593,22 @@ static int candidate_start_ms(const lionel_ft8_t *decoder, const ftx_candidate_t
     return half_symbols * decoder->symbol_samples * 1000 / (phases * rate);
 }
 
+// On busy FT4 slots, noise peaks far from the observed slot timing
+// otherwise consume the time needed to cancel the strongest stations.
+// Follow the local clock offset, and still try outliers with good sync.
+static bool ft4_timing_outlier(const lionel_ft8_t *decoder, const ftx_candidate_t *candidate)
+{
+    if (decoder->decoded_count < 8 || candidate->score >= 16) return false;
+    int total = 0;
+    for (int j = 0; j < decoder->decoded_count; ++j) {
+        const ftx_candidate_t *peak = &decoder->capture.four.peaks[j];
+        total += 2 * peak->time_offset + peak->time_sub;
+    }
+    int dt = 2 * candidate->time_offset + candidate->time_sub - total / decoder->decoded_count;
+    // Sixteen half-symbols = 384 ms on either side of the verified signals.
+    return (dt < -16 || dt > 16) && !ft4_supports_retry(&decoder->wf, candidate);
+}
+
 int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MESSAGE_LENGTH], int *hz,
                     int *snr_db, int *start_ms)
 {
@@ -604,6 +627,11 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
             int h = decoder->rebuilt++;
             for (int j = 0; j < 2; ++j) {
                 int16_t *dst = decoder->samples + 288 * j;
+                if (h && !j) {
+                    // Consecutive FFT windows share a half symbol.
+                    memcpy(dst, dst + 288, 288 * sizeof(*dst));
+                    continue;
+                }
                 if (h + j == 2 * decoder->wf.num_blocks) {
                     memset(dst, 0, 288 * sizeof(*dst));
                     continue;
@@ -688,6 +716,7 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
         bool band = four && decoder->next_candidate > decoder->candidates_count - decoder->late_candidates;
         if (band && (!extend_four ||
             !ft4_acquire(candidate, decoder->four_audio, decoder->four_scales, decoder->baseband))) return -1;
+        if (four && ft4_timing_outlier(decoder, candidate)) return -1;
         bool four_assisted = false;
         // Spend fewer iterations on coarse FT4 peaks. Refined candidates
         // get a full soft decode with the original samples.
@@ -695,11 +724,12 @@ int lionel_ft8_step(lionel_ft8_t *decoder, bool allow_deep, char out[FTX_MAX_MES
             ftx_decode_candidate(&decoder->wf, candidate, four ? 9 : 20, &message, &status);
         // On crowded FT4 slots, real signals extend further down the ranked
         // sync peaks. Expand only after several verified decodes.
-        int fine_limit = four ? (decoder->decoded_count >= 6 ? 40 : 20) : 24;
+        bool crowded = four && decoder->decoded_count >= 6;
+        int fine_limit = four ? (crowded ? 48 : 20) : 24;
         if (!ordinary && decoder->four_audio && candidate->score >= 7 && (decoder->next_candidate <= fine_limit || band)) {
             ordinary = ft4_fine_decode(&decoder->wf, candidate, decoder->four_audio, decoder->four_scales,
                                        four ? 576 : decoder->symbol_samples / 2, decoder->baseband,
-                                       &message, &status, &decoder->calls, &four_assisted);
+                                       &message, &status, &decoder->calls, crowded, &four_assisted);
         }
         bool coherent = false, assisted = false;
         int retry_limit = decoder->deep_pass ? 26 : 32;

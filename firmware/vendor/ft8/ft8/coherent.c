@@ -307,7 +307,7 @@ static bool ft8_block_decode(const ftx_waterfall_t *wf, ft8_phasor_t tones[58][8
         start += n;
     }
     if(ft8_decode_soft(wf,llr,msg,status)) return true;
-    if(length == 2 && ft8_call_soft(h,wf,c,llr,msg,status)){*assisted=true;return true;}
+    if(length == 2 && ft8_call_soft(h,wf,c,llr,msg,status,false)){*assisted=true;return true;}
     return false;
 }
 
@@ -415,7 +415,7 @@ static bool ft8_track_phase(const ftx_waterfall_t *wf, const ft8_refined_t *stat
         }
         if (ft8_decode_soft(wf, soft, msg, status))
             return true;
-        if (pass == 1 && ft8_call_soft(history, wf, candidate, soft, msg, status)) {
+        if (pass == 1 && ft8_call_soft(history, wf, candidate, soft, msg, status, false)) {
             *assisted = true;
             return true;
         }
