@@ -81,6 +81,7 @@ typedef struct
 bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t heap[],
                       int min_score, int slice, int *size, const uint8_t *active_bins);
 void ftx_sort_peaks(ftx_candidate_t heap[], int heap_size);
+bool ft4_supports_retry(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate);
 
 /// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.
 /// @param[in] power Waterfall data collected during message slot

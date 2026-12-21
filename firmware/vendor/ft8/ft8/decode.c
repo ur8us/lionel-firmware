@@ -189,70 +189,49 @@ static void ft8_score_bins(const ftx_waterfall_t *wf, const ftx_candidate_t *fir
         for (int bin = 0; bin < bins; ++bin) scores[bin] /= count * 4;
 }
 
-static int ft4_sync_score(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate)
+// Accumulate the Costas contrast across adjacent frequencies while the
+// sync row is hot. Missing neighbors contribute zero (subtract the peak
+// itself) and are excluded from the divisor, including at the slot edges.
+// At most 16 symbols * 4 differences * 255 fit in a signed halfword.
+static void ft4_score_bins(const ftx_waterfall_t *wf, const ftx_candidate_t *first,
+                           int bins, int16_t scores[])
 {
-    int score = 0;
-    int num_average = 0;
-
-
-    // Compute average score over sync symbols (block = 1-4, 34-37, 67-70, 100-103)
-    for (int m = 0; m < FT4_NUM_SYNC; ++m)
-    {
-        for (int k = 0; k < FT4_LENGTH_SYNC; ++k)
-        {
-            int block = 1 + (FT4_SYNC_OFFSET * m) + k;
-            int block_abs = candidate->time_offset + block;
-            // Check for time boundaries
-            if (block_abs < 0)
-                continue;
-            if (block_abs >= wf->num_blocks)
-                break;
-
-            // Get the pointer to symbol 'block' of the candidate
-            const WF_ELEM_T* p4 = get_row_mag(wf, candidate, block_abs);
-
-            int sm = kFT4_Costas_pattern[m][k]; // Index of the expected bin
-
-            // score += (4 * p4[sm]) - p4[0] - p4[1] - p4[2] - p4[3];
-            // num_average += 4;
-
-            // Check only the neighbors of the expected symbol frequency- and time-wise
-            if (sm > 0)
-            {
-                // look at one frequency bin lower
-                score += WF_ELEM_MAG_INT(p4[sm]) - WF_ELEM_MAG_INT(p4[sm - 1]);
-                ++num_average;
-            }
-            if (sm < 3)
-            {
-                // look at one frequency bin higher
-                score += WF_ELEM_MAG_INT(p4[sm]) - WF_ELEM_MAG_INT(p4[sm + 1]);
-                ++num_average;
-            }
-            if ((k > 0) && (block_abs > 0))
-            {
-                // look one symbol back in time
-                score += WF_ELEM_MAG_INT(p4[sm]) - WF_ELEM_MAG_INT(p4[sm - wf->block_stride]);
-                ++num_average;
-            }
-            if (((k + 1) < FT4_LENGTH_SYNC) && ((block_abs + 1) < wf->num_blocks))
-            {
-                // look one symbol forward in time
-                score += WF_ELEM_MAG_INT(p4[sm]) - WF_ELEM_MAG_INT(p4[sm + wf->block_stride]);
-                ++num_average;
+    memset(scores, 0, bins * sizeof(*scores));
+    int count = 0;
+    for (int g = 0; g < FT4_NUM_SYNC; ++g) {
+        for (int k = 0; k < FT4_LENGTH_SYNC; ++k) {
+            int block = first->time_offset + 1 + g * FT4_SYNC_OFFSET + k;
+            if (block < 0 || block >= wf->num_blocks) continue;
+            int tone = kFT4_Costas_pattern[g][k];
+            const WF_ELEM_T *p = get_row_mag(wf, first, block) + tone;
+            bool prev = k > 0 && block > 0;
+            bool next = k + 1 < FT4_LENGTH_SYNC && block + 1 < wf->num_blocks;
+            const WF_ELEM_T *left = tone > 0 ? p - 1 : p;
+            const WF_ELEM_T *right = tone < 3 ? p + 1 : p;
+            const WF_ELEM_T *before = prev ? p - wf->block_stride : p;
+            const WF_ELEM_T *after = next ? p + wf->block_stride : p;
+            count += (tone > 0) + (tone < 3) + prev + next;
+            for (int i = 0; i < bins; ++i) {
+                scores[i] += 4 * WF_ELEM_MAG_INT(p[i])
+                    - WF_ELEM_MAG_INT(left[i]) - WF_ELEM_MAG_INT(right[i])
+                    - WF_ELEM_MAG_INT(before[i]) - WF_ELEM_MAG_INT(after[i]);
             }
         }
     }
+    if (count)
+        for (int i = 0; i < bins; ++i) scores[i] /= count;
+}
 
-    if (num_average > 0)
-        score /= num_average;
-
+static int ft4_sync_score(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate)
+{
+    int16_t score;
+    ft4_score_bins(wf, candidate, 1, &score);
     return score;
 }
 
 // A noise peak can win the search on one or two outliers. Before the
 // expensive list decode, require consistent energy on the known sync tones.
-static bool ft4_supports_retry(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate)
+bool ft4_supports_retry(const ftx_waterfall_t *wf, const ftx_candidate_t *candidate)
 {
     float expected_fraction = 0.0f;
     unsigned count = 0, strongest = 0;
@@ -300,9 +279,6 @@ bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t h
         .freq_sub = phase % wf->freq_osr,
     };
     int tones = wf->protocol == FTX_PROTOCOL_FT4 ? 4 : 8;
-    int (*score)(const ftx_waterfall_t*, const ftx_candidate_t*) = ft8_costas_score;
-    if (wf->protocol == FTX_PROTOCOL_FT4) score = ft4_sync_score;
-    if (js8) score = ft8_sync_score;
     enum { TILE = 64 };
     int16_t scores[TILE];
     int end = wf->num_bins - tones + 1;
@@ -310,16 +286,19 @@ bool ftx_search_slice(const ftx_waterfall_t *wf, int capacity, ftx_candidate_t h
     for (candidate.freq_offset = 0; candidate.freq_offset < end; ++candidate.freq_offset) {
         int f = candidate.freq_offset;
         if (active_bins && !active_bins[f]) continue;
-        if (wf->protocol == FTX_PROTOCOL_FT8) {
+        if (!js8) {
             if (f >= next) {
                 first = f;
                 next = f + 1;
                 while (next < end && next - first < TILE && (!active_bins || active_bins[next])) ++next;
-                ft8_score_bins(wf, &candidate, next - first, scores);
+                if (wf->protocol == FTX_PROTOCOL_FT4)
+                    ft4_score_bins(wf, &candidate, next - first, scores);
+                else
+                    ft8_score_bins(wf, &candidate, next - first, scores);
             }
             candidate.score = scores[f - first];
         } else {
-            candidate.score = score(wf, &candidate);
+            candidate.score = ft8_sync_score(wf, &candidate);
         }
         if (candidate.score < min_score) continue;
         if (*size < capacity) {
@@ -898,10 +877,10 @@ bool ft8_try_calls(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
     ft8_extract_likelihood(wf, c, raw);
     if (!ftx_normalize_logl(raw))
         return false;
-    return ft8_call_soft(h, wf, c, raw, msg, status);
+    return ft8_call_soft(h, wf, c, raw, msg, status, false);
 }
 bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
-                   const float raw[], ftx_message_t *msg, ftx_decode_status_t *status)
+                   const float raw[], ftx_message_t *msg, ftx_decode_status_t *status, bool crowded)
 {
     bool four = wf->protocol == FTX_PROTOCOL_FT4;
     if (!h || (!four && (!h->count || !h->tuning))) return false;
@@ -933,6 +912,10 @@ bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const
             continue;
         // A sender often keeps its audio offset. A reply can arrive anywhere.
         bool near = abs(hz - (int)e->hz) <= 12;
+        // With many unrelated stations a chance match can evict a valid
+        // CQ from the two priors. Keep CQ and same-frequency repeats in
+        // that case. On quieter slots replies can still be anywhere.
+        if (crowded && (!near || (age & 1) || best[0].to == 4)) continue;
         uint32_t to = age & 1 ? e->from : e->to;
         uint32_t from = age & 1 ? e->to : e->from;
         float a = call_vote(votes, to, scale[0]);

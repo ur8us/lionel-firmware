@@ -22,5 +22,5 @@ bool ft8_call_target(const ft8_call_history_t *history, unsigned index, const ft
 bool ft8_try_calls(const ft8_call_history_t *history, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
                    ftx_message_t *msg, ftx_decode_status_t *status);
 bool ft8_call_soft(const ft8_call_history_t *h, const ftx_waterfall_t *wf, const ftx_candidate_t *c,
-                   const float raw[], ftx_message_t *msg, ftx_decode_status_t *status);
+                   const float raw[], ftx_message_t *msg, ftx_decode_status_t *status, bool crowded);
 #endif
