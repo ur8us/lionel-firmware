@@ -83,7 +83,7 @@ The table is sorted by the PC total column.
 | JTDX Deep SWL | 7 | 194 | 16 | 164 | 66 | 87 | 105 | 639 | 761 ms | 1,847 ms |
 | **Lionel PC** | **12** | **205** | **16** | **174** | **64** | **99** | **125** | **695** | 24 ms | 55 ms |
 | **Lionel RP2350 (standalone replay)** | **12** | **205** | **16** | **174** | **64** | **99** | **124** | **694** | **1,435 ms** | **3,783 ms** |
-| **Lionel RP2350 (full receiver, 12 slots)** | — | — | — | — | **64** | **99** | **124** | **287** | **4,704 ms** | **6,015 ms** |
+| **Lionel RP2350 (full receiver)** | **12** | **205** | **16** | **174** | **64** | **99** | **124** | **694** | **2,416 ms** | **6,037 ms** |
 
 ### WSPR
 
@@ -210,7 +210,7 @@ Uses the 1600 modem and speech path in the same upstream **Codec 2 1.2.0** C rev
 
 Clean audio frames per service from the same 46.34 s wideband I/Q recording. Each decoder received the two multiplexes separately at 48 ksps. Lionel ran in real time on the RP2350 at 288 MHz.
 
-| Frequency (kHz) | Audio service | Codec | Lionel on RP2350 | OnAir-SDR | DecDRM 0.7.1 |
+| Frequency (kHz) | Audio service | Codec | Lionel on RP2350 | OnAir-SDR 5.6 | DecDRM 0.7.1 |
 | ---: | --- | --- | ---: | ---: | ---: |
 | 1368 | NEWS ON AIR | AAC | 535 | 535 | 535 |
 | 1368 | RAGHAM | AAC | 535 | 535 | 535 |
@@ -227,16 +227,16 @@ The RF, multiplex and Journaline code derives from **DecDRM** `7ab4895` (GPL-2.0
 
 Each cell gives the number of clean audio frames and the percentage of recorded time they cover. Concealed frames are excluded. Lionel on the PC used the firmware frontend and FDK audio path. Dream used the sdroxide port with FAAD2. A dash indicates an unmeasured result.
 
-| Recording (UTC) | Lionel on RP2350 | Lionel on PC | Dream 2.2 | Desktop DecDRM 0.7.1 | OnAir-SDR |
+| Recording (UTC) | Lionel on RP2350 | Lionel on PC | Dream 2.2 | Desktop DecDRM 0.7.1 | OnAir-SDR 5.6 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 2 Dec 19:21, 6.110 MHz, Tiganesti | 1,435 (63.8%) | 1,435 (63.8%) | 1,441 (64.0%) | 1,391 (61.8%) | 1,382 (61.4%) |
 | 2 Dec 19:24, 6.040 MHz, TDF DRM | 1,060 (47.1%) | 1,060 (47.1%) | 909 (40.4%) | 1,024 (45.5%) | 811 (36.0%) |
 | 4 Dec 19:05, 5.955 MHz, Saftica | 6,194 (82.6%) | 6,194 (82.6%) | 5,982 (79.8%) | 6,139 (81.9%) | 6,021 (80.3%) |
 | 4 Dec 19:10, 6.110 MHz, Tiganesti | 3,687 (98.3%) | 3,687 (98.3%) | 3,704 (98.8%) | 3,649 (97.3%) | 3,597 (95.9%) |
 | 4 Dec 21:38, 5.960 MHz, TDF DRM | 2,161 (96.0%) | 2,161 (96.0%) | 2,174 (96.6%) | 2,164 (96.2%) | 2,147 (95.4%) |
-| 5 Dec 08:06, 17.770 MHz, CNR-1 (Tokyo KiwiSDR) | 3,655 (97.5%) | 3,655 (97.5%) | 3,701 (98.7%) | 3,715 (99.1%) | — |
-| 5 Dec 08:07, 17.700 MHz, CHINA DRM TEST (Škofja Loka KiwiSDR, Mode A) | 2,140 (91.3%) | 2,140 (91.3%) | Crash | 2,265 (96.6%) | — |
-| 2 Dec 19:24, 6.040 MHz, TDF DRM · 44 s excerpt | 248 (45.1%) | 248 (45.1%) | — | 246 (44.7%) | 189 (34.4%) |
+| 5 Dec 08:06, 17.770 MHz, CNR-1 (Tokyo KiwiSDR) | 3,655 (97.5%) | 3,655 (97.5%) | 3,701 (98.7%) | 3,715 (99.1%) | 3,715 (99.1%) |
+| 5 Dec 08:07, 17.700 MHz, CHINA DRM TEST (Škofja Loka KiwiSDR, Mode A) | 2,140 (91.3%) | 2,140 (91.3%) | Crash | 2,265 (96.6%) | 2,131 (90.9%) |
+| 2 Dec 19:24, 6.040 MHz, TDF DRM · 44 s excerpt | 248 (45.1%) | 248 (45.1%) | — | 246 (44.7%) | 199 (36.2%) |
 
 During the Saftica replay on Lionel’s RP2350 at 288 MHz (Mix audio output), core 1 spent **62.6%** of its time on radio and multiplex decoding. Core 0 spent **37.3%** of its time on AAC audio decoding.
 
@@ -248,25 +248,25 @@ Lionel’s Rust Mode E receiver implements timing, carrier acquisition and equal
 
 Each receiver acquired the signal from the start of the recording. Counts show CRC-valid Fast Access Channel (FAC) and Service Description Channel (SDC) blocks, followed by Main Service Channel (MSC) frames or nonempty qt-drmplus MSC callbacks. The van Katwijk test measured FAC and SDC only. Lionel and OnAir-SDR used 120 ksps I/Q. The other desktop receivers used 192 ksps. The full-length RP2350, van Katwijk and British test results come from earlier runs. [Comedy Radio recording](https://www.radioscanner.ru/forum/topic38832.html) · [British test signal](https://sstv.org.uk/docs/drm/modes/e/)
 
-| Recording | Lionel on RP2350 (earlier replay) | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus | OnAir-SDR | Lionel PC local repairs |
+| Recording | Lionel on RP2350 (earlier replay) | Lionel on PC | OpenDigitalRadio qt-drmplus | J. van Katwijk drmplus | OnAir-SDR 5.6 | Lionel PC local repairs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,850 / 462 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 | 1,852 / 0 / 0 | 44,658 |
-| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 587 | 595 / 148 / 0 | 597 / 149 | 592 / 0 / 0 | 0 |
-| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 | — | 0 |
-| [EuropaPlus multiplex · 95.700 MHz · 24.054 s](https://github.com/Opendigitalradio/qt-drmplus/files/3922609/Recording_IQ_SPb_95700KHz.zip) | 239 / 60 / 226 | 239 / 60 / 226 | 235 / 58 / 0 | 238 / 59 | 239 / 2 / 0 | 394 |
-| [EuropaPlus multiplex · 95.475 MHz · 31.193 s](https://github.com/Opendigitalradio/qt-drmplus/files/3916828/Recording_IQ_SPb_95475KHz.zip) | 309 / 77 / 299 | 309 / 77 / 299 | 281 / 70 / 0 | 0 / 0 | 8 / 0 / 0 | 2,086 |
+| Comedy Radio · 185.568 s · xHE-AAC | 1,851 / 388 / 1,838 | 1,850 / 462 / 1,838 | 1,854 / 463 / 0 | 1,853 / 463 | 1,852 / 455 / 1,843 | 44,658 |
+| Magnifico, Pegica · 60 s · AAC | 599 / 149 / 586 | 599 / 149 / 587 | 595 / 148 / 0 | 597 / 149 | 592 / 148 / 583 | 0 |
+| British MOT image test card · 24 s · data only | 239 / 59 / 226 | 239 / 59 / 226 | 238 / 59 / 235 | 237 / 59 | 236 / 59 / 227 | 0 |
+| [EuropaPlus multiplex · 95.700 MHz · 24.054 s](https://github.com/Opendigitalradio/qt-drmplus/files/3922609/Recording_IQ_SPb_95700KHz.zip) | 239 / 60 / 226 | 239 / 60 / 226 | 235 / 58 / 0 | 238 / 59 | 239 / 60 / 229 | 394 |
+| [EuropaPlus multiplex · 95.475 MHz · 31.193 s](https://github.com/Opendigitalradio/qt-drmplus/files/3916828/Recording_IQ_SPb_95475KHz.zip) | 309 / 77 / 299 | 309 / 77 / 299 | 281 / 70 / 0 | 0 / 0 | 8 / 0 / 0<br>310 / 77 / 301 (+630 ppm) | 2,086 |
 
 
 #### DRM+ clean audio frames
 
 The dB values give the ratio of recorded signal power to added noise power.
 
-| Recording | Lionel on RP2350 | Lionel on PC | [OnAir-SDR with FAC fix](https://github.com/adswill/OnAir-SDR/issues/951#issuecomment-7872404606) on PC |
+| Recording | Lionel on RP2350 | Lionel on PC | [OnAir-SDR 5.6](https://github.com/adswill/OnAir-SDR/releases/tag/v5.6) |
 | --- | ---: | ---: | ---: |
 | Comedy Radio · 185.568 s | 4,325 | 4,325 | 4,320 |
 | Magnifico · 60 s | 1,475 | 1,475 | 1,422 |
 | EuropaPlus 95.700 MHz · 24.054 s | 431 | 431 | 427 |
-| EuropaPlus 95.475 MHz · 31.193 s | 558 | 558 | 0 |
+| EuropaPlus 95.475 MHz · 31.193 s | 558 | 558 | 0<br>558 (+630 ppm) |
 | Comedy Radio · 18 s | 397 | 397 | 392 |
 | Comedy Radio · 18 s · 12 dB | 393 | 397 | 392 |
 | Comedy Radio · 15 s · 12 dB | 323 | 326 | 322 |
