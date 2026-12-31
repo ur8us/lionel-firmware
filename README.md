@@ -1,5 +1,9 @@
 # Lionel standalone receiver
 
+<p align="center">
+  <img src="images/lionel-transparent.png" alt="Lionel SDR receiver with its antenna and touchscreen display" width="520">
+</p>
+
 Rust firmware for the Lionel CMX918 add-on on a Waveshare RP2350-Touch-LCD-3.49. Core 0 handles analog reception, USB and the display. Core 1 runs the digital decoders. In FT8 Extra, core 0 also searches for weak signals in the time left between receiver tasks. The firmware links the full 520 KiB of shared SRAM, including bounded queues and a core-1 stack when decoders are enabled. The PC interface provides USB CDC CAT and 12 kHz, 16-bit mono recording. The private DRM audio build temporarily disconnects both USB functions during programme playback and restores them on exit. The local speaker uses 12 kHz in narrowband modes and 48 kHz in WFM.
 
 [Lionel hardware repository — receiver schematic, PCB layout and Waveshare module modifications](https://github.com/ur8us/cmx918-lionel)
